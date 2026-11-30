@@ -636,6 +636,114 @@ fn assign_segments_to_staves(
     out
 }
 
+/// Monotonically align `m_st < k` visible staves of a cutaway/reduced-staff
+/// system onto the score's `k` declared staves (`0 <= map[0] < ... < map[m_st - 1] < k`).
+///
+/// Combines:
+/// 1. Explicit clef compatibility (when a local staff declares `clef-*`),
+/// 2. Pitch-to-clef register fit (+ running pitch continuity from full systems),
+/// 3. Active-part continuity (preferring staves that carried pitched notes in
+///    full-system measures so hidden resting parts remain empty/prunable),
+/// 4. Mild contiguity + bottom-anchor tie-breaking (e.g. Solo+Piano `(4, 5, 6)`
+///    at the bottom of a 7-staff SATB+Solo+Piano score).
+///
+/// When `m_st >= k` or the cutaway run has neither pitched notes nor explicit
+/// clefs, falls back to positional identity `0..m_st.min(k)`.
+fn align_cutaway_staves(
+    local_clefs: &[Option<(char, u32, Option<i32>)>],
+    local_mean_midi: &[Option<f64>],
+    local_has_pitched: &[bool],
+    score_clefs: &[(char, u32, Option<i32>)],
+    active_in_full: &[bool],
+    running_staff_midi: &[Option<f64>],
+) -> Vec<usize> {
+    let m_st = local_clefs.len();
+    let k = score_clefs.len();
+    if m_st == 0 || m_st >= k {
+        return (0..m_st.min(k)).collect();
+    }
+    let has_signal = local_clefs.iter().any(Option::is_some)
+        || local_mean_midi.iter().any(Option::is_some);
+    if !has_signal {
+        return (0..m_st).collect();
+    }
+
+    let centers: Vec<f64> = score_clefs
+        .iter()
+        .map(|&(sign, line, oct)| clef_center_midi(sign, line, oct))
+        .collect();
+    let has_active_contrast =
+        active_in_full.iter().any(|&a| a) && active_in_full.iter().any(|&a| !a);
+
+    let slot_cost = |s: usize, t: usize| -> f64 {
+        let mut cost = 0.0;
+        if let Some((ls, ll, lo)) = local_clefs[s] {
+            let (ts, tl, to) = score_clefs[t];
+            if (ls, ll, lo) != (ts, tl, to) {
+                cost += if ls == ts { 15.0 } else { 100.0 };
+            }
+        }
+        if let Some(midi) = local_mean_midi[s] {
+            cost += (midi - centers[t]).abs();
+            if let Some(pm) = running_staff_midi.get(t).copied().flatten() {
+                cost += (midi - pm).abs() * 0.15;
+            }
+        }
+        if has_active_contrast && local_has_pitched[s] && !active_in_full[t] {
+            cost += 12.0;
+        }
+        if m_st >= 2 {
+            cost += 0.02 * (k - 1 - t) as f64;
+        }
+        cost
+    };
+
+    let inf = f64::INFINITY;
+    let mut dp = vec![vec![inf; k]; m_st];
+    let mut prev = vec![vec![0usize; k]; m_st];
+
+    for t in 0..=(k - m_st) {
+        dp[0][t] = slot_cost(0, t);
+    }
+    for s in 1..m_st {
+        let t_min = s;
+        let t_max = k - (m_st - s);
+        for t in t_min..=t_max {
+            let sc = slot_cost(s, t);
+            let prev_max = t - 1;
+            for tp in (s - 1)..=prev_max {
+                if !dp[s - 1][tp].is_finite() {
+                    continue;
+                }
+                let gap_pen = 0.5 * ((t - tp - 1) as f64);
+                let cand = dp[s - 1][tp] + sc + gap_pen;
+                if cand < dp[s][t] {
+                    dp[s][t] = cand;
+                    prev[s][t] = tp;
+                }
+            }
+        }
+    }
+
+    let mut best_t = m_st - 1;
+    let mut best_val = inf;
+    for t in (m_st - 1)..k {
+        if dp[m_st - 1][t] < best_val {
+            best_val = dp[m_st - 1][t];
+            best_t = t;
+        }
+    }
+    let mut out = vec![0usize; m_st];
+    let mut cur_t = best_t;
+    for s in (0..m_st).rev() {
+        out[s] = cur_t;
+        if s > 0 {
+            cur_t = prev[s][cur_t];
+        }
+    }
+    out
+}
+
 /// Open tie-chain state keyed by `(step, octave, alter)`:
 /// `(start_measure, staff_idx, seg, onset, dur_acc, mods, tuplet)`.
 type PendingTies = std::collections::BTreeMap<
@@ -972,6 +1080,8 @@ fn decode_inner(
     let mut has_explicit_staff = false;
     let mut cur_staff_idx: usize = 0;
     let mut max_staff_idx: usize = 0;
+    let mut measure_staff_counts: Vec<usize> = vec![1];
+    let mut sys_break_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
     if leading_clefs.len() <= 1 {
         if let Some((sign, line, oct)) = leading_clef_oct {
             let a = attr_for(&mut measure_attrs, 1);
@@ -1157,7 +1267,9 @@ fn decode_inner(
                         bar_start += barlen;
                         measure += 1;
                         measure_bar_starts.push(bar_start);
+                        measure_staff_counts.push(1);
                     }
+                    sys_break_measures.insert(measure);
                     cur_staff_idx = 0;
                     voices.clear();
                     voices.push(0.0);
@@ -1229,6 +1341,7 @@ fn decode_inner(
             bar_start += advance;
             measure += 1;
             measure_bar_starts.push(bar_start);
+            measure_staff_counts.push(1);
             cur_staff_idx = 0;
             voices.clear();
             voices.push(0.0);
@@ -1273,6 +1386,9 @@ fn decode_inner(
             has_explicit_staff = true;
             cur_staff_idx += 1;
             max_staff_idx = max_staff_idx.max(cur_staff_idx);
+            if let Some(cnt) = measure_staff_counts.get_mut(measure as usize) {
+                *cnt = (*cnt).max(cur_staff_idx + 1);
+            }
             voices.clear();
             voices.push(0.0);
             seg = 0;
@@ -1623,6 +1739,40 @@ fn decode_inner(
             continue;
         }
         if t.starts_with("clef-") {
+            // Mid-piece consecutive multi-staff clef header (e.g.
+            // `bar-repeat-right clef-G-2 clef-F-4 volta-2 voice-1 ...`):
+            // distribute sequentially across staves `0, 1, ...` instead of
+            // overwriting staff 0 with the last clef in the run.
+            if (seen_event || measure > 0)
+                && (leading_clefs.len() > 1 || has_explicit_staff)
+                && cur_staff_idx == 0
+                && voices.iter().all(|&v| v <= 1e-6)
+            {
+                let mut run_len = 0usize;
+                while toks
+                    .get(i + run_len)
+                    .is_some_and(|tok| tok.starts_with("clef-"))
+                {
+                    run_len += 1;
+                }
+                let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
+                if run_len >= 2 && run_len <= n_staves {
+                    for staff_slot in 0..run_len {
+                        let tok = toks[i + staff_slot];
+                        let (s, l, o) = match parse_clef_token(tok) {
+                            Ok(c) => c,
+                            Err(_) if lenient => {
+                                warnings.malformed_headers += 1;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        seg_clefs.push((measure, Some(staff_slot), staff_slot, s, l, o));
+                    }
+                    i += run_len;
+                    continue;
+                }
+            }
             let (sign, line, oct) = match parse_clef_token(t) {
                 Ok(c) => c,
                 Err(_) if lenient => {
@@ -2540,25 +2690,162 @@ fn decode_inner(
             });
         }
         let total_notes = tagged_notes.len();
+        // Cutaway / reduced-staff system alignment: when a multi-staff score
+        // (`k >= 2`) has measures with fewer explicit `<staff>` slots (`0 < m_st < k`),
+        // align each contiguous cutaway run monotonically onto the `k` score staves
+        // by clef/register/activity continuity instead of stuffing them into `0..m_st`.
+        // Measures with full staff count (`m_st >= k`) always use positional identity.
+        let num_measures = measure_staff_counts.len();
+        let has_reduced_measure = k >= 2
+            && tagged_notes.iter().any(|(m, _, _)| {
+                measure_staff_counts
+                    .get(*m as usize)
+                    .is_some_and(|&cnt| cnt > 0 && cnt < k)
+            });
+        let measure_staff_maps: Vec<Vec<usize>> = if has_reduced_measure {
+            // Gather per-staff activity and mean MIDI from full-staff measures (`cnt >= k`).
+            let mut active_in_full = vec![false; k];
+            let mut full_midi_acc = vec![(0.0f64, 0usize); k];
+            for (m, st_idx, n) in &tagged_notes {
+                let cnt = measure_staff_counts.get(*m as usize).copied().unwrap_or(k);
+                if cnt >= k && !n.rest {
+                    if let Some(p_str) = n.pitch.as_deref() {
+                        let st = (*st_idx).min(k - 1);
+                        active_in_full[st] = true;
+                        if let Ok(parsed) = crate::pitch::parse_pitch(p_str) {
+                            let midi = crate::pitch::pitch_to_midi(
+                                parsed.step,
+                                parsed.alter,
+                                parsed.octave,
+                            );
+                            full_midi_acc[st].0 += midi as f64;
+                            full_midi_acc[st].1 += 1;
+                        }
+                    }
+                }
+            }
+            let running_staff_midi: Vec<Option<f64>> = full_midi_acc
+                .iter()
+                .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                .collect();
+
+            // Pre-index notes and explicit clefs per measure for O(N) pooling across runs.
+            let mut meas_pitch_stats: Vec<Vec<(f64, usize, bool)>> = (0..num_measures)
+                .map(|m| vec![(0.0, 0, false); measure_staff_counts[m].min(k)])
+                .collect();
+            for (m, st_idx, n) in &tagged_notes {
+                if let Some(row) = meas_pitch_stats.get_mut(*m as usize) {
+                    if let Some(slot) = row.get_mut(*st_idx) {
+                        if !n.rest {
+                            if let Some(p_str) = n.pitch.as_deref() {
+                                slot.2 = true;
+                                if let Ok(parsed) = crate::pitch::parse_pitch(p_str) {
+                                    let midi = crate::pitch::pitch_to_midi(
+                                        parsed.step,
+                                        parsed.alter,
+                                        parsed.octave,
+                                    );
+                                    slot.0 += midi as f64;
+                                    slot.1 += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut meas_clefs: Vec<Vec<Option<(char, u32, Option<i32>)>>> = (0..num_measures)
+                .map(|m| vec![None; measure_staff_counts[m].min(k)])
+                .collect();
+            for &(m, explicit_st, _s_idx, sign, line, oct) in &seg_clefs {
+                if let Some(st) = explicit_st {
+                    if let Some(row) = meas_clefs.get_mut(m as usize) {
+                        if let Some(slot) = row.get_mut(st) {
+                            if slot.is_none() {
+                                *slot = Some((sign, line, oct));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut maps: Vec<Vec<usize>> = (0..num_measures)
+                .map(|m| (0..measure_staff_counts[m].min(k)).collect())
+                .collect();
+            let mut m = 0usize;
+            while m < num_measures {
+                let m_st = measure_staff_counts[m];
+                if m_st == 0 || m_st >= k {
+                    m += 1;
+                    continue;
+                }
+                let mut end = m + 1;
+                while end < num_measures
+                    && measure_staff_counts[end] == m_st
+                    && !sys_break_measures.contains(&(end as u32))
+                {
+                    end += 1;
+                }
+                let mut local_clefs: Vec<Option<(char, u32, Option<i32>)>> = vec![None; m_st];
+                let mut local_midi_acc = vec![(0.0f64, 0usize); m_st];
+                let mut local_has_pitched = vec![false; m_st];
+                for rm in m..end {
+                    for s in 0..m_st {
+                        if local_clefs[s].is_none() {
+                            local_clefs[s] = meas_clefs[rm][s];
+                        }
+                        let (sum, cnt, has_p) = meas_pitch_stats[rm][s];
+                        local_midi_acc[s].0 += sum;
+                        local_midi_acc[s].1 += cnt;
+                        local_has_pitched[s] |= has_p;
+                    }
+                }
+                let local_mean_midi: Vec<Option<f64>> = local_midi_acc
+                    .iter()
+                    .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                    .collect();
+                let aligned = align_cutaway_staves(
+                    &local_clefs,
+                    &local_mean_midi,
+                    &local_has_pitched,
+                    &clefs,
+                    &active_in_full,
+                    &running_staff_midi,
+                );
+                for slot in &mut maps[m..end] {
+                    *slot = aligned.clone();
+                }
+                m = end;
+            }
+            maps
+        } else {
+            Vec::new()
+        };
+        let map_staff = |m: u32, raw_st: usize| -> usize {
+            measure_staff_maps
+                .get(m as usize)
+                .and_then(|map| map.get(raw_st).copied())
+                .unwrap_or(raw_st)
+                .min(k - 1)
+        };
         let mut part_notes: Vec<Vec<NoteInput>> = vec![Vec::new(); k];
-        for (_m, st_idx, n) in tagged_notes {
-            let st = st_idx.min(k - 1);
+        for (m, st_idx, n) in tagged_notes {
+            let st = map_staff(m, st_idx);
             part_notes[st].push(n);
         }
         let mut part_measure_attrs: Vec<Vec<MeasureAttr>> = vec![Vec::new(); k];
         for (m, explicit_st, _s_idx, sign, line, oct) in seg_clefs {
-            let st = explicit_st.unwrap_or(0).min(k - 1);
+            let st = map_staff(m, explicit_st.unwrap_or(0));
             let a = attr_for(&mut part_measure_attrs[st], m + 1);
             a.clef_sign = Some(sign);
             a.clef_line = Some(line);
             a.clef_octave_change = oct;
         }
         for (m, explicit_st, _s_idx, fifths) in seg_keys {
-            let st = explicit_st.unwrap_or(0).min(k - 1);
+            let st = map_staff(m, explicit_st.unwrap_or(0));
             attr_for(&mut part_measure_attrs[st], m + 1).key_fifths = Some(fifths);
         }
         for (m, explicit_st, _s_idx, onset_beats, d) in seg_dyns {
-            let st = explicit_st.unwrap_or(0).min(k - 1);
+            let st = map_staff(m, explicit_st.unwrap_or(0));
             let a = attr_for(&mut part_measure_attrs[st], m + 1);
             a.push_dynamic(&d);
             a.timed_events.push(TimedEvent {
@@ -2568,7 +2855,7 @@ fn decode_inner(
             });
         }
         for (m, explicit_st, _s_idx, onset_beats, h) in seg_hairpins {
-            let st = explicit_st.unwrap_or(0).min(k - 1);
+            let st = map_staff(m, explicit_st.unwrap_or(0));
             let a = attr_for(&mut part_measure_attrs[st], m + 1);
             a.push_hairpin(&h);
             a.timed_events.push(TimedEvent {
@@ -2578,7 +2865,7 @@ fn decode_inner(
             });
         }
         for (m, explicit_st, _s_idx, te) in seg_timed {
-            let st = explicit_st.unwrap_or(0).min(k - 1);
+            let st = map_staff(m, explicit_st.unwrap_or(0));
             attr_for(&mut part_measure_attrs[st], m + 1)
                 .timed_events
                 .push(te);
@@ -2680,8 +2967,10 @@ fn decode_inner(
                 .map(|(st, _)| st)
                 .unwrap_or_else(|| seg_idx.min(k - 1))
         };
-        for (m, _est, s_idx, sign, line, oct) in seg_clefs {
-            let st = staff_of(m, s_idx);
+        for (m, explicit_st, s_idx, sign, line, oct) in seg_clefs {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
             let a = attr_for(&mut part_measure_attrs[st], m + 1);
             a.clef_sign = Some(sign);
             a.clef_line = Some(line);
@@ -4851,5 +5140,188 @@ mod tests {
         let (score, w) = super::decode_bekern_lenient(valid).expect("valid stream decodes");
         assert!(w.is_empty(), "expected 0 warnings on clean stream, got {w:?}");
         assert_eq!(score.parts[0].notes.len(), 5);
+    }
+
+    #[test]
+    fn midpiece_consecutive_clefs_distribute_across_staves_without_overwriting_staff_zero() {
+        use super::decode_bekern_unmerged;
+        use crate::{parse_score, to_musicxml};
+
+        // Regression (joplin-maple-leaf / clara-polonaise-op1n1):
+        // Bar 1: G2 / F4; Bar 2: single `<staff> clef-G-2` changes staff 1 only;
+        // Bar 3: `bar-repeat-right clef-G-2 clef-F-4 volta-2` must keep staff 0
+        // in G2 and restore staff 1 to F4 (NOT overwrite staff 0 with F4).
+        let stream = "clef-G-2 key-4 time-2-4 clef-F-4 key-4 time-2-4 \
+            voice-1 half E 5 a-1 <staff> half E 3 a-1 bar \
+            voice-1 half A 5 a-1 <staff> clef-G-2 half A 4 a-1 bar-repeat-right \
+            clef-G-2 clef-F-4 volta-2 voice-1 half E 5 a-1 <staff> half E 3 a-1 bar \
+            clef-G-2 voice-1 half C 5 <staff> half A 2 a-1 bar";
+        let dec = decode_bekern_unmerged(stream).expect("decodes cleanly");
+        assert_eq!(dec.parts.len(), 2);
+
+        // Bar 2: only staff 1 changed to G2.
+        let p0_m2 = dec.parts[0].measure_attrs.iter().find(|a| a.measure == 2);
+        assert!(
+            p0_m2.and_then(|a| a.clef_sign).is_none(),
+            "bar 2 single <staff> clef must not touch staff 0: {p0_m2:?}"
+        );
+        let p1_m2 = dec.parts[1]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("staff 1 bar 2 clef");
+        assert_eq!((p1_m2.clef_sign, p1_m2.clef_line), (Some('G'), Some(2)));
+
+        // Bar 3: consecutive `clef-G-2 clef-F-4` distributes to staff 0 = G2, staff 1 = F4.
+        let p0_m3 = dec.parts[0]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 3)
+            .expect("staff 0 bar 3 clef");
+        assert_eq!(
+            (p0_m3.clef_sign, p0_m3.clef_line),
+            (Some('G'), Some(2)),
+            "staff 0 must stay G2, never overwritten by F4"
+        );
+        let p1_m3 = dec.parts[1]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 3)
+            .expect("staff 1 bar 3 clef");
+        assert_eq!(
+            (p1_m3.clef_sign, p1_m3.clef_line),
+            (Some('F'), Some(4)),
+            "staff 1 must receive F4"
+        );
+
+        // Bar 4: single `clef-G-2` at bar start updates staff 0 only.
+        let p0_m4 = dec.parts[0]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 4)
+            .expect("staff 0 bar 4 clef");
+        assert_eq!((p0_m4.clef_sign, p0_m4.clef_line), (Some('G'), Some(2)));
+        let p1_m4 = dec.parts[1].measure_attrs.iter().find(|a| a.measure == 4);
+        assert!(
+            p1_m4.and_then(|a| a.clef_sign).is_none(),
+            "single leading clef at bar 4 must not overwrite staff 1"
+        );
+
+        // Verify MusicXML export emits `<clef number="1">` as G2 and `<clef number="2">` as F4.
+        let (score, mut losses) = parse_score(&dec).expect("parse_score");
+        let xml = to_musicxml(&score, &mut losses);
+        let m3_slice = xml
+            .split("<measure number=\"3\">")
+            .nth(1)
+            .expect("measure 3 in xml")
+            .split("</measure>")
+            .next()
+            .unwrap();
+        assert!(
+            m3_slice.contains("<clef number=\"1\"><sign>G</sign><line>2</line></clef>"),
+            "measure 3 staff 1 clef must be G2 in XML:\n{m3_slice}"
+        );
+        assert!(
+            m3_slice.contains("<clef number=\"2\"><sign>F</sign><line>4</line></clef>"),
+            "measure 3 staff 2 clef must be F4 in XML:\n{m3_slice}"
+        );
+
+        // Also verify V1 (no `<staff>`) consecutive clefs distribute across staves.
+        let v1_stream = "clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 voice-2 whole C 3 bar-repeat-right \
+            clef-G-2 clef-F-4 voice-1 whole D 5 voice-2 whole D 3 bar";
+        let dec_v1 = decode_bekern_unmerged(v1_stream).expect("v1 decodes");
+        assert_eq!(dec_v1.parts.len(), 2);
+        let v1_p0_m2 = dec_v1.parts[0]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("v1 staff 0 bar 2 clef");
+        let v1_p1_m2 = dec_v1.parts[1]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("v1 staff 1 bar 2 clef");
+        assert_eq!((v1_p0_m2.clef_sign, v1_p0_m2.clef_line), (Some('G'), Some(2)));
+        assert_eq!((v1_p1_m2.clef_sign, v1_p1_m2.clef_line), (Some('F'), Some(4)));
+    }
+
+    #[test]
+    fn cutaway_reduced_staff_system_aligns_to_matching_active_staves() {
+        use super::decode_bekern_unmerged;
+
+        // Regression (aloha-oe): 7-staff SATB + Solo Voice + Piano (G2, G2, G2-8vb, F4, G2, G2, F4).
+        // System 1 (m1-m2): all 7 staves present; SATB (0..3) and Solo (4) rest, Piano (5..6) active.
+        // System 2 (m3-m4): cutaway drops 4 resting SATB staves -> 3 visible staves (Solo + Piano RH + LH).
+        let cutaway = "clef-G-2 key+1 time-4-4 clef-G-2 key+1 time-4-4 \
+            clef-G-2-8vb key+1 time-4-4 clef-F-4 key+1 time-4-4 \
+            clef-G-2 key+1 time-4-4 clef-G-2 key+1 time-4-4 clef-F-4 key+1 time-4-4 \
+            voice-1 bar-rest <staff> bar-rest <staff> bar-rest <staff> bar-rest <staff> bar-rest \
+            <staff> half B 4 half G 4 <staff> half G 2 half C 3 bar \
+            voice-1 bar-rest <staff> bar-rest <staff> bar-rest <staff> bar-rest <staff> bar-rest \
+            <staff> whole G 4 <staff> whole G 2 bar-double \
+            voice-1 half B 4 half A 4 <staff> half D 4 half G 4 <staff> half G 2 half C 3 bar \
+            voice-1 whole D 5 <staff> whole B 3 <staff> whole D 3 bar";
+        let dec = decode_bekern_unmerged(cutaway).expect("cutaway decodes");
+        assert_eq!(dec.parts.len(), 7);
+
+        let pitched_cnt = |idx: usize| -> usize {
+            dec.parts[idx]
+                .notes
+                .iter()
+                .filter(|n| !n.rest && n.pitch.is_some())
+                .count()
+        };
+        // Staves 0..3 (SATB) must stay 100% empty of pitched notes so they remain prunable.
+        for s in 0..4 {
+            assert_eq!(
+                pitched_cnt(s),
+                0,
+                "hidden SATB staff {s} must remain rest-only, got {} pitched notes",
+                pitched_cnt(s)
+            );
+        }
+        // Staff 4 (Solo Voice) gets System 2's 3 melody notes (B4, A4, D5).
+        assert_eq!(pitched_cnt(4), 3, "Solo Voice staff 4 gets System 2 slot 0");
+        // Staff 5 (Piano RH) gets System 1 (3 notes) + System 2 (3 notes) = 6 notes.
+        assert_eq!(pitched_cnt(5), 6, "Piano RH staff 5 keeps continuity");
+        // Staff 6 (Piano LH) gets System 1 (3 notes) + System 2 (3 notes) = 6 notes.
+        assert_eq!(pitched_cnt(6), 6, "Piano LH staff 6 keeps continuity");
+
+        // Also test cutaway with explicit clefs on System 2 (`clef-G-2`, `clef-G-2`, `clef-F-4`).
+        let cutaway_with_clefs = "clef-G-2 key+1 time-4-4 clef-G-2 key+1 time-4-4 \
+            clef-G-2-8vb key+1 time-4-4 clef-F-4 key+1 time-4-4 \
+            clef-G-2 key+1 time-4-4 clef-G-2 key+1 time-4-4 clef-F-4 key+1 time-4-4 \
+            voice-1 bar-rest <staff> bar-rest <staff> bar-rest <staff> bar-rest <staff> bar-rest \
+            <staff> whole G 4 <staff> whole G 2 bar-double \
+            clef-G-2 voice-1 whole A 4 <staff> clef-G-2 whole E 4 <staff> clef-F-4 whole C 3 bar";
+        let dec2 = decode_bekern_unmerged(cutaway_with_clefs).expect("cutaway with clefs decodes");
+        for s in 0..4 {
+            assert_eq!(
+                dec2.parts[s].notes.iter().filter(|n| !n.rest).count(),
+                0,
+                "explicit-clef cutaway keeps SATB staff {s} empty"
+            );
+        }
+        assert_eq!(dec2.parts[4].notes.iter().filter(|n| !n.rest).count(), 1);
+        assert_eq!(dec2.parts[5].notes.iter().filter(|n| !n.rest).count(), 2);
+        assert_eq!(dec2.parts[6].notes.iter().filter(|n| !n.rest).count(), 2);
+
+        // Verify normal `k == N` multi-staff scores remain 100% positional and unchanged.
+        let full_normal = "clef-G-2 key+0 time-4-4 clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> whole E 4 <staff> whole C 3 bar \
+            voice-1 whole D 5 <staff> whole F 4 <staff> whole G 2 bar";
+        let dec_norm = decode_bekern_unmerged(full_normal).expect("normal 3-staff decodes");
+        assert_eq!(dec_norm.parts.len(), 3);
+        let pitches_of = |idx: usize| -> Vec<String> {
+            dec_norm.parts[idx]
+                .notes
+                .iter()
+                .filter_map(|n| n.pitch.clone())
+                .collect()
+        };
+        assert_eq!(pitches_of(0), vec!["C5", "D5"]);
+        assert_eq!(pitches_of(1), vec!["E4", "F4"]);
+        assert_eq!(pitches_of(2), vec!["C3", "G2"]);
     }
 }
