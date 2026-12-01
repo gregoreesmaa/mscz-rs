@@ -778,32 +778,58 @@ fn detect_isolated_overflow_modal_staves(
     }
     let (&modal_m, &modal_freq) = freq.iter().max_by_key(|&(&cnt, &f)| (f, cnt))?;
 
-    if modal_m < 2 || modal_freq * 100 < n_pop * 65 {
-        return None;
-    }
-    if leading_clefs_len > modal_m {
-        return None;
-    }
-    if raw_max_staves != modal_m + 1 {
-        return None;
-    }
-
-    let mut has_overflow = false;
-    for (idx, &c) in pop_counts.iter().enumerate() {
-        if c > modal_m {
-            if c != modal_m + 1 {
-                return None;
+    // Fast path 1: classic isolated `+1` modal overflow (e.g., [7, 6, 6, 6, 6, 6, 6]).
+    if modal_m >= 2
+        && modal_freq * 100 >= n_pop * 65
+        && leading_clefs_len <= modal_m
+        && raw_max_staves == modal_m + 1
+    {
+        let mut has_overflow = false;
+        let mut ok = true;
+        for (idx, &c) in pop_counts.iter().enumerate() {
+            if c > modal_m {
+                if c != modal_m + 1 {
+                    ok = false;
+                    break;
+                }
+                let prev_over = idx > 0 && pop_counts[idx - 1] > modal_m;
+                let next_over = idx + 1 < n_pop && pop_counts[idx + 1] > modal_m;
+                if prev_over || next_over {
+                    ok = false;
+                    break;
+                }
+                has_overflow = true;
             }
-            let prev_over = idx > 0 && pop_counts[idx - 1] > modal_m;
-            let next_over = idx + 1 < n_pop && pop_counts[idx + 1] > modal_m;
-            if prev_over || next_over {
-                return None;
-            }
-            has_overflow = true;
+        }
+        if ok && has_overflow {
+            return Some(modal_m);
         }
     }
 
-    has_overflow.then_some(modal_m)
+    // Fast path 2: isolated multi-staff overflow above declared header clefs
+    // (e.g., 7 header clefs with [7, 7, 7, 7, 11, 6, 6] where one isolated bar
+    // overflows past `leading_clefs_len` while >= 65% of bars stay within header).
+    if leading_clefs_len >= 2 && raw_max_staves > leading_clefs_len {
+        let within_hdr = pop_counts.iter().filter(|&&c| c <= leading_clefs_len).count();
+        if within_hdr * 100 >= n_pop * 65 {
+            let mut has_overflow = false;
+            for (idx, &c) in pop_counts.iter().enumerate() {
+                if c > leading_clefs_len {
+                    let prev_over = idx > 0 && pop_counts[idx - 1] > leading_clefs_len;
+                    let next_over = idx + 1 < n_pop && pop_counts[idx + 1] > leading_clefs_len;
+                    if prev_over || next_over {
+                        return None;
+                    }
+                    has_overflow = true;
+                }
+            }
+            if has_overflow {
+                return Some(leading_clefs_len);
+            }
+        }
+    }
+
+    None
 }
 
 /// Open tie-chain state keyed by `(step, octave, alter)`:
@@ -1156,6 +1182,13 @@ fn decode_inner(
     // Per-measure voice cursors (offsets within the measure); segment 0
     // is created lazily by the first event.
     let mut voices: Vec<f64> = vec![0.0];
+    // Number of times each voice cursor has wrapped past `barlen` in lenient mode
+    // (keeps overflowing beats inside the current bar on fresh non-colliding voices
+    // instead of spilling into the next measure / creating trailing empty bars).
+    let mut voice_wraps: Vec<u32> = vec![0];
+    // Maximum voice duration seen across all staves in the current measure
+    // (accurate even after `<staff>` resets `voices`).
+    let mut measure_max_dur: f64 = 0.0;
     let mut seg = 0usize;
     // Last placed note onset per segment (for `chord` tones).
     let mut last_onset: Vec<Option<f64>> = vec![None];
@@ -1171,9 +1204,15 @@ fn decode_inner(
     let mut spans: Vec<Vec<(u32, u32)>> = vec![Vec::new()];
     let mut pending_spans: Vec<(u32, u32)> = Vec::new();
     // Lenient-mode span tracking for slurs, hairpins, and `<txt>...</txt>`.
+    // Open hairpins record `(open_measure, explicit_st, seg, open_barlen)` per staff
+    // so unclosed wedges auto-emit a matching `<wedge type="stop"/>` on the same staff.
     let mut open_slurs: Vec<usize> = vec![0];
-    let mut open_hairpin = false;
-    let mut open_num_hairpins = [false; 3];
+    let mut open_hairpins: std::collections::BTreeMap<usize, (u32, Option<usize>, usize, f64)> =
+        std::collections::BTreeMap::new();
+    let mut open_num_hairpins: std::collections::BTreeMap<
+        (usize, u8),
+        (u32, Option<usize>, usize, f64),
+    > = std::collections::BTreeMap::new();
     let mut in_txt = false;
     // Open tie chain: ((step, octave, alter), seg, onset, dur_acc,
     // marks). Only used when `merge_ties` is set.
@@ -1315,26 +1354,64 @@ fn decode_inner(
                             *s = 0;
                         }
                     }
-                    if open_hairpin {
-                        open_hairpin = false;
-                        warnings.unclosed_spans += 1;
-                    }
-                    for slot in &mut open_num_hairpins {
-                        if *slot {
-                            *slot = false;
+                    if !open_hairpins.is_empty() {
+                        let single_staff = leading_clefs.len() <= 1 && !has_explicit_staff;
+                        for (_st, (open_m, open_est, open_seg, open_barlen)) in
+                            std::mem::take(&mut open_hairpins)
+                        {
                             warnings.unclosed_spans += 1;
+                            if single_staff {
+                                let a = attr_for(&mut measure_attrs, open_m + 1);
+                                a.push_hairpin("stop");
+                                a.timed_events.push(TimedEvent {
+                                    onset_beats: open_barlen,
+                                    kind: "hairpin".to_string(),
+                                    value: "stop".to_string(),
+                                });
+                            } else {
+                                seg_hairpins.push((
+                                    open_m,
+                                    open_est,
+                                    open_seg,
+                                    open_barlen,
+                                    "stop".to_string(),
+                                ));
+                            }
                         }
                     }
-                    if voices.iter().any(|&v| v > 0.0) {
+                    if !open_num_hairpins.is_empty() {
+                        let single_staff = leading_clefs.len() <= 1 && !has_explicit_staff;
+                        for ((_st, num), (open_m, open_est, open_seg, open_barlen)) in
+                            std::mem::take(&mut open_num_hairpins)
+                        {
+                            warnings.unclosed_spans += 1;
+                            let te = TimedEvent {
+                                onset_beats: open_barlen,
+                                kind: "hairpin-num".to_string(),
+                                value: format!("{num}:stop"),
+                            };
+                            if single_staff {
+                                let a = attr_for(&mut measure_attrs, open_m + 1);
+                                a.push_hairpin("stop");
+                                a.timed_events.push(te);
+                            } else {
+                                seg_timed.push((open_m, open_est, open_seg, te));
+                            }
+                        }
+                    }
+                    if voices.iter().any(|&v| v > 0.0) || measure_max_dur > 0.0 {
                         bar_start += barlen;
                         measure += 1;
                         measure_bar_starts.push(bar_start);
                         measure_staff_counts.push(1);
                     }
+                    measure_max_dur = 0.0;
                     sys_break_measures.insert(measure);
                     cur_staff_idx = 0;
                     voices.clear();
                     voices.push(0.0);
+                    voice_wraps.clear();
+                    voice_wraps.push(0);
                     seg = 0;
                     last_onset.clear();
                     last_onset.push(None);
@@ -1381,18 +1458,34 @@ fn decode_inner(
             if let Some(style) = barline_right_of(t) {
                 attr_for(&mut measure_attrs, measure + 1).barline_right = Some(style.to_string());
             }
-            let is_pickup = measure_attrs
+            let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
+            let actual = measure_max_dur.max(cur_max);
+            measure_max_dur = 0.0;
+            let explicit_pickup = measure_attrs
                 .iter()
                 .rev()
                 .find(|a| a.measure == measure + 1)
                 .and_then(|a| a.full.as_deref())
                 .is_some_and(|f| f.pickup);
-            let advance = if is_pickup {
-                let actual = voices.iter().copied().fold(0.0f64, f64::max);
+            let implicit_pickup = lenient
+                && !explicit_pickup
+                && measure == 0
+                && actual > 1e-6
+                && actual <= barlen * 0.75 + 1e-6
+                && toks[i + 1..].iter().any(|&tk| {
+                    tk == "bar"
+                        || barline_right_of(tk).is_some()
+                        || written_dur(tk).is_some()
+                        || tk == "rest"
+                        || tk == "bar-rest"
+                });
+            let advance = if explicit_pickup || implicit_pickup {
                 if actual > 1e-6 && actual < barlen {
-                    if let Some(f) = attr_for(&mut measure_attrs, measure + 1).full.as_deref_mut() {
-                        f.pickup_beats = Some(actual);
-                    }
+                    let f = attr_for(&mut measure_attrs, measure + 1)
+                        .full
+                        .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                    f.pickup = true;
+                    f.pickup_beats = Some(actual);
                     actual
                 } else {
                     barlen
@@ -1407,6 +1500,8 @@ fn decode_inner(
             cur_staff_idx = 0;
             voices.clear();
             voices.push(0.0);
+            voice_wraps.clear();
+            voice_wraps.push(0);
             seg = 0;
             last_onset.clear();
             last_onset.push(None);
@@ -1445,6 +1540,8 @@ fn decode_inner(
                     pending_spans.clear();
                 }
             }
+            let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
+            measure_max_dur = measure_max_dur.max(cur_max);
             has_explicit_staff = true;
             cur_staff_idx += 1;
             max_staff_idx = max_staff_idx.max(cur_staff_idx);
@@ -1453,6 +1550,8 @@ fn decode_inner(
             }
             voices.clear();
             voices.push(0.0);
+            voice_wraps.clear();
+            voice_wraps.push(0);
             seg = 0;
             last_onset.clear();
             last_onset.push(None);
@@ -2018,25 +2117,42 @@ fn decode_inner(
                 Some((n, k))
             });
             if let Some((num, kind)) = numbered {
+                let target_seg = resolve_target_seg(&toks, i + 1, seg);
+                let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+                let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
                 if lenient {
-                    let slot = (num as usize).saturating_sub(1);
+                    let key = (cur_staff_idx, num);
                     if kind == "stop" {
-                        if !open_num_hairpins[slot] {
+                        if open_num_hairpins.remove(&key).is_none() {
                             warnings.orphan_closers += 1;
                             i += 1;
                             continue;
                         }
-                        open_num_hairpins[slot] = false;
                     } else {
-                        if open_num_hairpins[slot] {
+                        if let Some((open_m, open_est, open_seg, open_barlen)) =
+                            open_num_hairpins.insert(key, (measure, explicit_st, target_seg, barlen))
+                        {
                             warnings.unclosed_spans += 1;
+                            let close_onset = if open_m == measure {
+                                onset_beats
+                            } else {
+                                open_barlen
+                            };
+                            let close_te = TimedEvent {
+                                onset_beats: close_onset,
+                                kind: "hairpin-num".to_string(),
+                                value: format!("{num}:stop"),
+                            };
+                            if leading_clefs.len() <= 1 && !has_explicit_staff {
+                                let a = attr_for(&mut measure_attrs, open_m + 1);
+                                a.push_hairpin("stop");
+                                a.timed_events.push(close_te);
+                            } else {
+                                seg_timed.push((open_m, open_est, open_seg, close_te));
+                            }
                         }
-                        open_num_hairpins[slot] = true;
                     }
                 }
-                let target_seg = resolve_target_seg(&toks, i + 1, seg);
-                let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-                let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
                 let te = TimedEvent {
                     onset_beats,
                     kind: "hairpin-num".to_string(),
@@ -2052,33 +2168,53 @@ fn decode_inner(
                 i += 1;
                 continue;
             }
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
             let hp = match short {
-                "cresc-start" => {
+                "cresc-start" | "dim-start" => {
                     if lenient {
-                        if open_hairpin {
+                        if let Some((open_m, open_est, open_seg, open_barlen)) = open_hairpins
+                            .insert(cur_staff_idx, (measure, explicit_st, target_seg, barlen))
+                        {
                             warnings.unclosed_spans += 1;
+                            let close_onset = if open_m == measure {
+                                onset_beats
+                            } else {
+                                open_barlen
+                            };
+                            if leading_clefs.len() <= 1 && !has_explicit_staff {
+                                let a = attr_for(&mut measure_attrs, open_m + 1);
+                                a.push_hairpin("stop");
+                                a.timed_events.push(TimedEvent {
+                                    onset_beats: close_onset,
+                                    kind: "hairpin".to_string(),
+                                    value: "stop".to_string(),
+                                });
+                            } else {
+                                seg_hairpins.push((
+                                    open_m,
+                                    open_est,
+                                    open_seg,
+                                    close_onset,
+                                    "stop".to_string(),
+                                ));
+                            }
                         }
-                        open_hairpin = true;
                     }
-                    "cresc"
-                }
-                "dim-start" => {
-                    if lenient {
-                        if open_hairpin {
-                            warnings.unclosed_spans += 1;
-                        }
-                        open_hairpin = true;
+                    if short == "cresc-start" {
+                        "cresc"
+                    } else {
+                        "dim"
                     }
-                    "dim"
                 }
                 "stop" => {
                     if lenient {
-                        if !open_hairpin {
+                        if open_hairpins.remove(&cur_staff_idx).is_none() {
                             warnings.orphan_closers += 1;
                             i += 1;
                             continue;
                         }
-                        open_hairpin = false;
                     }
                     "stop"
                 }
@@ -2089,9 +2225,6 @@ fn decode_inner(
                 }
                 _ => return Err(format!("unexpected token {t:?} in measure {measure}")),
             };
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
-            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
             if leading_clefs.len() <= 1 && !has_explicit_staff {
                 let a = attr_for(&mut measure_attrs, measure + 1);
                 a.push_hairpin(hp);
@@ -2197,6 +2330,7 @@ fn decode_inner(
             };
             while voices.len() < n {
                 voices.push(0.0);
+                voice_wraps.push(0);
                 last_onset.push(None);
                 spans.push(Vec::new());
             }
@@ -2550,6 +2684,17 @@ fn decode_inner(
             warnings.skipped_tokens += 1;
             chord = false;
         }
+        if !chord && !is_grace && lenient && barlen > 1e-6 && voices[seg] >= barlen - 1e-6 {
+            // Lenient overflow wrap: when a voice cursor reaches or exceeds `barlen`
+            // within an explicit measure (e.g., Piano RH+LH concatenated without `<staff>`
+            // in `beach-prayer`), wrap onto a fresh non-colliding voice at beat 0 of the
+            // same bar rather than spilling notes into the next measure or creating a
+            // spurious trailing measure.
+            voices[seg] = 0.0;
+            voice_wraps[seg] = voice_wraps[seg].saturating_add(1);
+            last_onset[seg] = None;
+        }
+        let eff_voice = (seg as u32 + 1).saturating_add(voice_wraps[seg].saturating_mul(4));
         if chord {
             let onset = last_onset[seg]
                 .ok_or_else(|| format!("dangling chord marker in measure {measure}"))?;
@@ -2570,7 +2715,7 @@ fn decode_inner(
                         pitch,
                         onset,
                         performed,
-                        seg as u32 + 1,
+                        eff_voice,
                         measure,
                         cur_staff_idx,
                         seg,
@@ -2588,7 +2733,7 @@ fn decode_inner(
                     emitted_note_indices.push(None);
                 }
             } else {
-                let mut note = mk_note(pitch, onset, performed, seg as u32 + 1, &mods, cur_tuplet);
+                let mut note = mk_note(pitch, onset, performed, eff_voice, &mods, cur_tuplet);
                 note.tie_start = tie_start;
                 note.tie_stop = tie_stop;
                 if is_grace {
@@ -2622,7 +2767,7 @@ fn decode_inner(
                             pitch,
                             onset,
                             performed,
-                            seg as u32 + 1,
+                            eff_voice,
                             measure,
                             cur_staff_idx,
                             seg,
@@ -2640,7 +2785,7 @@ fn decode_inner(
                     }
                 } else {
                     let mut note =
-                        mk_note(pitch, onset, performed, seg as u32 + 1, &mods, cur_tuplet);
+                        mk_note(pitch, onset, performed, eff_voice, &mods, cur_tuplet);
                     note.tie_start = tie_start;
                     note.tie_stop = tie_stop;
                     if is_grace {
@@ -2662,7 +2807,7 @@ fn decode_inner(
                     cur_staff_idx,
                     onset,
                     if is_grace { dur_written } else { performed },
-                    seg as u32 + 1,
+                    eff_voice,
                     &mods,
                     is_grace,
                     if is_grace { None } else { cur_tuplet },
@@ -2695,12 +2840,49 @@ fn decode_inner(
         if unclosed_slurs > 0 {
             warnings.unclosed_spans += unclosed_slurs;
         }
-        if open_hairpin {
-            warnings.unclosed_spans += 1;
-        }
-        for slot in open_num_hairpins {
-            if slot {
+        if !open_hairpins.is_empty() {
+            let single_staff = leading_clefs.len() <= 1 && !has_explicit_staff;
+            for (_st, (open_m, open_est, open_seg, open_barlen)) in
+                std::mem::take(&mut open_hairpins)
+            {
                 warnings.unclosed_spans += 1;
+                if single_staff {
+                    let a = attr_for(&mut measure_attrs, open_m + 1);
+                    a.push_hairpin("stop");
+                    a.timed_events.push(TimedEvent {
+                        onset_beats: open_barlen,
+                        kind: "hairpin".to_string(),
+                        value: "stop".to_string(),
+                    });
+                } else {
+                    seg_hairpins.push((
+                        open_m,
+                        open_est,
+                        open_seg,
+                        open_barlen,
+                        "stop".to_string(),
+                    ));
+                }
+            }
+        }
+        if !open_num_hairpins.is_empty() {
+            let single_staff = leading_clefs.len() <= 1 && !has_explicit_staff;
+            for ((_st, num), (open_m, open_est, open_seg, open_barlen)) in
+                std::mem::take(&mut open_num_hairpins)
+            {
+                warnings.unclosed_spans += 1;
+                let te = TimedEvent {
+                    onset_beats: open_barlen,
+                    kind: "hairpin-num".to_string(),
+                    value: format!("{num}:stop"),
+                };
+                if single_staff {
+                    let a = attr_for(&mut measure_attrs, open_m + 1);
+                    a.push_hairpin("stop");
+                    a.timed_events.push(te);
+                } else {
+                    seg_timed.push((open_m, open_est, open_seg, te));
+                }
             }
         }
     }
@@ -2777,8 +2959,11 @@ fn decode_inner(
                         .is_some_and(|&cnt| cnt > modal_m)
                 {
                     let base_voice = target_max_voice.get(m).copied().unwrap_or(0);
+                    let overflow_slot = (*st_idx - modal_m) as u32;
                     *st_idx = target_st;
-                    n.voice = base_voice + n.voice.max(1);
+                    n.voice = base_voice
+                        .saturating_add(overflow_slot.saturating_mul(4))
+                        .saturating_add(n.voice.max(1));
                 }
             }
             for cnt in &mut measure_staff_counts {
@@ -2799,6 +2984,111 @@ fn decode_inner(
             } else {
                 ('G', 2, None)
             });
+        }
+        // Grand-staff missing-`<staff>` recovery: when a 2-staff score (`k == 2`,
+        // e.g. Piano `clef-G-2 ... clef-F-4`) has `<staff>` in at least one measure
+        // (`has_explicit_staff == true`) but drops `<staff>` in other measures that
+        // emit multiple voices (`voice-1`, `voice-2`, `voice-3+`), partition those
+        // single-staff measures across staves 0..2 using `assign_segments_to_staves`
+        // instead of dumping all voices onto staff 1 and leaving staff 2 empty.
+        let mut implicit_split_maps: std::collections::BTreeMap<u32, Vec<(usize, u32)>> =
+            std::collections::BTreeMap::new();
+        if k == 2 {
+            let clef_gap = (clef_center_midi(clefs[0].0, clefs[0].1, clefs[0].2)
+                - clef_center_midi(clefs[1].0, clefs[1].1, clefs[1].2))
+            .abs();
+            let mut running_midi: Vec<Option<f64>> = vec![None; 2];
+            let mut full_acc = [(0.0f64, 0usize); 2];
+            for (m, st_idx, n) in &tagged_notes {
+                let cnt = measure_staff_counts.get(*m as usize).copied().unwrap_or(2);
+                if cnt >= 2 && !n.rest {
+                    if let Some(p_str) = n.pitch.as_deref() {
+                        if let Ok(parsed) = crate::pitch::parse_pitch(p_str) {
+                            let st = (*st_idx).min(1);
+                            let midi = crate::pitch::pitch_to_midi(
+                                parsed.step,
+                                parsed.alter,
+                                parsed.octave,
+                            );
+                            full_acc[st].0 += midi as f64;
+                            full_acc[st].1 += 1;
+                        }
+                    }
+                }
+            }
+            for st in 0..2 {
+                if full_acc[st].1 > 0 {
+                    running_midi[st] = Some(full_acc[st].0 / full_acc[st].1 as f64);
+                }
+            }
+            let mut single_by_meas: std::collections::BTreeMap<u32, Vec<(f64, usize, bool)>> =
+                std::collections::BTreeMap::new();
+            for (m, _st_idx, n) in &tagged_notes {
+                if measure_staff_counts.get(*m as usize).copied() == Some(1) {
+                    let seg_idx = (n.voice.saturating_sub(1) % 4) as usize;
+                    let entry = single_by_meas.entry(*m).or_default();
+                    if entry.len() <= seg_idx {
+                        entry.resize(seg_idx + 1, (0.0, 0, false));
+                    }
+                    entry[seg_idx].2 = true;
+                    if !n.rest {
+                        if let Some(p_str) = n.pitch.as_deref() {
+                            if let Ok(parsed) = crate::pitch::parse_pitch(p_str) {
+                                let midi = crate::pitch::pitch_to_midi(
+                                    parsed.step,
+                                    parsed.alter,
+                                    parsed.octave,
+                                );
+                                entry[seg_idx].0 += midi as f64;
+                                entry[seg_idx].1 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            for (m, stats) in single_by_meas {
+                let distinct_segs = stats.iter().filter(|s| s.2).count();
+                let has_voice3_plus = stats.len() >= 3;
+                if distinct_segs >= 2 && (has_voice3_plus || clef_gap >= 10.0) {
+                    let means: Vec<Option<f64>> = stats
+                        .iter()
+                        .map(|&(sum, cnt, _)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                        .collect();
+                    let map = assign_segments_to_staves(&means, &clefs, &running_midi);
+                    let mut staff_acc = [(0.0f64, 0usize); 2];
+                    for (seg_idx, &(st, _)) in map.iter().enumerate() {
+                        if st < 2 && seg_idx < stats.len() {
+                            staff_acc[st].0 += stats[seg_idx].0;
+                            staff_acc[st].1 += stats[seg_idx].1;
+                        }
+                    }
+                    for st in 0..2 {
+                        if staff_acc[st].1 > 0 {
+                            let cur_mean = staff_acc[st].0 / staff_acc[st].1 as f64;
+                            running_midi[st] = Some(match running_midi[st] {
+                                Some(prev) => 0.7 * prev + 0.3 * cur_mean,
+                                None => cur_mean,
+                            });
+                        }
+                    }
+                    implicit_split_maps.insert(m, map);
+                    if let Some(cnt) = measure_staff_counts.get_mut(m as usize) {
+                        *cnt = 2;
+                    }
+                }
+            }
+            if !implicit_split_maps.is_empty() {
+                for (m, st_idx, n) in &mut tagged_notes {
+                    if let Some(map) = implicit_split_maps.get(m) {
+                        let wrap_off = ((n.voice.saturating_sub(1)) / 4) * 4;
+                        let seg_idx = (n.voice.saturating_sub(1) % 4) as usize;
+                        if let Some(&(assigned_st, local_voice)) = map.get(seg_idx) {
+                            *st_idx = assigned_st;
+                            n.voice = local_voice.saturating_add(wrap_off);
+                        }
+                    }
+                }
+            }
         }
         let total_notes = tagged_notes.len();
         // Cutaway / reduced-staff system alignment: when a multi-staff score
@@ -2942,20 +3232,29 @@ fn decode_inner(
             let st = map_staff(m, st_idx);
             part_notes[st].push(n);
         }
+        let map_staff_seg = |m: u32, explicit_st: Option<usize>, s_idx: usize| -> usize {
+            if let Some(map) = implicit_split_maps.get(&m) {
+                return map
+                    .get(s_idx)
+                    .map(|&(st, _)| st)
+                    .unwrap_or_else(|| s_idx.min(k - 1));
+            }
+            map_staff(m, explicit_st.unwrap_or(0))
+        };
         let mut part_measure_attrs: Vec<Vec<MeasureAttr>> = vec![Vec::new(); k];
-        for (m, explicit_st, _s_idx, sign, line, oct) in seg_clefs {
-            let st = map_staff(m, explicit_st.unwrap_or(0));
+        for (m, explicit_st, s_idx, sign, line, oct) in seg_clefs {
+            let st = map_staff_seg(m, explicit_st, s_idx);
             let a = attr_for(&mut part_measure_attrs[st], m + 1);
             a.clef_sign = Some(sign);
             a.clef_line = Some(line);
             a.clef_octave_change = oct;
         }
-        for (m, explicit_st, _s_idx, fifths) in seg_keys {
-            let st = map_staff(m, explicit_st.unwrap_or(0));
+        for (m, explicit_st, s_idx, fifths) in seg_keys {
+            let st = map_staff_seg(m, explicit_st, s_idx);
             attr_for(&mut part_measure_attrs[st], m + 1).key_fifths = Some(fifths);
         }
-        for (m, explicit_st, _s_idx, onset_beats, d) in seg_dyns {
-            let st = map_staff(m, explicit_st.unwrap_or(0));
+        for (m, explicit_st, s_idx, onset_beats, d) in seg_dyns {
+            let st = map_staff_seg(m, explicit_st, s_idx);
             let a = attr_for(&mut part_measure_attrs[st], m + 1);
             a.push_dynamic(&d);
             a.timed_events.push(TimedEvent {
@@ -2964,8 +3263,8 @@ fn decode_inner(
                 value: d,
             });
         }
-        for (m, explicit_st, _s_idx, onset_beats, h) in seg_hairpins {
-            let st = map_staff(m, explicit_st.unwrap_or(0));
+        for (m, explicit_st, s_idx, onset_beats, h) in seg_hairpins {
+            let st = map_staff_seg(m, explicit_st, s_idx);
             let a = attr_for(&mut part_measure_attrs[st], m + 1);
             a.push_hairpin(&h);
             a.timed_events.push(TimedEvent {
@@ -2974,8 +3273,8 @@ fn decode_inner(
                 value: h,
             });
         }
-        for (m, explicit_st, _s_idx, te) in seg_timed {
-            let st = map_staff(m, explicit_st.unwrap_or(0));
+        for (m, explicit_st, s_idx, te) in seg_timed {
+            let st = map_staff_seg(m, explicit_st, s_idx);
             attr_for(&mut part_measure_attrs[st], m + 1)
                 .timed_events
                 .push(te);
@@ -5544,5 +5843,186 @@ mod tests {
             7,
             "7 header clefs must NOT be folded to 6 parts"
         );
+    }
+
+    #[test]
+    fn grand_staff_missing_staff_routes_voice3_and_bass_to_staff2() {
+        use super::decode_bekern_unmerged_lenient;
+        use crate::{parse_score, to_musicxml, validate_musicxml};
+
+        // Regression (cdr-chopin-mazurka06-2): m0 has `<staff>`, m1 drops `<staff>`
+        // with `voice-1` (RH) + `voice-2` (inner) + `voice-3` (LH bass), and m2 drops
+        // `<staff>` with `voice-1` (RH) + `voice-2` (LH bass).
+        let stream = "clef-G-2 key+4 time-3-4 clef-F-4 key+4 time-3-4 \
+            voice-1 quarter G 4 a1 half G 4 a1 <staff> quarter B 3 a1 half A 3 a1 voice-3 quarter G 2 a1 half D 3 a1 bar \
+            voice-1 quarter G 4 a1 half G 4 a1 voice-2 quarter D 4 a1 half C 4 a1 voice-3 quarter G 2 a1 chord quarter D 3 a1 half G 2 a1 bar \
+            voice-1 quarter G 5 a1 half F 5 a1 voice-2 quarter B 2 a1 half G 3 a1 bar";
+
+        let (dec, _w) = decode_bekern_unmerged_lenient(stream).expect("grand staff decodes");
+        assert_eq!(dec.parts.len(), 2, "must remain 2-staff piano");
+
+        // Bar 1 (onset 3.0..6.0) and Bar 2 (onset 6.0..9.0) must populate Staff 2 (parts[1])!
+        let m1_staff2: Vec<_> = dec.parts[1]
+            .notes
+            .iter()
+            .filter(|n| !n.rest && n.onset >= 3.0 - 1e-6 && n.onset < 6.0 - 1e-6)
+            .filter_map(|n| n.pitch.as_deref())
+            .collect();
+        let m2_staff2: Vec<_> = dec.parts[1]
+            .notes
+            .iter()
+            .filter(|n| !n.rest && n.onset >= 6.0 - 1e-6 && n.onset < 9.0 - 1e-6)
+            .filter_map(|n| n.pitch.as_deref())
+            .collect();
+        assert!(
+            m1_staff2.contains(&"G#2") && m1_staff2.contains(&"D#3"),
+            "m1 voice-3 bass notes must route to Staff 2, got {m1_staff2:?}"
+        );
+        assert!(
+            m2_staff2.contains(&"B#2") && m2_staff2.contains(&"G#3"),
+            "m2 voice-2 bass notes must route to Staff 2, got {m2_staff2:?}"
+        );
+
+        let (score, _) = parse_score(&dec).expect("parse");
+        let mut losses = Default::default();
+        let xml = to_musicxml(&score, &mut losses);
+        assert!(xml.contains("<staves>2</staves>"));
+        assert!(validate_musicxml(&xml).is_empty());
+    }
+
+    #[test]
+    fn lenient_voice_overflow_wraps_within_bar_without_trailing_empty_measure() {
+        use super::decode_bekern_unmerged_lenient;
+        use crate::{parse_score, to_musicxml, validate_musicxml};
+
+        // Regression (cdr-beach-prayer): 6 staves, 2 bars of 4/4, Staff 5 has 16 eighths
+        // (8.0 beats = 2 * barlen) in voice-1 before voice-2 and `<staff>`.
+        let hdr = "clef-G-2 key-3 time-4-4 ".repeat(6);
+        let staff5 = "eighth G 4 eighth B 4 a-1 eighth G 4 eighth B 4 a-1 \
+            eighth G 4 eighth B 4 a-1 eighth G 4 eighth B 4 a-1 \
+            eighth E 4 a-1 eighth B 3 a-1 eighth D 4 eighth B 3 a-1 \
+            eighth E 4 a-1 eighth B 3 a-1 eighth D 4 eighth B 3 a-1 \
+            voice-2 quarter G 4 quarter G 4 quarter G 4 quarter G 4 ";
+        let bar = format!(
+            "voice-1 whole B 4 a-1 <staff> whole E 4 a-1 <staff> whole G 4 \
+             <staff> whole B 3 a-1 <staff> {staff5}<staff> whole E 4 a-1 bar "
+        );
+        let stream = format!("{hdr}{bar}{bar}");
+        let (dec, _w) = decode_bekern_unmerged_lenient(&stream).expect("beach-prayer decodes");
+        assert_eq!(dec.parts.len(), 6);
+
+        let (score, _) = parse_score(&dec).expect("parse");
+        assert_eq!(
+            score.measure_count(),
+            2,
+            "voice overflow must wrap within bar instead of creating a spurious 3rd measure"
+        );
+        let mut losses = Default::default();
+        let xml = to_musicxml(&score, &mut losses);
+        assert!(validate_musicxml(&xml).is_empty());
+    }
+
+    #[test]
+    fn isolated_multi_staff_overflow_above_header_folds_cleanly() {
+        use super::decode_bekern_unmerged_lenient;
+
+        // Regression (aloha-oe overflow): 7 header clefs, [7, 7, 7, 7, 11, 6, 6] staves.
+        let hdr = "clef-G-2 key+1 time-4-4 ".repeat(7);
+        let mk_bar = |n: usize| -> String {
+            let mut s = String::from("voice-1 ");
+            for idx in 0..n {
+                if idx > 0 {
+                    s.push_str("<staff> ");
+                }
+                s.push_str("whole G 4 ");
+            }
+            s.push_str("bar ");
+            s
+        };
+        let stream = format!(
+            "{hdr}{}{}{}{}",
+            mk_bar(7).repeat(4),
+            mk_bar(11),
+            mk_bar(6),
+            mk_bar(6)
+        );
+        let (dec, _w) = decode_bekern_unmerged_lenient(&stream).expect("overflow decodes");
+        assert_eq!(
+            dec.parts.len(),
+            7,
+            "isolated 11-staff overflow bar must fold to 7 header staves"
+        );
+    }
+
+    #[test]
+    fn lenient_auto_closes_unclosed_hairpins_per_staff() {
+        use super::decode_bekern_unmerged_lenient;
+        use crate::{parse_score, to_musicxml, validate_musicxml};
+
+        // 1. Single-staff: unclosed cresc before dim, then unclosed dim before EOF.
+        let single = "clef-G-2 key+0 time-4-4 \
+            voice-1 hairpin-cresc-start half C 4 hairpin-dim-start half D 4 bar \
+            voice-1 whole E 4 bar";
+        let (dec1, w1) = decode_bekern_unmerged_lenient(single).expect("single hairpin decodes");
+        assert_eq!(w1.unclosed_spans, 2);
+        let (sc1, _) = parse_score(&dec1).expect("parse single");
+        let mut losses1 = Default::default();
+        let xml1 = to_musicxml(&sc1, &mut losses1);
+        assert_eq!(xml1.matches("<wedge type=\"crescendo\"").count(), 1);
+        assert_eq!(xml1.matches("<wedge type=\"diminuendo\"").count(), 1);
+        assert_eq!(
+            xml1.matches("<wedge type=\"stop\"").count(),
+            2,
+            "every unclosed hairpin must auto-emit a matching <wedge type=\"stop\"/>"
+        );
+        assert!(validate_musicxml(&xml1).is_empty());
+
+        // 2. Multi-staff: staff 2 has unclosed cresc before EOF while staff 1 is clean.
+        let multi = "clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> hairpin-cresc-start quarter C 3 quarter D 3 quarter E 3 quarter F 3 bar";
+        let (dec2, w2) = decode_bekern_unmerged_lenient(multi).expect("multi hairpin decodes");
+        assert_eq!(w2.unclosed_spans, 1);
+        let (sc2, _) = parse_score(&dec2).expect("parse multi");
+        let mut losses2 = Default::default();
+        let xml2 = to_musicxml(&sc2, &mut losses2);
+        assert_eq!(xml2.matches("<wedge type=\"crescendo\"").count(), 1);
+        assert_eq!(xml2.matches("<wedge type=\"stop\"").count(), 1);
+        assert!(validate_musicxml(&xml2).is_empty());
+    }
+
+    #[test]
+    fn lenient_detects_implicit_pickup_m0_without_padding() {
+        use super::decode_bekern_unmerged_lenient;
+        use crate::{parse_score, to_musicxml, validate_musicxml};
+
+        // Single-staff pickup (ryans-hornpipe: 2/2 = 4 beats, m0 = 1 beat).
+        let single = "clef-G-2 key-2 time-2-2 \
+            voice-1 eighth F 4 dot 16th E 4 a-1 bar \
+            voice-1 quarter D 4 quarter F 4 quarter B 4 a-1 quarter D 5 bar";
+        let (dec1, _) = decode_bekern_unmerged_lenient(single).expect("pickup decodes");
+        let (sc1, _) = parse_score(&dec1).expect("parse pickup");
+        let mut losses1 = Default::default();
+        let xml1 = to_musicxml(&sc1, &mut losses1);
+        assert!(
+            xml1.contains("<measure number=\"0\" implicit=\"yes\">"),
+            "m0 pickup must emit implicit=\"yes\""
+        );
+        assert!(
+            !xml1.contains("<rest/>"),
+            "pickup bar must NOT be padded with trailing rests: {xml1}"
+        );
+        assert!(validate_musicxml(&xml1).is_empty());
+
+        // Multi-staff pickup (aloha-oe: 2-staff 4/4, m0 = 1 beat on both staves).
+        let multi = "clef-G-2 key+1 time-4-4 clef-F-4 key+1 time-4-4 \
+            voice-1 eighth D 4 eighth G 4 <staff> rest quarter bar \
+            voice-1 whole B 4 <staff> whole G 2 bar";
+        let (dec2, _) = decode_bekern_unmerged_lenient(multi).expect("multi pickup decodes");
+        let (sc2, _) = parse_score(&dec2).expect("parse multi pickup");
+        assert_eq!(sc2.measure_windows()[0], (0, 480), "m0 must be exact 1-beat window");
+        let mut losses2 = Default::default();
+        let xml2 = to_musicxml(&sc2, &mut losses2);
+        assert!(xml2.contains("<measure number=\"0\" implicit=\"yes\">"));
+        assert!(validate_musicxml(&xml2).is_empty());
     }
 }
