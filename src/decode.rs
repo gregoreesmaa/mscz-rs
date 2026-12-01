@@ -744,6 +744,68 @@ fn align_cutaway_staves(
     out
 }
 
+/// Detect isolated single-measure `+1` staff overflow in explicit-`<staff>`
+/// streams (e.g., `[7, 6, 6, 6, 6, 6, 6]` where a single stray `<staff>` splits
+/// a voice-2 chord in one bar while the score actually has `M = 6` staves).
+///
+/// Returns `Some(M)` when:
+/// - There are `>= 4` populated measures,
+/// - The modal staff count `M >= 2` occurs in `>= 65%` of populated measures,
+/// - Header clefs do not declare more than `M` staves (`leading_clefs_len <= M`),
+/// - `raw_max_staves == M + 1` (strictly a `+1` overflow), and
+/// - Every populated measure with `> M` staves is isolated (not adjacent to
+///   another populated measure with `> M` staves, so contiguous multi-measure
+///   systems like a 6-bar 7-staff opening are never folded).
+fn detect_isolated_overflow_modal_staves(
+    measure_staff_counts: &[usize],
+    populated: &[bool],
+    leading_clefs_len: usize,
+    raw_max_staves: usize,
+) -> Option<usize> {
+    let pop_counts: Vec<usize> = measure_staff_counts
+        .iter()
+        .zip(populated.iter())
+        .filter_map(|(&cnt, &is_pop)| is_pop.then_some(cnt))
+        .collect();
+    let n_pop = pop_counts.len();
+    if n_pop < 4 {
+        return None;
+    }
+
+    let mut freq: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for &c in &pop_counts {
+        *freq.entry(c).or_insert(0) += 1;
+    }
+    let (&modal_m, &modal_freq) = freq.iter().max_by_key(|&(&cnt, &f)| (f, cnt))?;
+
+    if modal_m < 2 || modal_freq * 100 < n_pop * 65 {
+        return None;
+    }
+    if leading_clefs_len > modal_m {
+        return None;
+    }
+    if raw_max_staves != modal_m + 1 {
+        return None;
+    }
+
+    let mut has_overflow = false;
+    for (idx, &c) in pop_counts.iter().enumerate() {
+        if c > modal_m {
+            if c != modal_m + 1 {
+                return None;
+            }
+            let prev_over = idx > 0 && pop_counts[idx - 1] > modal_m;
+            let next_over = idx + 1 < n_pop && pop_counts[idx + 1] > modal_m;
+            if prev_over || next_over {
+                return None;
+            }
+            has_overflow = true;
+        }
+    }
+
+    has_overflow.then_some(modal_m)
+}
+
 /// Open tie-chain state keyed by `(step, octave, alter)`:
 /// `(start_measure, staff_idx, seg, onset, dur_acc, mods, tuplet)`.
 type PendingTies = std::collections::BTreeMap<
@@ -2680,7 +2742,56 @@ fn decode_inner(
             full: leading_part_ext.first().cloned().flatten(),
         }]
     } else if has_explicit_staff {
-        let k = leading_clefs.len().max(max_staff_idx + 1).max(1);
+        let num_measures = measure_staff_counts.len();
+        let mut populated = vec![false; num_measures];
+        for &(m, _, _) in &tagged_notes {
+            if let Some(slot) = populated.get_mut(m as usize) {
+                *slot = true;
+            }
+        }
+        let raw_max_staves = max_staff_idx + 1;
+        let overflow_modal = detect_isolated_overflow_modal_staves(
+            &measure_staff_counts,
+            &populated,
+            leading_clefs.len(),
+            raw_max_staves,
+        );
+        if let Some(modal_m) = overflow_modal {
+            let target_st = modal_m - 1;
+            let mut target_max_voice: std::collections::HashMap<u32, u32> =
+                std::collections::HashMap::new();
+            for &(m, st_idx, ref n) in &tagged_notes {
+                if measure_staff_counts
+                    .get(m as usize)
+                    .is_some_and(|&cnt| cnt > modal_m)
+                    && st_idx == target_st
+                {
+                    let e = target_max_voice.entry(m).or_insert(0);
+                    *e = (*e).max(n.voice.max(1));
+                }
+            }
+            for (m, st_idx, n) in &mut tagged_notes {
+                if *st_idx >= modal_m
+                    && measure_staff_counts
+                        .get(*m as usize)
+                        .is_some_and(|&cnt| cnt > modal_m)
+                {
+                    let base_voice = target_max_voice.get(m).copied().unwrap_or(0);
+                    *st_idx = target_st;
+                    n.voice = base_voice + n.voice.max(1);
+                }
+            }
+            for cnt in &mut measure_staff_counts {
+                if *cnt > modal_m {
+                    *cnt = modal_m;
+                }
+            }
+        }
+        let k = if let Some(modal_m) = overflow_modal {
+            modal_m
+        } else {
+            leading_clefs.len().max(raw_max_staves).max(1)
+        };
         let mut clefs = leading_clefs.clone();
         while clefs.len() < k {
             clefs.push(if clefs.len() == 1 {
@@ -2695,7 +2806,6 @@ fn decode_inner(
         // align each contiguous cutaway run monotonically onto the `k` score staves
         // by clef/register/activity continuity instead of stuffing them into `0..m_st`.
         // Measures with full staff count (`m_st >= k`) always use positional identity.
-        let num_measures = measure_staff_counts.len();
         let has_reduced_measure = k >= 2
             && tagged_notes.iter().any(|(m, _, _)| {
                 measure_staff_counts
@@ -5323,5 +5433,116 @@ mod tests {
         assert_eq!(pitches_of(0), vec!["C5", "D5"]);
         assert_eq!(pitches_of(1), vec!["E4", "F4"]);
         assert_eq!(pitches_of(2), vec!["C3", "G2"]);
+    }
+
+    #[test]
+    fn isolated_overflow_staff_folds_into_adjacent_staff_voice2() {
+        use super::decode_bekern_unmerged;
+
+        // Regression (beach-prayer): 6 header clefs and 7 bars with staff counts
+        // [7, 6, 6, 6, 6, 6, 6] (a single stray `<staff>` in bar 1 splits voice 2).
+        // Must fold bar 1's 7th staff into staff 6 as voice 2 instead of allocating
+        // a ghost 7th part across the whole score.
+        let header = "clef-G-2 key-3 time-4-4 ".repeat(6);
+        let bar1 = "voice-1 whole B 4 a-1 <staff> whole E 4 a-1 <staff> whole G 4 \
+            <staff> whole B 3 a-1 <staff> whole G 4 <staff> quarter G 4 quarter G 4 quarter G 4 quarter G 4 \
+            <staff> quarter E 4 a-1 quarter E 4 a-1 quarter E 4 a-1 quarter E 4 a-1 bar ";
+        let bar_norm = "voice-1 whole B 4 a-1 <staff> whole F 4 <staff> whole A 4 a-1 \
+            <staff> whole B 3 a-1 <staff> whole G 4 <staff> whole F 4 bar ";
+        let stream = format!("{header}{bar1}{}", bar_norm.repeat(6));
+
+        let dec = decode_bekern_unmerged(&stream).expect("beach-prayer shape decodes");
+        assert_eq!(
+            dec.parts.len(),
+            6,
+            "isolated +1 overflow bar must not allocate a ghost 7th part"
+        );
+
+        // Staff 6 (index 5) bar 1 (onset < 4.0) should hold both the original
+        // voice-1 G4 quarters AND the folded voice-2 Eb4 quarters.
+        let bar1_staff6: Vec<_> = dec.parts[5]
+            .notes
+            .iter()
+            .filter(|n| n.onset < 4.0 && !n.rest)
+            .collect();
+        let v1_notes: Vec<_> = bar1_staff6.iter().filter(|n| n.voice == 1).collect();
+        let v2_notes: Vec<_> = bar1_staff6.iter().filter(|n| n.voice == 2).collect();
+        assert_eq!(v1_notes.len(), 4, "original 4 quarters remain in voice 1");
+        assert_eq!(v2_notes.len(), 4, "overflow staff 4 quarters fold into voice 2");
+        assert!(v1_notes.iter().all(|n| n.pitch.as_deref() == Some("G4")));
+        assert!(v2_notes.iter().all(|n| n.pitch.as_deref() == Some("Eb4")));
+
+        // Subsequent bars 2..7 on staff 6 stay untouched in voice 1 (6 whole notes).
+        let later_staff6: Vec<_> = dec.parts[5]
+            .notes
+            .iter()
+            .filter(|n| n.onset >= 4.0 && !n.rest)
+            .collect();
+        assert_eq!(later_staff6.len(), 6);
+        assert!(later_staff6.iter().all(|n| n.voice == 1));
+    }
+
+    #[test]
+    fn isolated_overflow_does_not_affect_aloha_oe_or_contiguous_systems() {
+        use super::decode_bekern_unmerged;
+
+        // 1. aloha-oe shape: 7 header clefs, 6 consecutive 7-staff bars + 4 consecutive 3-staff bars.
+        let aloha_header = "clef-G-2 key+1 time-4-4 clef-G-2 key+1 time-4-4 \
+            clef-G-2-8vb key+1 time-4-4 clef-F-4 key+1 time-4-4 \
+            clef-G-2 key+1 time-4-4 clef-G-2 key+1 time-4-4 clef-F-4 key+1 time-4-4 ";
+        let bar7 = "voice-1 bar-rest <staff> bar-rest <staff> bar-rest <staff> bar-rest \
+            <staff> bar-rest <staff> whole G 4 <staff> whole G 2 bar ";
+        let bar3 = "voice-1 whole B 4 <staff> whole D 4 <staff> whole G 2 bar ";
+        let aloha_stream = format!("{aloha_header}{}{}", bar7.repeat(6), bar3.repeat(4));
+        let dec_aloha = decode_bekern_unmerged(&aloha_stream).expect("aloha-oe shape decodes");
+        assert_eq!(dec_aloha.parts.len(), 7, "aloha-oe must keep all 7 parts");
+        for s in 0..4 {
+            assert_eq!(
+                dec_aloha.parts[s].notes.iter().filter(|n| !n.rest).count(),
+                0,
+                "aloha-oe SATB staff {s} must remain rest-only"
+            );
+        }
+        assert_eq!(
+            dec_aloha.parts[4].notes.iter().filter(|n| !n.rest).count(),
+            4,
+            "aloha-oe Solo Voice gets all 4 cutaway bars"
+        );
+        assert_eq!(
+            dec_aloha.parts[5].notes.iter().filter(|n| !n.rest).count(),
+            10,
+            "aloha-oe Piano RH keeps all 10 bars"
+        );
+        assert_eq!(
+            dec_aloha.parts[6].notes.iter().filter(|n| !n.rest).count(),
+            10,
+            "aloha-oe Piano LH keeps all 10 bars"
+        );
+
+        // 2. Contiguous 2-bar M+1 system ([7, 7, 6, 6, 6, 6, 6, 6]) with 6 header clefs:
+        // NOT an isolated outlier -> must keep 7 parts.
+        let hdr6 = "clef-G-2 key+0 time-4-4 ".repeat(6);
+        let b7 = "voice-1 whole C 5 <staff> whole B 4 <staff> whole A 4 <staff> whole G 4 \
+            <staff> whole F 4 <staff> whole E 4 <staff> whole D 4 bar ";
+        let b6 = "voice-1 whole C 5 <staff> whole B 4 <staff> whole A 4 <staff> whole G 4 \
+            <staff> whole F 4 <staff> whole E 4 bar ";
+        let contiguous = format!("{hdr6}{}{}", b7.repeat(2), b6.repeat(6));
+        let dec_contig = decode_bekern_unmerged(&contiguous).expect("contiguous 2-bar decodes");
+        assert_eq!(
+            dec_contig.parts.len(),
+            7,
+            "contiguous 2-bar 7-staff system must NOT be folded"
+        );
+
+        // 3. Header explicitly declares 7 clefs with [7, 6, 6, 6, 6, 6, 6]:
+        // header declares M+1 staves -> must keep 7 parts.
+        let hdr7 = "clef-G-2 key+0 time-4-4 ".repeat(7);
+        let declared7 = format!("{hdr7}{b7}{}", b6.repeat(6));
+        let dec_decl = decode_bekern_unmerged(&declared7).expect("7-clef declared decodes");
+        assert_eq!(
+            dec_decl.parts.len(),
+            7,
+            "7 header clefs must NOT be folded to 6 parts"
+        );
     }
 }
