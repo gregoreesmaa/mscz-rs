@@ -5,7 +5,7 @@
 [![Zero GPL](https://img.shields.io/badge/GPL%20deps-0-brightgreen.svg)](#license)
 [![WASM Ready](https://img.shields.io/badge/wasm32-ready-purple.svg)](#wasm--browser-embedding--feature-flags)
 
-**Native MuseScore 4 (`.mscz` / `.mscx`), MusicXML 3.1/4.0, and canonical `bekern+` — in pure Rust, with zero GPL dependencies.**
+**Generates `.mscz` / `.mscx` files compatible with MuseScore 4, plus MusicXML 3.1/4.0 and canonical `bekern+` — in pure Rust, with zero GPL dependencies.**
 
 ---
 
@@ -13,9 +13,9 @@
 
 Every music app that wants to export `.mscz` or clean MusicXML hits the same wall: shell out to GPL MuseScore, wrestle with heavy Python `music21`, or hand-roll fragile XML.
 
-`mscz` (`mscz-rs`) is a tiny, zero-GPL, pure-Rust engine for native MuseScore 4 `.mscz`, MusicXML 3.1/4.0 (with an explicit loss table), and canonical `bekern+` — embeddable anywhere from CLI tools and OMR pipelines to browsers (WASM).
+`mscz` (`mscz-rs`) is a tiny, zero-GPL, pure-Rust engine that generates `.mscz` / `.mscx` files compatible with MuseScore 4, MusicXML 3.1/4.0 (with an explicit loss table), and canonical `bekern+` — embeddable anywhere from CLI tools and OMR pipelines to browsers (WASM).
 
-- **Native MuseScore 4 `.mscz` archives** (`version="4.20"`): complete `<Part>`, `<Instrument>`, `<Staff>`, `<Clef>`, `<KeySig>`, `<TimeSig>`, `<Chord>`/`<Note>` with exact Tonal Pitch Class (`<tpc>`), `<Rest>`, `<appoggiatura/>` grace notes, GCD-reduced `<location>` spanners (`Tie`, `Slur`, `HairPin`), `<Dynamic>`, `<Articulation>`, `<Fermata>`, `<Lyrics>`, and `<BarLine>` / repeats — packed with `META-INF/container.xml` and `score_style.mss`.
+- **`.mscz` archives compatible with MuseScore 4** (`version="4.20"`): complete `<Part>`, `<Instrument>`, `<Staff>`, `<Clef>`, `<KeySig>`, `<TimeSig>`, `<Chord>`/`<Note>` with exact Tonal Pitch Class (`<tpc>`), `<Rest>`, `<appoggiatura/>` grace notes, GCD-reduced `<location>` spanners (`Tie`, `Slur`, `HairPin`), `<Dynamic>`, `<Articulation>`, `<Fermata>`, `<Lyrics>`, and `<BarLine>` / repeats — packed with `META-INF/container.xml` and `score_style.mss`.
 - **MusicXML 3.1-first (4.0 opt-in)** with measure-exact tick durations, lossless barline-crossing ties, multi-voice `<backup>` layout, and built-in validators.
 - **Explicit `LossTable`**: never silently drops a microtone, clamps an overlap, or approximates a note type — every approximation is structured, countable, and inspectable.
 - **Canonical `bekern+` codec**: bidirectional MusicXML ↔ `bekern+` token streams for optical music recognition (OMR) and symbolic music ML, plus Symbol Error Rate (`ser`) and measure-confidence lattice sidecars.
@@ -64,7 +64,7 @@ Generate a sample score, export `.mscz`, pack a full validated bundle, and round
 # 1. Write a starter note-list JSON file
 mscz example --out example-notes.json
 
-# 2. Convert straight to a native MuseScore 4 .mscz file
+# 2. Convert straight to a `.mscz` file compatible with MuseScore 4
 mscz mscz --input example-notes.json --out example.mscz
 
 # 3. Full bundle: .musicxml + .mscx + .mscz + loss.json + validation.json
@@ -87,7 +87,7 @@ mscz bekern2musicxml --input page-bekern.txt --out out/
 |---|---|
 | `mscz example` | Write a two-bar starter note-list JSON file |
 | `mscz serialize` | Note-list JSON → `<stem>.musicxml` + `loss.json` |
-| `mscz mscz` | Note-list JSON → native MuseScore 4 `.mscz` |
+| `mscz mscz` | Note-list JSON → `.mscz` file compatible with MuseScore 4 |
 | `mscz pack` | Full pipeline: `.musicxml` + `.mscx` + `.mscz` + `loss.json` + `validation.json` (plus optional `--lattice-in`) |
 | `mscz validate` | Run structural & duration-sum validators over note-list JSON, MusicXML, and `.mscz` |
 | `mscz import` | MusicXML 3.1 → canonical note-list JSON (whole score or per-page with `--pages`) |
@@ -224,7 +224,7 @@ cargo check --no-default-features --target wasm32-unknown-unknown
 Explore end-to-end workflows in [`examples/`](examples/):
 
 - [`examples/01_compose_two_voice.rs`](examples/01_compose_two_voice.rs) — Compose a two-voice miniature prelude with slurs, articulations, cross-bar ties, and an intentional microtone; export MusicXML 3.1 + native `.mscz` and inspect `LossTable`.
-- [`examples/02_musicxml_to_mscz.rs`](examples/02_musicxml_to_mscz.rs) — Import an OpenScore MusicXML 3.1 file (`tests/fixtures/ds0001.musicxml` by default), pack a validated native MuseScore 4 `.mscz` archive.
+- [`examples/02_musicxml_to_mscz.rs`](examples/02_musicxml_to_mscz.rs) — Import an OpenScore MusicXML 3.1 file (`tests/fixtures/ds0001.musicxml` by default), pack a validated `.mscz` archive compatible with MuseScore 4.
 - [`examples/03_validate_and_inspect.rs`](examples/03_validate_and_inspect.rs) — CI-style validation and structured `Issue` inspection across `validate_notes`, `validate_musicxml`, and `validate_mscz` on both clean and deliberately corrupted inputs.
 - [`examples/04_bekern_ml_roundtrip.rs`](examples/04_bekern_ml_roundtrip.rs) — Round-trip MusicXML → `bekern+` tokens → decoded `ScoreInput` → `.mscz` and compute Symbol Error Rate (`ser_for_inputs`).
 
@@ -257,7 +257,7 @@ If you use `mscz` in research or music software, please cite:
 
 ```bibtex
 @software{eesmaa_mscz_rs_2026,
-  title        = {mscz-rs: Pure-Rust MuseScore 4 (.mscz), MusicXML 3.1/4.0, and bekern Engine},
+  title        = {mscz-rs: Pure-Rust .mscz/.mscx, MusicXML 3.1/4.0, and bekern Engine},
   author       = {Gregor Eesmaa and mscz-rs contributors},
   year         = {2026},
   version      = {0.1.0},
@@ -265,3 +265,9 @@ If you use `mscz` in research or music software, please cite:
   url          = {https://github.com/gregoreesmaa/mscz-rs}
 }
 ```
+
+---
+
+## Trademark Notice
+
+MuseScore is a registered trademark of Muse Group. This project is an independent, clean-room implementation of `.mscz` file-format interoperability and is not affiliated with, endorsed by, or sponsored by Muse Group.
