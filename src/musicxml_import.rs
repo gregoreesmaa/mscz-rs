@@ -435,6 +435,7 @@ struct NoteEv {
 
 /// Measure-level dynamic mark (`dyn-pp` … `dyn-ff`, `dyn-sfz`), extended
 /// `bekern+v2` dynamic mark, hairpin wedge event, and octave-shift event.
+#[derive(Default)]
 struct DirEv {
     dynamic: Option<String>,
     v2_dynamic: Option<String>,
@@ -1685,6 +1686,46 @@ fn block_inclusive<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     Some(&s[start..end])
 }
 
+/// All `<name ...>...</name>` (or self-closing `<name .../>`) slices in `s`
+/// in document order, open tag through close tag inclusive.
+fn blocks_inclusive<'a>(s: &'a str, name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let mut pos = 0;
+    while let Some(rel) = s[pos..].find(&open) {
+        let start = pos + rel;
+        let after_name = start + open.len();
+        let next_ch = s.as_bytes().get(after_name).copied();
+        if !matches!(next_ch, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            pos = after_name;
+            continue;
+        }
+        let Some(gt_rel) = s[start..].find('>') else {
+            break;
+        };
+        let after_open = start + gt_rel + 1;
+        if s[start..after_open].ends_with("/>") {
+            out.push(&s[start..after_open]);
+            pos = after_open;
+            continue;
+        }
+        let Some(close_rel) = s[after_open..].find(&close) else {
+            break;
+        };
+        let end = after_open + close_rel + close.len();
+        out.push(&s[start..end]);
+        pos = end;
+    }
+    out
+}
+
+/// True when the opening tag of `elem` carries `print-object="no"`.
+fn is_hidden_element(elem: &str) -> bool {
+    let open_end = elem.find('>').map(|q| q + 1).unwrap_or(elem.len());
+    attr_value(&elem[..open_end], "print-object").as_deref() == Some("no")
+}
+
 /// Full `<attributes>...</attributes>` block of one measure body.
 fn attributes_block(meas: &str) -> Option<&str> {
     let s = meas.find("<attributes")?;
@@ -2228,36 +2269,106 @@ fn parse_attributes(s: &str) -> AttrEv {
     }
 }
 
+fn harmony_alter_str(alter: Option<i32>) -> &'static str {
+    match alter {
+        Some(1) => "#",
+        Some(-1) => "b",
+        Some(2) => "##",
+        Some(-2) => "bb",
+        _ => "",
+    }
+}
+
 fn parse_harmony(s: &str) -> Option<String> {
-    if let Some(kb) = block_inclusive(s, "kind") {
-        if let Some(txt) = attr_value(kb, "text") {
-            let trimmed = txt.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+    if is_hidden_element(s) {
+        return None;
+    }
+    let root = tag_text(s, "root-step")?;
+    let root = root.trim();
+    if root.is_empty() {
+        return None;
+    }
+    let alter = harmony_alter_str(tag_text(s, "root-alter").and_then(|v| v.parse::<i32>().ok()));
+    let root_str = format!("{root}{alter}");
+    let kind_text_attr = blocks_inclusive(s, "kind")
+        .into_iter()
+        .next()
+        .and_then(|kb| {
+            let open_end = kb.find('>').map(|q| q + 1).unwrap_or(kb.len());
+            attr_value(&kb[..open_end], "text")
+        })
+        .map(|t| unescape_xml(t.trim()))
+        .filter(|t| !t.is_empty());
+    let suffix = if let Some(txt) = kind_text_attr {
+        txt.strip_prefix(&root_str)
+            .map(str::to_string)
+            .unwrap_or(txt)
+    } else {
+        let kind = tag_text(s, "kind").unwrap_or_default();
+        match kind.as_str() {
+            "" | "major" | "none" => String::new(),
+            "minor" => "m".to_string(),
+            "dominant" => "7".to_string(),
+            "major-seventh" => "maj7".to_string(),
+            "minor-seventh" => "m7".to_string(),
+            "diminished" => "dim".to_string(),
+            "diminished-seventh" => "dim7".to_string(),
+            "half-diminished" => "m7b5".to_string(),
+            "augmented" => "aug".to_string(),
+            "augmented-seventh" => "aug7".to_string(),
+            "major-sixth" => "6".to_string(),
+            "minor-sixth" => "m6".to_string(),
+            "dominant-ninth" => "9".to_string(),
+            "major-ninth" => "maj9".to_string(),
+            "minor-ninth" => "m9".to_string(),
+            "suspended-fourth" => "sus4".to_string(),
+            "suspended-second" => "sus2".to_string(),
+            "power" => "5".to_string(),
+            other => other.to_string(),
+        }
+    };
+    let mut out = format!("{root_str}{suffix}");
+    for deg in blocks_inclusive(s, "degree") {
+        if is_hidden_element(deg) {
+            continue;
+        }
+        let Some(val) = tag_text(deg, "degree-value").filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let dalt = harmony_alter_str(
+            tag_text(deg, "degree-alter").and_then(|v| v.parse::<i32>().ok()),
+        );
+        let dtype = tag_text(deg, "degree-type").unwrap_or_default();
+        let frag = match dtype.as_str() {
+            "add" => format!("add{dalt}{val}"),
+            "subtract" => format!("no{val}"),
+            _ => format!("{dalt}{val}"),
+        };
+        if !frag.is_empty() && !suffix.contains(&frag) {
+            out.push_str(&frag);
+        }
+    }
+    if !out.contains('/') {
+        if let Some(bass) = block_inclusive(s, "bass") {
+            if !is_hidden_element(bass) {
+                if let Some(bstep) = tag_text(bass, "bass-step").filter(|v| !v.is_empty()) {
+                    let balter = harmony_alter_str(
+                        tag_text(bass, "bass-alter").and_then(|v| v.parse::<i32>().ok()),
+                    );
+                    out.push('/');
+                    out.push_str(&bstep);
+                    out.push_str(balter);
+                }
             }
         }
     }
-    let root = tag_text(s, "root-step")?;
-    let alter = match tag_text(s, "root-alter").and_then(|v| v.parse::<i32>().ok()) {
-        Some(1) => "#",
-        Some(-1) => "b",
-        _ => "",
-    };
-    let kind = tag_text(s, "kind").unwrap_or_default();
-    let suffix = match kind.as_str() {
-        "" | "major" => "",
-        "minor" => "m",
-        "dominant" => "7",
-        "major-seventh" => "maj7",
-        "minor-seventh" => "m7",
-        "diminished" => "dim",
-        "augmented" => "aug",
-        other => other,
-    };
-    Some(format!("{root}{alter}{suffix}"))
+    Some(out)
 }
 
 fn parse_figured_bass(s: &str) -> Option<String> {
+    if is_hidden_element(s) {
+        return None;
+    }
     let mut nums = Vec::new();
     let mut rest = s;
     while let Some(p) = rest.find("<figure-number") {
@@ -2424,6 +2535,10 @@ fn parse_note(s: &str) -> NoteEv {
         };
         let end = end_rel + "</lyric>".len();
         let blk = &sub[..end];
+        if is_hidden_element(blk) {
+            lpos += p + end;
+            continue;
+        }
         let open_end = blk.find('>').unwrap_or(blk.len());
         let verse = attr_value(&blk[..open_end], "number")
             .and_then(|v| v.parse::<u32>().ok())
@@ -2817,6 +2932,9 @@ fn notation_dyn_token_name(tag: &str) -> Option<String> {
 }
 
 fn parse_direction(s: &str) -> DirEv {
+    if is_hidden_element(s) {
+        return DirEv::default();
+    }
     let mut dynamic = None;
     let mut v2_dynamic = None;
     let mut notation_dynamic = None;
@@ -2931,18 +3049,50 @@ fn parse_direction(s: &str) -> DirEv {
     }
     let mut inst_change = None;
     let mut text_spans = Vec::new();
-    if let Some(reh) = tag_text(s, "rehearsal") {
-        if !reh.is_empty() {
-            text_spans.push(("<reh>".to_string(), reh));
+    let dir_types = blocks_inclusive(s, "direction-type");
+    let visible_containers: Vec<&str> = if dir_types.is_empty() {
+        vec![s]
+    } else {
+        dir_types
+            .into_iter()
+            .filter(|dt| !is_hidden_element(dt))
+            .collect()
+    };
+    let mut words_parts: Vec<String> = Vec::new();
+    for dt in &visible_containers {
+        for rb in blocks_inclusive(dt, "rehearsal") {
+            if is_hidden_element(rb) {
+                continue;
+            }
+            if let Some(reh) = tag_text(rb, "rehearsal") {
+                if !reh.is_empty() {
+                    text_spans.push(("<reh>".to_string(), reh));
+                }
+            }
+        }
+        for mb in blocks_inclusive(dt, "metronome") {
+            if is_hidden_element(mb) {
+                continue;
+            }
+            if let (Some(bu), Some(pm)) = (tag_text(mb, "beat-unit"), tag_text(mb, "per-minute")) {
+                text_spans.push(("<tempo>".to_string(), format!("{bu}={pm}")));
+            }
+        }
+        for wb in blocks_inclusive(dt, "words") {
+            if is_hidden_element(wb) {
+                continue;
+            }
+            if let Some(w) = tag_text(wb, "words") {
+                let wt = w.trim();
+                if !wt.is_empty() {
+                    words_parts.push(wt.to_string());
+                }
+            }
         }
     }
-    if let Some(mb) = block_inclusive(s, "metronome") {
-        if let (Some(bu), Some(pm)) = (tag_text(mb, "beat-unit"), tag_text(mb, "per-minute")) {
-            text_spans.push(("<tempo>".to_string(), format!("{bu}={pm}")));
-        }
-    }
-    if let Some(w) = tag_text(s, "words") {
-        let wt = w.trim();
+    if !words_parts.is_empty() {
+        let combined = words_parts.join(" ");
+        let wt = combined.as_str();
         let wl = wt.to_ascii_lowercase();
         if wt == "D.C." || wl.starts_with("d.c.") || wl == "da capo" {
             if !navigation.iter().any(|n| n == "D.C.") {
@@ -4008,5 +4158,120 @@ mod tests {
         let h3 = staff_headers_at_measure(xml, 3).expect("headers at measure 3");
         assert_eq!(h3.len(), 1);
         assert_eq!((h3[0].clef_sign, h3[0].clef_line), ('G', 2));
+    }
+
+    #[test]
+    fn parse_harmony_preserves_root_alter_kind_degree_and_bass() {
+        let dm7_a = r#"<harmony>
+          <root><root-step>D</root-step></root>
+          <kind text="m7">minor-seventh</kind>
+          <bass><bass-step>A</bass-step></bass>
+        </harmony>"#;
+        assert_eq!(super::parse_harmony(dm7_a).as_deref(), Some("Dm7/A"));
+
+        let cmaj7 = r#"<harmony>
+          <root><root-step>C</root-step></root>
+          <kind text="maj7">major-seventh</kind>
+        </harmony>"#;
+        assert_eq!(super::parse_harmony(cmaj7).as_deref(), Some("Cmaj7"));
+
+        let fsharp_m7b5 = r#"<harmony>
+          <root><root-step>F</root-step><root-alter>1</root-alter></root>
+          <kind text="m7">minor-seventh</kind>
+          <degree><degree-value>5</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree>
+        </harmony>"#;
+        assert_eq!(
+            super::parse_harmony(fsharp_m7b5).as_deref(),
+            Some("F#m7b5")
+        );
+
+        let double_flat_bass = r#"<harmony>
+          <root><root-step>B</root-step><root-alter>-2</root-alter></root>
+          <kind>minor</kind>
+          <bass><bass-step>D</bass-step><bass-alter>-1</bass-alter></bass>
+        </harmony>"#;
+        assert_eq!(
+            super::parse_harmony(double_flat_bass).as_deref(),
+            Some("Bbbm/Db")
+        );
+
+        // Degree already encoded in kind/@text must not duplicate.
+        let fsharp_m7b5_nodup = r#"<harmony>
+          <root><root-step>F</root-step><root-alter>1</root-alter></root>
+          <kind text="m7b5">half-diminished</kind>
+          <degree><degree-value>5</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree>
+        </harmony>"#;
+        assert_eq!(
+            super::parse_harmony(fsharp_m7b5_nodup).as_deref(),
+            Some("F#m7b5")
+        );
+    }
+
+    #[test]
+    fn print_object_no_skips_hidden_layer3_elements() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction print-object="no"><direction-type><words>HiddenDir</words></direction-type></direction>
+      <direction><direction-type print-object="no"><words>HiddenDT</words></direction-type></direction>
+      <direction><direction-type><words print-object="no">HiddenWords</words></direction-type></direction>
+      <direction><direction-type><metronome print-object="no"><beat-unit>quarter</beat-unit><per-minute>120</per-minute></metronome></direction-type></direction>
+      <direction><direction-type><rehearsal print-object="no">A</rehearsal></direction-type></direction>
+      <harmony print-object="no"><root><root-step>C</root-step></root><kind>major</kind></harmony>
+      <figured-bass print-object="no"><figure><figure-number>6</figure-number></figure></figured-bass>
+      <direction><direction-type><words>Visible</words></direction-type></direction>
+      <note>
+        <pitch><step>C</step><octave>4</octave></pitch>
+        <duration>16</duration><voice>1</voice><type>whole</type>
+        <lyric number="1" print-object="no"><syllabic>single</syllabic><text>HiddenLyr</text></lyric>
+        <lyric number="2"><syllabic>single</syllabic><text>VisibleLyr</text></lyric>
+      </note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let events = bekern_events(xml).unwrap();
+        assert_eq!(events.len(), 1);
+        let full = events[0].full.as_deref().expect("full ext present");
+        assert_eq!(
+            full.text_spans,
+            vec![("<dir>".to_string(), "Visible".to_string())]
+        );
+        assert_eq!(
+            full.lyrics,
+            vec![(2, String::new(), "VisibleLyr".to_string())]
+        );
+    }
+
+    #[test]
+    fn parse_direction_concatenates_multiple_visible_words() {
+        let dir = r#"<direction placement="below">
+          <direction-type>
+            <words font-style="italic">cresc. </words>
+            <words print-object="no">HIDDEN</words>
+            <words font-weight="bold">poco</words>
+          </direction-type>
+        </direction>"#;
+        let ev = super::parse_direction(dir);
+        assert_eq!(
+            ev.text_spans,
+            vec![("<dir>".to_string(), "cresc. poco".to_string())]
+        );
+
+        let multi_dt = r#"<direction>
+          <direction-type><words>poco</words></direction-type>
+          <direction-type><words>a poco</words></direction-type>
+        </direction>"#;
+        let ev2 = super::parse_direction(multi_dt);
+        assert_eq!(
+            ev2.text_spans,
+            vec![("<dir>".to_string(), "poco a poco".to_string())]
+        );
     }
 }

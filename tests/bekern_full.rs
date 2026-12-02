@@ -766,3 +766,70 @@ fn regression_r2_lines_zero_rejected_and_15_stop_compat() {
     let issues = validate_musicxml(&out_xml);
     assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
 }
+
+#[test]
+fn regression_r1_measures_slice_dedups_beat0_header_changes() {
+    // Measure 2 introduces a beat-0 clef, key, and time change.
+    // When slicing `--measures 2..3`, `staff_headers_at_measure(xml, 2)`
+    // already carries clef-F-4, key2#, time-3-4 in the opening StaffHeader,
+    // so `to_bekern_full` / `to_bekern_v2` must NOT re-emit them at beat 0
+    // of measure 2, while preserving measure 3's subsequent changes.
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <attributes>
+        <key><fifths>2</fifths></key>
+        <time><beats>3</beats><beat-type>4</beat-type></time>
+        <clef><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>D</step><octave>3</octave></pitch><duration>12</duration><voice>1</voice><type>half</type><dot/></note>
+    </measure>
+    <measure number="3">
+      <attributes>
+        <key><fifths>0</fifths></key>
+      </attributes>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>12</duration><voice>1</voice><type>half</type><dot/></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+    let headers = mscz::musicxml_import::staff_headers_at_measure(xml, 2).unwrap();
+    let events: Vec<_> = bekern_events(xml)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.measure >= 2 && e.measure <= 3)
+        .collect();
+    let (toks, _) = to_bekern_full(&events, &headers).unwrap();
+    let stream = toks.join(" ");
+    // Header emits clef-F-4, key+2, time-3-4 ONCE; measure 2 beat 0 must NOT duplicate them.
+    assert_eq!(
+        toks.iter().filter(|t| t.as_str() == "clef-F-4").count(),
+        1,
+        "clef-F-4 duplicated in slice: {stream}"
+    );
+    assert_eq!(
+        toks.iter().filter(|t| t.as_str() == "key+2").count(),
+        1,
+        "key+2 duplicated in slice: {stream}"
+    );
+    assert_eq!(
+        toks.iter().filter(|t| t.as_str() == "time-3-4").count(),
+        1,
+        "time-3-4 duplicated in slice: {stream}"
+    );
+    // Measure 3's key change back to key+0 MUST still be emitted.
+    assert_eq!(
+        toks.iter().filter(|t| t.as_str() == "key+0").count(),
+        1,
+        "measure 3 key+0 missing in slice: {stream}"
+    );
+}

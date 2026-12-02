@@ -678,6 +678,7 @@ fn to_bekern_inner(
             .then(a.grace_seq.cmp(&b.grace_seq))
             .then(midi_key(a).cmp(&midi_key(b)))
     });
+    let first_measure = evs.first().map(|e| e.measure);
     let mut measure = 0u32;
     let mut started = false;
     // Open tuplet spans per (staff, voice): `(ratio, number)` stack, so
@@ -902,23 +903,48 @@ fn to_bekern_inner(
         let is_beat_zero_start = prev_key != Some(key) && e.onset <= GAP_MIN_BEATS;
         if is_beat_zero_start {
             // Beat-0 attributes/directions before `voice-N` (canonical legacy order).
+            // On the first measure of a slice (`--measures START..END`), the
+            // opening `StaffHeader` already carries any beat-0 attributes active
+            // at `START`; suppress redundant duplicates matching that header.
+            let is_first_meas = Some(e.measure) == first_measure;
+            let open_head = if is_first_meas {
+                heads.iter().find(|h| h.staff == e.staff).copied()
+            } else {
+                None
+            };
             if let Some((sign, line, oct)) = skipped_clef.remove(&e.measure) {
-                out.push(clef_token(sign, line, oct));
+                if !open_head
+                    .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
+                {
+                    out.push(clef_token(sign, line, oct));
+                }
             }
             if let Some((sign, line, oct)) = e.clef_change {
-                out.push(clef_token(sign, line, oct));
+                if !open_head
+                    .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
+                {
+                    out.push(clef_token(sign, line, oct));
+                }
             }
             if let Some(k) = skipped_key.remove(&e.measure) {
-                out.push(key_token(k));
+                if !open_head.is_some_and(|h| h.key_fifths == k) {
+                    out.push(key_token(k));
+                }
             }
             if let Some(k) = e.key_change {
-                out.push(key_token(k));
+                if !open_head.is_some_and(|h| h.key_fifths == k) {
+                    out.push(key_token(k));
+                }
             }
             if let Some((b, t)) = skipped_time.remove(&e.measure) {
-                out.push(format!("time-{b}-{t}"));
+                if !open_head.is_some_and(|h| (h.beats, h.beat_type) == (b, t)) {
+                    out.push(format!("time-{b}-{t}"));
+                }
             }
             if let Some((b, t)) = e.time_change {
-                out.push(format!("time-{b}-{t}"));
+                if !open_head.is_some_and(|h| (h.beats, h.beat_type) == (b, t)) {
+                    out.push(format!("time-{b}-{t}"));
+                }
             }
             if let Some(ds) = skipped_dyn.remove(&e.measure) {
                 out.extend(ds);
