@@ -1479,21 +1479,18 @@ fn decode_inner(
                         || tk == "rest"
                         || tk == "bar-rest"
                 });
-            let advance = if explicit_pickup || implicit_pickup {
-                if actual > 1e-6 && actual < barlen {
-                    let f = attr_for(&mut measure_attrs, measure + 1)
-                        .full
-                        .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
-                    f.pickup = true;
-                    f.pickup_beats = Some(actual);
-                    actual
-                } else {
-                    barlen
-                }
-            } else {
-                barlen
-            };
-            bar_start += advance;
+            if (explicit_pickup || implicit_pickup) && actual > 1e-6 && actual < barlen {
+                let f = attr_for(&mut measure_attrs, measure + 1)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                f.pickup = true;
+                f.pickup_beats = Some(actual);
+            }
+            // Keep post-pickup measures snapped to the nominal time-signature grid
+            // so decoded onsets match `score_input_from_musicxml` and `eval-harness`;
+            // `measure_windows()` uses `pickup_beats` for the pickup measure's own
+            // `[cur, cur + mlen)` span while advancing `cur` by `nominal`.
+            bar_start += barlen;
             measure += 1;
             measure_bar_starts.push(bar_start);
             measure_staff_counts.push(1);

@@ -609,7 +609,7 @@ impl Score {
                 _ => nominal,
             };
             windows.push((cur, cur + mlen));
-            cur += mlen;
+            cur += nominal;
             m += 1;
         }
         windows
