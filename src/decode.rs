@@ -1165,12 +1165,16 @@ fn decode_inner(
     let mut seg_hairpins: Vec<(u32, Option<usize>, usize, f64, String)> = Vec::new();
     let mut seg_timed: Vec<(u32, Option<usize>, usize, TimedEvent)> = Vec::new();
     let mut bar_rest_count: usize = 0;
+    let stream_has_explicit_staff = toks[i..]
+        .iter()
+        .take_while(|&&t| !lenient || t != "<eos>")
+        .any(|&t| t == "<staff>");
     let mut has_explicit_staff = false;
     let mut cur_staff_idx: usize = 0;
     let mut max_staff_idx: usize = 0;
     let mut measure_staff_counts: Vec<usize> = vec![1];
     let mut sys_break_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    if leading_clefs.len() <= 1 {
+    if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
         if let Some((sign, line, oct)) = leading_clef_oct {
             let a = attr_for(&mut measure_attrs, 1);
             a.clef_sign = Some(sign);
@@ -1293,8 +1297,10 @@ fn decode_inner(
     let mut measure_bar_starts: Vec<f64> = vec![0.0];
     let initial_barlen = time.beats as f64 * 4.0 / time.beat_type.max(1) as f64;
     let mut barlen = initial_barlen;
+    let mut measure_barlens: Vec<f64> = vec![initial_barlen];
     while i < toks.len() {
         let t = toks[i];
+        let is_multistaff_stream = leading_clefs.len() > 1 || stream_has_explicit_staff;
         if lenient {
             if in_txt {
                 if t == "</txt>" {
@@ -1333,105 +1339,114 @@ fn decode_inner(
                 if t == "<eos>" {
                     break;
                 }
-                if t == "<sys>" {
-                    if grace_pending {
-                        grace_pending = false;
-                        warnings.skipped_tokens += 1;
-                    }
-                    grace_slash_pending = false;
-                    if unpitched_pending {
-                        unpitched_pending = false;
-                        warnings.skipped_tokens += 1;
-                    }
-                    let unclosed_tups: usize =
-                        spans.iter().map(Vec::len).sum::<usize>() + pending_spans.len();
-                    if unclosed_tups > 0 {
-                        warnings.unclosed_spans += unclosed_tups;
-                        pending_spans.clear();
-                    }
-                    let unclosed_slurs: usize = open_slurs.iter().sum();
-                    if unclosed_slurs > 0 {
-                        warnings.unclosed_spans += unclosed_slurs;
-                        for s in &mut open_slurs {
-                            *s = 0;
-                        }
-                    }
-                    if !open_hairpins.is_empty() {
-                        let single_staff = leading_clefs.len() <= 1 && !has_explicit_staff;
-                        for (_st, (open_m, open_est, open_seg, open_barlen)) in
-                            std::mem::take(&mut open_hairpins)
-                        {
-                            warnings.unclosed_spans += 1;
-                            if single_staff {
-                                let a = attr_for(&mut measure_attrs, open_m + 1);
-                                a.push_hairpin("stop");
-                                a.timed_events.push(TimedEvent {
-                                    onset_beats: open_barlen,
-                                    kind: "hairpin".to_string(),
-                                    value: "stop".to_string(),
-                                });
-                            } else {
-                                seg_hairpins.push((
-                                    open_m,
-                                    open_est,
-                                    open_seg,
-                                    open_barlen,
-                                    "stop".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    if !open_num_hairpins.is_empty() {
-                        let single_staff = leading_clefs.len() <= 1 && !has_explicit_staff;
-                        for ((_st, num), (open_m, open_est, open_seg, open_barlen)) in
-                            std::mem::take(&mut open_num_hairpins)
-                        {
-                            warnings.unclosed_spans += 1;
-                            let te = TimedEvent {
-                                onset_beats: open_barlen,
-                                kind: "hairpin-num".to_string(),
-                                value: format!("{num}:stop"),
-                            };
-                            if single_staff {
-                                let a = attr_for(&mut measure_attrs, open_m + 1);
-                                a.push_hairpin("stop");
-                                a.timed_events.push(te);
-                            } else {
-                                seg_timed.push((open_m, open_est, open_seg, te));
-                            }
-                        }
-                    }
-                    if voices.iter().any(|&v| v > 0.0) || measure_max_dur > 0.0 {
-                        bar_start += barlen;
-                        measure += 1;
-                        measure_bar_starts.push(bar_start);
-                        measure_staff_counts.push(1);
-                    }
-                    measure_max_dur = 0.0;
-                    sys_break_measures.insert(measure);
-                    cur_staff_idx = 0;
-                    voices.clear();
-                    voices.push(0.0);
-                    voice_wraps.clear();
-                    voice_wraps.push(0);
-                    seg = 0;
-                    last_onset.clear();
-                    last_onset.push(None);
-                    for s in &mut spans {
-                        s.clear();
-                    }
-                    spans.truncate(1);
-                    if spans.is_empty() {
-                        spans.push(Vec::new());
-                    }
-                    open_slurs.clear();
-                    open_slurs.push(0);
-                    grace_run = false;
-                    emitted_note_indices.clear();
-                    i += 1;
-                    continue;
+            }
+        }
+        if t == "<sys>" {
+            if grace_pending {
+                if lenient {
+                    grace_pending = false;
+                    warnings.skipped_tokens += 1;
+                } else {
+                    return Err(format!("dangling grace marker before <sys> in measure {measure}"));
                 }
             }
+            grace_slash_pending = false;
+            if unpitched_pending {
+                unpitched_pending = false;
+                if lenient {
+                    warnings.skipped_tokens += 1;
+                }
+            }
+            if lenient {
+                let unclosed_tups: usize =
+                    spans.iter().map(Vec::len).sum::<usize>() + pending_spans.len();
+                if unclosed_tups > 0 {
+                    warnings.unclosed_spans += unclosed_tups;
+                    pending_spans.clear();
+                }
+                let unclosed_slurs: usize = open_slurs.iter().sum();
+                if unclosed_slurs > 0 {
+                    warnings.unclosed_spans += unclosed_slurs;
+                    for s in &mut open_slurs {
+                        *s = 0;
+                    }
+                }
+                if !open_hairpins.is_empty() {
+                    let single_staff = !is_multistaff_stream;
+                    for (_st, (open_m, open_est, open_seg, open_barlen)) in
+                        std::mem::take(&mut open_hairpins)
+                    {
+                        warnings.unclosed_spans += 1;
+                        if single_staff {
+                            let a = attr_for(&mut measure_attrs, open_m + 1);
+                            a.push_hairpin("stop");
+                            a.timed_events.push(TimedEvent {
+                                onset_beats: open_barlen,
+                                kind: "hairpin".to_string(),
+                                value: "stop".to_string(),
+                            });
+                        } else {
+                            seg_hairpins.push((
+                                open_m,
+                                open_est,
+                                open_seg,
+                                open_barlen,
+                                "stop".to_string(),
+                            ));
+                        }
+                    }
+                }
+                if !open_num_hairpins.is_empty() {
+                    let single_staff = !is_multistaff_stream;
+                    for ((_st, num), (open_m, open_est, open_seg, open_barlen)) in
+                        std::mem::take(&mut open_num_hairpins)
+                    {
+                        warnings.unclosed_spans += 1;
+                        let te = TimedEvent {
+                            onset_beats: open_barlen,
+                            kind: "hairpin-num".to_string(),
+                            value: format!("{num}:stop"),
+                        };
+                        if single_staff {
+                            let a = attr_for(&mut measure_attrs, open_m + 1);
+                            a.push_hairpin("stop");
+                            a.timed_events.push(te);
+                        } else {
+                            seg_timed.push((open_m, open_est, open_seg, te));
+                        }
+                    }
+                }
+            }
+            if voices.iter().any(|&v| v > 0.0) || measure_max_dur > 0.0 {
+                bar_start += barlen;
+                measure += 1;
+                measure_bar_starts.push(bar_start);
+                measure_barlens.push(barlen);
+                measure_staff_counts.push(1);
+            }
+            measure_max_dur = 0.0;
+            sys_break_measures.insert(measure);
+            cur_staff_idx = 0;
+            voices.clear();
+            voices.push(0.0);
+            voice_wraps.clear();
+            voice_wraps.push(0);
+            seg = 0;
+            last_onset.clear();
+            last_onset.push(None);
+            for s in &mut spans {
+                s.clear();
+            }
+            spans.truncate(1);
+            if spans.is_empty() {
+                spans.push(Vec::new());
+            }
+            open_slurs.clear();
+            open_slurs.push(0);
+            grace_run = false;
+            emitted_note_indices.clear();
+            i += 1;
+            continue;
         }
         if t == "bar" || barline_right_of(t).is_some() {
             if grace_pending {
@@ -1495,6 +1510,7 @@ fn decode_inner(
             bar_start += barlen;
             measure += 1;
             measure_bar_starts.push(bar_start);
+            measure_barlens.push(barlen);
             measure_staff_counts.push(1);
             cur_staff_idx = 0;
             voices.clear();
@@ -1852,7 +1868,7 @@ fn decode_inner(
                             &mut measure_attrs,
                             &mut seg_timed,
                             leading_clefs.len(),
-                            has_explicit_staff,
+                            stream_has_explicit_staff,
                             cur_anchor,
                             &mut cur_words,
                         );
@@ -1873,7 +1889,7 @@ fn decode_inner(
                 &mut measure_attrs,
                 &mut seg_timed,
                 leading_clefs.len(),
-                has_explicit_staff,
+                stream_has_explicit_staff,
                 cur_anchor,
                 &mut cur_words,
             );
@@ -1898,41 +1914,148 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if t.starts_with("clef-") {
-            // Mid-piece consecutive multi-staff clef header (e.g.
-            // `bar-repeat-right clef-G-2 clef-F-4 volta-2 voice-1 ...`):
-            // distribute sequentially across staves `0, 1, ...` instead of
-            // overwriting staff 0 with the last clef in the run.
-            if (seen_event || measure > 0)
-                && (leading_clefs.len() > 1 || has_explicit_staff)
-                && cur_staff_idx == 0
-                && voices.iter().all(|&v| v <= 1e-6)
-            {
-                let mut run_len = 0usize;
-                while toks
-                    .get(i + run_len)
-                    .is_some_and(|tok| tok.starts_with("clef-"))
-                {
-                    run_len += 1;
+        // Mid-piece / post-`<sys>` multi-staff header block (e.g.
+        // `bar-repeat-right clef-G-2 clef-F-4 volta-2` OR
+        // `<sys> clef-G-2 key-2 clef-G-2 key-2 clef-C-3 key-2 clef-F-4 key-2` OR
+        // `<sys> <part> <staff-def> clef-G-2 key-2 ...`):
+        // distribute sequentially across staves `0, 1, ...` instead of
+        // overwriting staff 0 with the last clef in the run.
+        if (t.starts_with("clef-") || t == "<part>" || t == "<staff-def>")
+            && (seen_event || measure > 0)
+            && is_multistaff_stream
+            && cur_staff_idx == 0
+            && voices.iter().all(|&v| v <= 1e-6)
+        {
+            let mut scan = i;
+            let mut parsed_groups: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
+            while let Some(&tok) = toks.get(scan) {
+                let mut g = scan;
+                if tok == "<part>" {
+                    g += 1;
                 }
-                let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
-                if run_len >= 2 && run_len <= n_staves {
-                    for staff_slot in 0..run_len {
-                        let tok = toks[i + staff_slot];
-                        let (s, l, o) = match parse_clef_token(tok) {
-                            Ok(c) => c,
-                            Err(_) if lenient => {
-                                warnings.malformed_headers += 1;
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        seg_clefs.push((measure, Some(staff_slot), staff_slot, s, l, o));
+                if toks.get(g) == Some(&"<staff-def>") {
+                    g += 1;
+                    if toks
+                        .get(g)
+                        .is_some_and(|s| s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok())
+                    {
+                        g += 1;
                     }
-                    i += run_len;
-                    continue;
                 }
+                let Some(&clef_tok) = toks.get(g).filter(|s| s.starts_with("clef-")) else {
+                    break;
+                };
+                g += 1;
+                let key_tok = if let Some(&kt) = toks.get(g).filter(|s| s.starts_with("key")) {
+                    g += 1;
+                    Some(kt)
+                } else {
+                    None
+                };
+                let time_tok = if let Some(&tt) = toks.get(g).filter(|s| s.starts_with("time-")) {
+                    g += 1;
+                    Some(tt)
+                } else {
+                    None
+                };
+                parsed_groups.push((clef_tok, key_tok, time_tok));
+                scan = g;
             }
+            let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
+            if parsed_groups.len() >= 2
+                && (parsed_groups.len() <= n_staves || stream_has_explicit_staff)
+            {
+                let mut run_keys: Vec<(usize, i32)> = Vec::new();
+                let mut run_time: Option<TimeSig> = None;
+                for (staff_slot, (clef_tok, key_tok, time_tok)) in
+                    parsed_groups.into_iter().enumerate()
+                {
+                    match parse_clef_token(clef_tok) {
+                        Ok((s, l, o)) => {
+                            seg_clefs.push((measure, Some(staff_slot), staff_slot, s, l, o));
+                        }
+                        Err(_) if lenient => {
+                            warnings.malformed_headers += 1;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    if let Some(kt) = key_tok {
+                        if let Some(rest) = kt.strip_prefix("key") {
+                            match rest.parse::<i32>() {
+                                Ok(f) if !lenient || (-7..=7).contains(&f) => {
+                                    run_keys.push((staff_slot, f));
+                                }
+                                Ok(f) => {
+                                    warnings.malformed_headers += 1;
+                                    run_keys.push((staff_slot, f.clamp(-7, 7)));
+                                }
+                                Err(_) if lenient => {
+                                    warnings.malformed_headers += 1;
+                                }
+                                Err(_) => return Err(format!("bad key token {kt:?}")),
+                            }
+                        }
+                    }
+                    if let Some(tt) = time_tok {
+                        if run_time.is_none() {
+                            if let Some(rest) = tt.strip_prefix("time-") {
+                                let mut parts = rest.split('-');
+                                let b = parts.next().and_then(|s| s.parse::<u32>().ok());
+                                let bt = parts.next().and_then(|s| s.parse::<u32>().ok());
+                                match (b, bt) {
+                                    (Some(beats), Some(beat_type)) if beats > 0 && beat_type > 0 => {
+                                        run_time = Some(TimeSig { beats, beat_type });
+                                    }
+                                    _ if lenient => {
+                                        warnings.malformed_headers += 1;
+                                    }
+                                    _ => return Err(format!("bad time token {tt:?}")),
+                                }
+                            }
+                        }
+                    }
+                }
+                if !run_keys.is_empty() {
+                    let first_k = run_keys[0].1;
+                    let has_distinct = run_keys.iter().any(|&(_, fk)| fk != first_k)
+                        || leading_keys
+                            .iter()
+                            .flatten()
+                            .any(|&lk| lk != first_k && run_keys.len() > 1);
+                    if has_distinct {
+                        for (st, fk) in run_keys {
+                            seg_keys.push((measure, Some(st), st, fk));
+                        }
+                    } else {
+                        attr_for(&mut measure_attrs, measure + 1).key_fifths = Some(first_k);
+                    }
+                }
+                if let Some(ts) = run_time {
+                    attr_for(&mut measure_attrs, measure + 1).time = Some(ts);
+                    barlen = ts.beats as f64 * 4.0 / ts.beat_type.max(1) as f64;
+                    if let Some(bl) = measure_barlens.get_mut(measure as usize) {
+                        *bl = barlen;
+                    }
+                }
+                i = scan;
+                continue;
+            }
+        }
+        if t == "<part>" {
+            i += 1;
+            continue;
+        }
+        if t == "<staff-def>" {
+            i += 1;
+            if toks
+                .get(i)
+                .is_some_and(|s| s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok())
+            {
+                i += 1;
+            }
+            continue;
+        }
+        if t.starts_with("clef-") {
             let (sign, line, oct) = match parse_clef_token(t) {
                 Ok(c) => c,
                 Err(_) if lenient => {
@@ -1948,12 +2071,12 @@ fn decode_inner(
             };
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
             if !seen_event && measure == 0 {
                 leading_clefs.push((sign, line, oct));
                 leading_keys.push(None);
                 leading_part_ext.push(None);
-                if leading_clefs.len() <= 1 {
+                if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
                     if let Some(o) = oct {
                         let a = attr_for(&mut measure_attrs, 1);
                         a.clef_sign = Some(sign);
@@ -1972,14 +2095,14 @@ fn decode_inner(
                     kind: "clef".to_string(),
                     value: val,
                 };
-                if leading_clefs.len() <= 1 && !has_explicit_staff {
+                if !is_multistaff_stream {
                     attr_for(&mut measure_attrs, measure + 1)
                         .timed_events
                         .push(te);
                 } else {
                     seg_timed.push((measure, explicit_st, target_seg, te));
                 }
-            } else if leading_clefs.len() <= 1 && !has_explicit_staff {
+            } else if !is_multistaff_stream {
                 let a = attr_for(&mut measure_attrs, measure + 1);
                 a.clef_sign = Some(sign);
                 a.clef_line = Some(line);
@@ -2006,7 +2129,7 @@ fn decode_inner(
             };
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
             if !seen_event && measure == 0 {
                 if let Some(slot) = leading_keys.last_mut() {
                     *slot = Some(fifths);
@@ -2022,7 +2145,7 @@ fn decode_inner(
                     kind: "key".to_string(),
                     value: fifths.to_string(),
                 };
-                if leading_clefs.len() <= 1 && !has_explicit_staff {
+                if !is_multistaff_stream {
                     attr_for(&mut measure_attrs, measure + 1)
                         .timed_events
                         .push(te);
@@ -2034,7 +2157,9 @@ fn decode_inner(
                     let first = leading_keys.iter().flatten().next().copied();
                     first.is_some_and(|fk| leading_keys.iter().flatten().any(|&k| k != fk))
                 };
-                if (leading_clefs.len() > 1 || has_explicit_staff) && has_distinct_keys {
+                if (is_multistaff_stream && has_distinct_keys)
+                    || (stream_has_explicit_staff && cur_staff_idx > 0 && measure == 0)
+                {
                     seg_keys.push((measure, explicit_st, target_seg, fifths));
                 } else {
                     attr_for(&mut measure_attrs, measure + 1).key_fifths = Some(fifths);
@@ -2061,6 +2186,9 @@ fn decode_inner(
             if !seen_event && measure == 0 {
                 time = TimeSig { beats, beat_type };
                 barlen = beats as f64 * 4.0 / beat_type.max(1) as f64;
+                if let Some(bl) = measure_barlens.get_mut(measure as usize) {
+                    *bl = barlen;
+                }
             } else if onset_beats > 1e-6 {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
@@ -2072,6 +2200,9 @@ fn decode_inner(
             } else {
                 attr_for(&mut measure_attrs, measure + 1).time = Some(TimeSig { beats, beat_type });
                 barlen = beats as f64 * 4.0 / beat_type.max(1) as f64;
+                if let Some(bl) = measure_barlens.get_mut(measure as usize) {
+                    *bl = barlen;
+                }
             }
             i += 1;
             continue;
@@ -2082,8 +2213,8 @@ fn decode_inner(
                 | "sfz" | "fz" | "rfz" | "sffz" => {
                     let target_seg = resolve_target_seg(&toks, i + 1, seg);
                     let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-                    let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
-                    if leading_clefs.len() <= 1 && !has_explicit_staff {
+                    let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+                    if !is_multistaff_stream {
                         let a = attr_for(&mut measure_attrs, measure + 1);
                         a.push_dynamic(short);
                         a.timed_events.push(TimedEvent {
@@ -2118,7 +2249,7 @@ fn decode_inner(
             if let Some((num, kind)) = numbered {
                 let target_seg = resolve_target_seg(&toks, i + 1, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-                let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
+                let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
                 if lenient {
                     let key = (cur_staff_idx, num);
                     if kind == "stop" {
@@ -2142,7 +2273,7 @@ fn decode_inner(
                                 kind: "hairpin-num".to_string(),
                                 value: format!("{num}:stop"),
                             };
-                            if leading_clefs.len() <= 1 && !has_explicit_staff {
+                            if !is_multistaff_stream {
                                 let a = attr_for(&mut measure_attrs, open_m + 1);
                                 a.push_hairpin("stop");
                                 a.timed_events.push(close_te);
@@ -2157,7 +2288,7 @@ fn decode_inner(
                     kind: "hairpin-num".to_string(),
                     value: format!("{num}:{kind}"),
                 };
-                if leading_clefs.len() <= 1 && !has_explicit_staff {
+                if !is_multistaff_stream {
                     let a = attr_for(&mut measure_attrs, measure + 1);
                     a.push_hairpin(kind);
                     a.timed_events.push(te);
@@ -2169,7 +2300,7 @@ fn decode_inner(
             }
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
             let hp = match short {
                 "cresc-start" | "dim-start" => {
                     if lenient {
@@ -2182,7 +2313,7 @@ fn decode_inner(
                             } else {
                                 open_barlen
                             };
-                            if leading_clefs.len() <= 1 && !has_explicit_staff {
+                            if !is_multistaff_stream {
                                 let a = attr_for(&mut measure_attrs, open_m + 1);
                                 a.push_hairpin("stop");
                                 a.timed_events.push(TimedEvent {
@@ -2224,7 +2355,7 @@ fn decode_inner(
                 }
                 _ => return Err(format!("unexpected token {t:?} in measure {measure}")),
             };
-            if leading_clefs.len() <= 1 && !has_explicit_staff {
+            if !is_multistaff_stream {
                 let a = attr_for(&mut measure_attrs, measure + 1);
                 a.push_hairpin(hp);
                 a.timed_events.push(TimedEvent {
@@ -2252,13 +2383,13 @@ fn decode_inner(
             };
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
             let te = TimedEvent {
                 onset_beats,
                 kind: "ottava".to_string(),
                 value: val.to_string(),
             };
-            if leading_clefs.len() <= 1 && !has_explicit_staff {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -2280,13 +2411,13 @@ fn decode_inner(
             };
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
             let te = TimedEvent {
                 onset_beats,
                 kind: "ottava-15".to_string(),
                 value: val.to_string(),
             };
-            if leading_clefs.len() <= 1 && !has_explicit_staff {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -2300,13 +2431,13 @@ fn decode_inner(
             if matches!(ped, "sost-open" | "sost-close" | "uc-open" | "uc-close") {
                 let target_seg = resolve_target_seg(&toks, i + 1, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-                let explicit_st = has_explicit_staff.then_some(cur_staff_idx);
+                let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
                 let te = TimedEvent {
                     onset_beats,
                     kind: "pedal".to_string(),
                     value: ped.to_string(),
                 };
-                if leading_clefs.len() <= 1 && !has_explicit_staff {
+                if !is_multistaff_stream {
                     attr_for(&mut measure_attrs, measure + 1)
                         .timed_events
                         .push(te);
@@ -2842,7 +2973,7 @@ fn decode_inner(
             warnings.unclosed_spans += unclosed_slurs;
         }
         if !open_hairpins.is_empty() {
-            let single_staff = leading_clefs.len() <= 1 && !has_explicit_staff;
+            let single_staff = leading_clefs.len() <= 1 && !stream_has_explicit_staff;
             for (_st, (open_m, open_est, open_seg, open_barlen)) in
                 std::mem::take(&mut open_hairpins)
             {
@@ -2867,7 +2998,7 @@ fn decode_inner(
             }
         }
         if !open_num_hairpins.is_empty() {
-            let single_staff = leading_clefs.len() <= 1 && !has_explicit_staff;
+            let single_staff = leading_clefs.len() <= 1 && !stream_has_explicit_staff;
             for ((_st, num), (open_m, open_est, open_seg, open_barlen)) in
                 std::mem::take(&mut open_num_hairpins)
             {
@@ -2927,12 +3058,117 @@ fn decode_inner(
     } else if has_explicit_staff {
         let num_measures = measure_staff_counts.len();
         let mut populated = vec![false; num_measures];
-        for &(m, _, _, _) in &tagged_notes {
+        let mut pop_staves: Vec<std::collections::BTreeSet<usize>> =
+            vec![std::collections::BTreeSet::new(); num_measures];
+        for &(m, st_idx, _, _) in &tagged_notes {
             if let Some(slot) = populated.get_mut(m as usize) {
                 *slot = true;
             }
+            if let Some(set) = pop_staves.get_mut(m as usize) {
+                set.insert(st_idx);
+            }
         }
-        let raw_max_staves = max_staff_idx + 1;
+        // Compute modal populated-staff count across populated measures so
+        // omitted-clef streams (leading_clefs.len() <= 1) and established k >= 2
+        // scores can detect spurious empty `<staff>` tokens without inflating `k`.
+        let modal_pop_k: usize = {
+            let mut freq: std::collections::BTreeMap<usize, usize> =
+                std::collections::BTreeMap::new();
+            for (m, &is_pop) in populated.iter().enumerate() {
+                if is_pop {
+                    let c = pop_staves[m].len();
+                    if c > 0 {
+                        *freq.entry(c).or_insert(0) += 1;
+                    }
+                }
+            }
+            freq.into_iter()
+                .max_by_key(|&(cnt, f)| (f, cnt))
+                .map(|(cnt, _)| cnt)
+                .unwrap_or(1)
+        };
+        let spurious_target_k = if leading_clefs.len() >= 2 {
+            leading_clefs.len()
+        } else {
+            modal_pop_k
+        };
+        // Repair 3A: compact isolated `+1` spurious empty `<staff>` slot (e.g.
+        // `<staff> <staff>`, trailing `<staff> bar`, or leading `bar <staff>`)
+        // when `m_st == target_k + 1` and exactly `target_k` staves have notes/rests.
+        if spurious_target_k >= 2 {
+            for m in 0..num_measures {
+                if !populated[m] {
+                    continue;
+                }
+                let m_st = measure_staff_counts[m];
+                if m_st == spurious_target_k + 1 && pop_staves[m].len() == spurious_target_k {
+                    if let Some(empty_st) = (0..m_st).find(|s| !pop_staves[m].contains(s)) {
+                        let m_u32 = m as u32;
+                        for (nm, st_idx, _, _) in &mut tagged_notes {
+                            if *nm == m_u32 && *st_idx > empty_st {
+                                *st_idx -= 1;
+                            }
+                        }
+                        let compact_opt = |est: &mut Option<usize>| {
+                            if let Some(s) = *est {
+                                if s > empty_st {
+                                    *est = Some(s - 1);
+                                } else if s == empty_st {
+                                    *est = Some(s.min(spurious_target_k - 1));
+                                }
+                            }
+                        };
+                        for (nm, est, _, _, _, _) in &mut seg_clefs {
+                            if *nm == m_u32 {
+                                compact_opt(est);
+                            }
+                        }
+                        for (nm, est, _, _) in &mut seg_keys {
+                            if *nm == m_u32 {
+                                compact_opt(est);
+                            }
+                        }
+                        for (nm, est, _, _, _) in &mut seg_dyns {
+                            if *nm == m_u32 {
+                                compact_opt(est);
+                            }
+                        }
+                        for (nm, est, _, _, _) in &mut seg_hairpins {
+                            if *nm == m_u32 {
+                                compact_opt(est);
+                            }
+                        }
+                        for (nm, est, _, _) in &mut seg_timed {
+                            if *nm == m_u32 {
+                                compact_opt(est);
+                            }
+                        }
+                        measure_staff_counts[m] = spurious_target_k;
+                    }
+                }
+            }
+        }
+        let raw_max_staves = measure_staff_counts
+            .iter()
+            .zip(populated.iter())
+            .filter_map(|(&cnt, &is_pop)| is_pop.then_some(cnt))
+            .max()
+            .unwrap_or(max_staff_idx + 1);
+        // Repair 1: modal per-measure `<staff>` count (`>= 2`) across populated
+        // measures so omitted-clef System 1 scores never collapse to `k = 1`.
+        let modal_staff_k: Option<usize> = {
+            let mut freq: std::collections::BTreeMap<usize, usize> =
+                std::collections::BTreeMap::new();
+            for (&cnt, &is_pop) in measure_staff_counts.iter().zip(populated.iter()) {
+                if is_pop && cnt > 0 {
+                    *freq.entry(cnt).or_insert(0) += 1;
+                }
+            }
+            freq.into_iter()
+                .max_by_key(|&(cnt, f)| (f, cnt))
+                .map(|(cnt, _)| cnt)
+                .filter(|&cnt| cnt >= 2)
+        };
         let overflow_modal = detect_isolated_overflow_modal_staves(
             &measure_staff_counts,
             &populated,
@@ -2976,15 +3212,80 @@ fn decode_inner(
         let k = if let Some(modal_m) = overflow_modal {
             modal_m
         } else {
-            leading_clefs.len().max(raw_max_staves).max(1)
+            let inferred = leading_clefs.len().max(raw_max_staves).max(1);
+            if leading_clefs.len() <= 1 {
+                inferred.max(modal_staff_k.unwrap_or(1))
+            } else {
+                inferred
+            }
         };
         let mut clefs = leading_clefs.clone();
         while clefs.len() < k {
-            clefs.push(if clefs.len() == 1 {
-                ('F', 4, None)
-            } else {
-                ('G', 2, None)
-            });
+            let st = clefs.len();
+            // Prefer explicit inline clef on this staff in measure 0, then earliest
+            // unambiguous full-k measure clef on this staff, before generic fallback.
+            let seeded = seg_clefs
+                .iter()
+                .find(|&&(m, est, _, _, _, _)| m == 0 && est == Some(st))
+                .or_else(|| {
+                    seg_clefs.iter().find(|&&(m, est, _, _, _, _)| {
+                        est == Some(st)
+                            && measure_staff_counts
+                                .get(m as usize)
+                                .is_some_and(|&cnt| cnt >= k)
+                    })
+                })
+                .map(|&(_, _, _, s, l, o)| (s, l, o));
+            clefs.push(seeded.unwrap_or_else(|| {
+                if k == 2 && st == 1 {
+                    ('F', 4, None)
+                } else {
+                    ('G', 2, None)
+                }
+            }));
+        }
+        let mut part_initial_keys: Vec<Option<i32>> = Vec::with_capacity(k);
+        for st in 0..k {
+            let seeded_key = leading_keys
+                .get(st)
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    seg_keys
+                        .iter()
+                        .find(|&&(m, est, _, _)| m == 0 && est == Some(st))
+                        .map(|&(_, _, _, f)| f)
+                });
+            part_initial_keys.push(seeded_key);
+        }
+        // Repair 2: track active per-staff clefs across measures and `<sys>` breaks
+        // so System 2+ staves inherit System 1's active clef (including mid-system
+        // clef changes) instead of resetting to treble or stale initial clefs.
+        let mut active_clefs_by_measure: Vec<Vec<(char, u32, Option<i32>)>> =
+            Vec::with_capacity(num_measures);
+        let mut running_clefs = clefs.clone();
+        let mut seg_clefs_by_m: std::collections::BTreeMap<
+            usize,
+            Vec<(usize, (char, u32, Option<i32>))>,
+        > = std::collections::BTreeMap::new();
+        for &(m, est, _, s, l, o) in &seg_clefs {
+            if let Some(st) = est {
+                if st < k
+                    && measure_staff_counts
+                        .get(m as usize)
+                        .is_some_and(|&cnt| cnt >= k)
+                {
+                    seg_clefs_by_m.entry(m as usize).or_default().push((st, (s, l, o)));
+                }
+            }
+        }
+        for m in 0..num_measures {
+            if let Some(updates) = seg_clefs_by_m.get(&m) {
+                for &(st, clef) in updates {
+                    running_clefs[st] = clef;
+                }
+            }
+            active_clefs_by_measure.push(running_clefs.clone());
         }
         // Multi-staff missing-`<staff>` recovery: when a `k >= 2` score has `<staff>`
         // in at least one measure (`has_explicit_staff == true`) but drops some or all
@@ -3086,7 +3387,11 @@ fn decode_inner(
                             }
                         })
                         .collect();
-                    let map = assign_segments_to_staves(&means, &clefs, &running_midi);
+                    let active_clefs = active_clefs_by_measure
+                        .get(m as usize)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&clefs);
+                    let map = assign_segments_to_staves(&means, active_clefs, &running_midi);
                     let mut staff_acc = vec![(0.0f64, 0usize); k];
                     let mut slot_map: std::collections::BTreeMap<(usize, usize), (usize, u32)> =
                         std::collections::BTreeMap::new();
@@ -3130,17 +3435,22 @@ fn decode_inner(
             }
         }
         let total_notes = tagged_notes.len();
-        // Cutaway / reduced-staff system alignment: when a multi-staff score
-        // (`k >= 2`) has measures with fewer explicit `<staff>` slots (`0 < m_st < k`),
-        // align each contiguous cutaway run monotonically onto the `k` score staves
-        // by clef/register/activity continuity instead of stuffing them into `0..m_st`.
-        // Measures with full staff count (`m_st >= k`) always use positional identity.
+        // Cutaway / reduced-staff system alignment vs conservative trailing-staff
+        // desync repair:
+        // - Genuine cutaway runs (where some staves rest in full measures, or
+        //   explicit local clefs select a non-prefix subset of staves) align
+        //   monotonically via `align_cutaway_staves`.
+        // - Isolated / non-cutaway `m_st < k` desyncs inside an established `k >= 2`
+        //   system keep positional `0..m_st` alignment and pad missing trailing
+        //   staff(s) `m_st..k` with whole-measure rests instead of silently shifting
+        //   staves or dropping the measure.
         let has_reduced_measure = k >= 2
             && tagged_notes.iter().any(|(m, _, _, _)| {
                 measure_staff_counts
                     .get(*m as usize)
                     .is_some_and(|&cnt| cnt > 0 && cnt < k)
             });
+        let mut desync_pad_measures: Vec<(usize, usize)> = Vec::new();
         let measure_staff_maps: Vec<Vec<usize>> = if has_reduced_measure {
             // Gather per-staff activity and mean MIDI from full-staff measures (`cnt >= k`).
             let mut active_in_full = vec![false; k];
@@ -3163,6 +3473,8 @@ fn decode_inner(
                     }
                 }
             }
+            let has_active_contrast =
+                active_in_full.iter().any(|&a| a) && active_in_full.iter().any(|&a| !a);
             let running_staff_midi: Vec<Option<f64>> = full_midi_acc
                 .iter()
                 .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
@@ -3238,20 +3550,34 @@ fn decode_inner(
                         local_has_pitched[s] |= has_p;
                     }
                 }
-                let local_mean_midi: Vec<Option<f64>> = local_midi_acc
-                    .iter()
-                    .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
-                    .collect();
-                let aligned = align_cutaway_staves(
-                    &local_clefs,
-                    &local_mean_midi,
-                    &local_has_pitched,
-                    &clefs,
-                    &active_in_full,
-                    &running_staff_midi,
-                );
-                for slot in &mut maps[m..end] {
-                    *slot = aligned.clone();
+                let active_clefs_at_m = active_clefs_by_measure
+                    .get(m)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&clefs);
+                let explicit_clef_mismatch = (0..m_st)
+                    .any(|s| local_clefs[s].is_some_and(|lc| lc != active_clefs_at_m[s]));
+                if has_active_contrast || explicit_clef_mismatch {
+                    let local_mean_midi: Vec<Option<f64>> = local_midi_acc
+                        .iter()
+                        .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                        .collect();
+                    let aligned = align_cutaway_staves(
+                        &local_clefs,
+                        &local_mean_midi,
+                        &local_has_pitched,
+                        active_clefs_at_m,
+                        &active_in_full,
+                        &running_staff_midi,
+                    );
+                    for slot in &mut maps[m..end] {
+                        *slot = aligned.clone();
+                    }
+                } else {
+                    for rm in m..end {
+                        if populated[rm] {
+                            desync_pad_measures.push((rm, m_st));
+                        }
+                    }
                 }
                 m = end;
             }
@@ -3270,6 +3596,27 @@ fn decode_inner(
         for (m, st_idx, _orig_seg, n) in tagged_notes {
             let st = map_staff(m, st_idx);
             part_notes[st].push(n);
+        }
+        // Repair 3B: pad missing trailing staves in desync measures with whole-measure rests.
+        if !desync_pad_measures.is_empty() {
+            let mut padded_staves = vec![false; k];
+            for (rm, m_st) in desync_pad_measures {
+                let onset_rm = measure_bar_starts.get(rm).copied().unwrap_or(0.0);
+                let dur_rm = measure_barlens
+                    .get(rm)
+                    .copied()
+                    .unwrap_or(initial_barlen)
+                    .max(1e-6);
+                for st in m_st..k {
+                    part_notes[st].push(NoteInput::rest(onset_rm, dur_rm));
+                    padded_staves[st] = true;
+                }
+            }
+            for (st, was_padded) in padded_staves.into_iter().enumerate() {
+                if was_padded {
+                    part_notes[st].sort_by(|a, b| a.onset.total_cmp(&b.onset));
+                }
+            }
         }
         let map_staff_seg = |m: u32, explicit_st: Option<usize>, s_idx: usize| -> usize {
             if let Some(slot_map) = implicit_split_maps.get(&m) {
@@ -3343,7 +3690,7 @@ fn decode_inner(
                 clef_sign: Some(s),
                 clef_line: Some(l),
                 clef_octave_change: o,
-                key_fifths: leading_keys.get(idx).copied().flatten(),
+                key_fifths: part_initial_keys.get(idx).copied().flatten(),
                 measure_attrs: p_attrs,
                 full: leading_part_ext.get(idx).cloned().flatten(),
             })
@@ -6160,5 +6507,248 @@ mod tests {
         assert!(xml.contains("<part id=\"P3\">"));
         assert!(xml.contains("<part id=\"P4\">"));
         assert!(validate_musicxml(&xml).is_empty());
+    }
+
+    #[test]
+    fn omitted_clef_quartet_infers_modal_k_without_collapsing_to_single_staff() {
+        use super::decode_bekern_unmerged_lenient;
+        use crate::{parse_score, to_musicxml, validate_musicxml};
+
+        // 1. All leading clefs omitted (`leading_clefs.len() == 0`), 4 staves via `<staff>`.
+        let no_clefs = "key-2 time-4-4 \
+            voice-1 whole D 5 <staff> whole B 4 a-1 <staff> whole F 4 <staff> whole B 2 a-1 bar \
+            voice-1 whole C 5 <staff> whole A 4 <staff> whole E 4 a-1 <staff> whole F 2 bar";
+        let (dec1, _w1) = decode_bekern_unmerged_lenient(no_clefs).expect("omitted-clef quartet decodes");
+        assert_eq!(dec1.parts.len(), 4, "0-clef 4-staff quartet must not collapse to k=1");
+        assert_eq!(dec1.key_fifths, -2);
+        let pitches1: Vec<Vec<&str>> = dec1
+            .parts
+            .iter()
+            .map(|p| p.notes.iter().filter_map(|n| n.pitch.as_deref()).collect())
+            .collect();
+        assert_eq!(pitches1[0], vec!["D5", "C5"]);
+        assert_eq!(pitches1[1], vec!["Bb4", "A4"]);
+        assert_eq!(pitches1[2], vec!["F4", "Eb4"]);
+        assert_eq!(pitches1[3], vec!["Bb2", "F2"]);
+        let (sc1, _) = parse_score(&dec1).expect("parse no_clefs");
+        let xml1 = to_musicxml(&sc1, &mut Default::default());
+        assert!(xml1.contains("<part id=\"P4\">"));
+        assert!(validate_musicxml(&xml1).is_empty());
+
+        // 2. Only 1 leading clef (`leading_clefs.len() == 1`), inline clefs after `<staff>` + dyn on staff 0.
+        let one_clef = "clef-G-2 key-1 time-4-4 \
+            dyn-f voice-1 whole F 5 \
+            <staff> clef-G-2 whole C 5 \
+            <staff> clef-C-3 whole A 4 \
+            <staff> clef-F-4 whole F 3 bar \
+            voice-1 whole E 5 <staff> whole B 4 a-1 <staff> whole G 4 <staff> whole C 3 bar";
+        let (dec2, _w2) = decode_bekern_unmerged_lenient(one_clef).expect("1-clef quartet decodes");
+        assert_eq!(dec2.parts.len(), 4, "1-clef 4-staff quartet must infer k=4");
+        assert_eq!(
+            dec2.parts
+                .iter()
+                .map(|p| (p.clef_sign, p.clef_line))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some('G'), Some(2)),
+                (Some('G'), Some(2)),
+                (Some('C'), Some(3)),
+                (Some('F'), Some(4)),
+            ],
+            "inline m0 clefs must seed PartInput initial clefs accurately"
+        );
+        // `dyn-f` before first `<staff>` must attach only to P1, not broadcast to P2..P4.
+        assert_eq!(
+            dec2.parts[0]
+                .measure_attrs
+                .iter()
+                .flat_map(|a| a.all_dynamics())
+                .collect::<Vec<_>>(),
+            vec!["f"]
+        );
+        for st in 1..4 {
+            assert!(
+                dec2.parts[st]
+                    .measure_attrs
+                    .iter()
+                    .flat_map(|a| a.all_dynamics())
+                    .next()
+                    .is_none(),
+                "staff {st} must not inherit staff 0's dyn-f"
+            );
+        }
+        let (sc2, _) = parse_score(&dec2).expect("parse one_clef");
+        let xml2 = to_musicxml(&sc2, &mut Default::default());
+        assert!(xml2.contains("<sign>C</sign><line>3</line>"));
+        assert!(xml2.contains("<sign>F</sign><line>4</line>"));
+        assert!(validate_musicxml(&xml2).is_empty());
+
+        // 3. Omitted-clef quartet where m0 drops `<staff>` (`[1, 4, 4]`): modal k = 4 recovers m0 too.
+        let m0_collapsed = "clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 5 voice-2 whole G 4 voice-3 whole E 4 voice-4 whole C 3 bar \
+            voice-1 whole D 5 <staff> whole A 4 <staff> whole F 4 <staff> whole G 2 bar \
+            voice-1 whole E 5 <staff> whole B 4 <staff> whole G 4 <staff> whole C 3 bar";
+        let (dec3, _w3) = decode_bekern_unmerged_lenient(m0_collapsed).expect("collapsed m0 decodes");
+        assert_eq!(dec3.parts.len(), 4);
+        assert_eq!(dec3.parts[0].notes.iter().filter(|n| !n.rest).count(), 3);
+        assert_eq!(dec3.parts[3].notes.iter().filter(|n| !n.rest).count(), 3);
+    }
+
+    #[test]
+    fn cross_sys_clef_and_key_carryover_preserves_system1_state() {
+        use super::decode_bekern_unmerged_lenient;
+        use crate::{parse_score, to_musicxml, validate_musicxml};
+
+        // 1. 4-staff quartet in Eb major (`key-3`) with mid-System-1 Cello clef change (F-4 -> C-4),
+        //    followed by omitted-clef / omitted-key `<sys>` break on System 2.
+        let sys_omit = "clef-G-2 key-3 time-4-4 clef-G-2 key-3 time-4-4 \
+            clef-C-3 key-3 time-4-4 clef-F-4 key-3 time-4-4 \
+            voice-1 whole E 5 a-1 <staff> whole B 4 a-1 <staff> whole G 4 <staff> whole E 3 a-1 bar \
+            voice-1 whole F 5 <staff> whole C 5 <staff> whole A 4 a-1 <staff> clef-C-4 whole A 3 a-1 bar \
+            <sys> \
+            voice-1 whole G 5 <staff> whole E 5 a-1 <staff> whole B 4 a-1 <staff> whole B 3 a-1 bar";
+        let (dec, _w) = decode_bekern_unmerged_lenient(sys_omit).expect("cross-sys quartet decodes");
+        assert_eq!(dec.parts.len(), 4);
+        assert_eq!(dec.key_fifths, -3);
+        assert_eq!(
+            dec.parts
+                .iter()
+                .map(|p| (p.clef_sign, p.clef_line, p.key_fifths))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some('G'), Some(2), Some(-3)),
+                (Some('G'), Some(2), Some(-3)),
+                (Some('C'), Some(3), Some(-3)),
+                (Some('F'), Some(4), Some(-3)),
+            ]
+        );
+        // System 2 (measure 3) must NOT reset any part's clef to treble or key to C-major (0).
+        for (idx, part) in dec.parts.iter().enumerate() {
+            let m3 = part.measure_attrs.iter().find(|a| a.measure == 3);
+            assert!(
+                m3.and_then(|a| a.clef_sign).is_none(),
+                "P{} m3 must inherit System 1 clef without resetting: {m3:?}",
+                idx + 1
+            );
+            assert!(
+                m3.and_then(|a| a.key_fifths).is_none(),
+                "P{} m3 must inherit System 1 key without resetting: {m3:?}",
+                idx + 1
+            );
+        }
+        // Cello (P4) m2 clef change to C-4 must survive intact.
+        let p4_m2 = dec.parts[3]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("P4 m2 clef change");
+        assert_eq!((p4_m2.clef_sign, p4_m2.clef_line), (Some('C'), Some(4)));
+        let (sc, _) = parse_score(&dec).expect("parse cross-sys");
+        let xml = to_musicxml(&sc, &mut Default::default());
+        assert_eq!(xml.matches("<fifths>-3</fifths>").count(), 4);
+        assert!(validate_musicxml(&xml).is_empty());
+
+        // 2. Interleaved courtesy headers after `<sys>` (`clef-G-2 key+0 clef-G-2 key+2 clef-C-3 key+0 clef-F-4 key+0`)
+        //    must distribute 1-to-1 to staves 0..3 instead of overwriting staff 0 with F-4!
+        let sys_interleaved = "clef-G-2 key+0 time-4-4 clef-G-2 key+2 time-4-4 \
+            clef-C-3 key+0 time-4-4 clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> whole D 5 <staff> whole G 4 <staff> whole C 3 bar \
+            <sys> \
+            clef-G-2 key+0 clef-G-2 key+2 clef-C-3 key+0 clef-F-4 key+0 \
+            voice-1 whole D 5 <staff> whole E 5 <staff> whole A 4 <staff> whole G 2 bar";
+        let (dec2, w2) = decode_bekern_unmerged_lenient(sys_interleaved).expect("interleaved sys decodes");
+        assert!(w2.is_empty(), "interleaved <sys> headers should emit 0 warnings: {w2:?}");
+        assert_eq!(dec2.parts.len(), 4);
+        let p0_m2 = dec2.parts[0]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("P1 m2 courtesy clef");
+        assert_eq!(
+            (p0_m2.clef_sign, p0_m2.clef_line, p0_m2.key_fifths),
+            (Some('G'), Some(2), Some(0)),
+            "P1 m2 must stay G-2/key+0, never overwritten by F-4"
+        );
+        let p1_m2 = dec2.parts[1]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("P2 m2 courtesy clef");
+        assert_eq!((p1_m2.clef_sign, p1_m2.clef_line, p1_m2.key_fifths), (Some('G'), Some(2), Some(2)));
+        let p2_m2 = dec2.parts[2]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("P3 m2 courtesy clef");
+        assert_eq!((p2_m2.clef_sign, p2_m2.clef_line, p2_m2.key_fifths), (Some('C'), Some(3), Some(0)));
+        let p3_m2 = dec2.parts[3]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("P4 m2 courtesy clef");
+        assert_eq!((p3_m2.clef_sign, p3_m2.clef_line, p3_m2.key_fifths), (Some('F'), Some(4), Some(0)));
+        let (sc2, _) = parse_score(&dec2).expect("parse interleaved");
+        let xml2 = to_musicxml(&sc2, &mut Default::default());
+        assert!(validate_musicxml(&xml2).is_empty());
+    }
+
+    #[test]
+    fn desync_understaffed_pads_trailing_rests_and_overstaffed_empty_staff_compacts() {
+        use super::decode_bekern_unmerged_lenient;
+        use crate::{parse_score, to_musicxml, validate_musicxml};
+
+        // 1. Under-staffed desync (`[4, 4, 3, 4]` in 3/4 time): m2 drops Cello `<staff>`.
+        //    Staves 0..2 must stay on P1..P3 (no silent shift) and P4 gets a whole-measure rest at onset 6.0, dur 3.0.
+        let under = "clef-G-2 key+0 time-3-4 clef-G-2 key+0 time-3-4 \
+            clef-C-3 key+0 time-3-4 clef-F-4 key+0 time-3-4 \
+            voice-1 half C 5 dot <staff> half G 4 dot <staff> half E 4 dot <staff> half C 3 dot bar \
+            voice-1 half D 5 dot <staff> half A 4 dot <staff> half F 4 dot <staff> half G 2 dot bar \
+            voice-1 half E 5 dot <staff> half B 4 dot <staff> half G 4 dot bar \
+            voice-1 half F 5 dot <staff> half C 5 dot <staff> half A 4 dot <staff> half C 3 dot bar";
+        let (dec_u, _wu) = decode_bekern_unmerged_lenient(under).expect("understaffed quartet decodes");
+        assert_eq!(dec_u.parts.len(), 4);
+        let pitched_u: Vec<Vec<&str>> = dec_u
+            .parts
+            .iter()
+            .map(|p| p.notes.iter().filter(|n| !n.rest).filter_map(|n| n.pitch.as_deref()).collect())
+            .collect();
+        assert_eq!(pitched_u[0], vec!["C5", "D5", "E5", "F5"]);
+        assert_eq!(pitched_u[1], vec!["G4", "A4", "B4", "C5"]);
+        assert_eq!(pitched_u[2], vec!["E4", "F4", "G4", "A4"]);
+        assert_eq!(pitched_u[3], vec!["C3", "G2", "C3"]);
+        // Verify P4 has the padded whole-measure rest in m2 (onset 6.0, dur 3.0) in chronological order.
+        assert_eq!(dec_u.parts[3].notes.len(), 4, "P4 must have 4 measure entries (3 notes + 1 padded rest)");
+        let padded = &dec_u.parts[3].notes[2];
+        assert!(padded.rest, "m2 entry on P4 must be a rest");
+        assert!(approx(padded.onset, 6.0), "m2 rest onset must be 6.0, got {}", padded.onset);
+        assert!(approx(padded.dur, 3.0), "m2 rest dur must be 3.0 (3/4 barlen), got {}", padded.dur);
+        let (sc_u, _) = parse_score(&dec_u).expect("parse understaffed");
+        let xml_u = to_musicxml(&sc_u, &mut Default::default());
+        assert!(validate_musicxml(&xml_u).is_empty());
+
+        // 2. Over-staffed by 1 spurious empty staff (`m_st == 5` with 4 populated staves) in all 3 positions:
+        //    m0: trailing `<staff> bar`; m1: double `<staff> <staff>`; m2: leading `bar <staff>`.
+        let over_empty = "key+0 time-4-4 \
+            voice-1 whole C 5 <staff> whole G 4 <staff> whole E 4 <staff> whole C 3 <staff> bar \
+            voice-1 whole D 5 <staff> <staff> whole A 4 <staff> whole F 4 <staff> whole G 2 bar \
+            <staff> voice-1 whole E 5 <staff> whole B 4 <staff> whole G 4 <staff> whole C 3 bar";
+        let (dec_o, _wo) = decode_bekern_unmerged_lenient(over_empty).expect("spurious empty staff decodes");
+        assert_eq!(
+            dec_o.parts.len(),
+            4,
+            "spurious empty +1 staff must compact to 4 parts, not inflate to 5"
+        );
+        let pitched_o: Vec<Vec<&str>> = dec_o
+            .parts
+            .iter()
+            .map(|p| p.notes.iter().filter(|n| !n.rest).filter_map(|n| n.pitch.as_deref()).collect())
+            .collect();
+        assert_eq!(pitched_o[0], vec!["C5", "D5", "E5"]);
+        assert_eq!(pitched_o[1], vec!["G4", "A4", "B4"]);
+        assert_eq!(pitched_o[2], vec!["E4", "F4", "G4"]);
+        assert_eq!(pitched_o[3], vec!["C3", "G2", "C3"]);
+        let (sc_o, _) = parse_score(&dec_o).expect("parse over_empty");
+        let xml_o = to_musicxml(&sc_o, &mut Default::default());
+        assert!(validate_musicxml(&xml_o).is_empty());
     }
 }
