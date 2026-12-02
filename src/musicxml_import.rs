@@ -391,10 +391,40 @@ fn ticks_to_beats(ticks: i64, divisions: u32) -> f64 {
 }
 
 fn attr_value(s: &str, attr: &str) -> Option<String> {
-    let pat = format!("{attr}=\"");
-    let p = s.find(&pat)? + pat.len();
-    let e = s[p..].find('"')? + p;
-    Some(s[p..e].to_string())
+    if attr.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = s[pos..].find(attr) {
+        let start = pos + rel;
+        let after_name = start + attr.len();
+        // Require preceding ASCII whitespace so `text=` does not match
+        // `context=` and `number=` does not match `page-number=`.
+        let preceded_by_ws = start > 0 && bytes[start - 1].is_ascii_whitespace();
+        if preceded_by_ws {
+            let mut i = after_name;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let quote = bytes[i];
+                    let val_start = i + 1;
+                    if let Some(end_rel) = s[val_start..].find(quote as char) {
+                        return Some(s[val_start..val_start + end_rel].to_string());
+                    }
+                    return None;
+                }
+            }
+        }
+        pos = after_name;
+    }
+    None
 }
 
 struct NoteEv {
@@ -2279,6 +2309,62 @@ fn harmony_alter_str(alter: Option<i32>) -> &'static str {
     }
 }
 
+fn parse_harmony_alter(v: Option<String>) -> Option<i32> {
+    v.and_then(|s| s.trim().parse::<f64>().ok().map(|x| x.round() as i32))
+}
+
+fn normalize_harmony_accidentals(s: &str) -> String {
+    s.replace('𝄫', "bb")
+        .replace('𝄪', "##")
+        .replace('♭', "b")
+        .replace('♯', "#")
+}
+
+fn strip_harmony_root<'a>(txt: &'a str, root_step: &str, root_alter: &str) -> &'a str {
+    let mut chars = txt.chars();
+    let Some(first) = chars.next() else {
+        return txt;
+    };
+    let mut step_chars = root_step.chars();
+    let (Some(r_ch), None) = (step_chars.next(), step_chars.next()) else {
+        return txt;
+    };
+    if !first.eq_ignore_ascii_case(&r_ch) {
+        return txt;
+    }
+    let after_step = chars.as_str();
+    match root_alter {
+        "" => {
+            // Do not strip lowercase `b` when it is a flat alteration (e.g. `b5`, `b9`)
+            // on a `B` root chord.
+            if first == 'b' && after_step.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                txt
+            } else {
+                after_step
+            }
+        }
+        "b" => after_step
+            .strip_prefix('b')
+            .or_else(|| after_step.strip_prefix('♭'))
+            .unwrap_or(txt),
+        "#" => after_step
+            .strip_prefix('#')
+            .or_else(|| after_step.strip_prefix('♯'))
+            .unwrap_or(txt),
+        "bb" => after_step
+            .strip_prefix("bb")
+            .or_else(|| after_step.strip_prefix("♭♭"))
+            .or_else(|| after_step.strip_prefix('𝄫'))
+            .unwrap_or(txt),
+        "##" => after_step
+            .strip_prefix("##")
+            .or_else(|| after_step.strip_prefix("♯♯"))
+            .or_else(|| after_step.strip_prefix('𝄪'))
+            .unwrap_or(txt),
+        _ => txt,
+    }
+}
+
 fn parse_harmony(s: &str) -> Option<String> {
     if is_hidden_element(s) {
         return None;
@@ -2288,7 +2374,7 @@ fn parse_harmony(s: &str) -> Option<String> {
     if root.is_empty() {
         return None;
     }
-    let alter = harmony_alter_str(tag_text(s, "root-alter").and_then(|v| v.parse::<i32>().ok()));
+    let alter = harmony_alter_str(parse_harmony_alter(tag_text(s, "root-alter")));
     let root_str = format!("{root}{alter}");
     let kind_text_attr = blocks_inclusive(s, "kind")
         .into_iter()
@@ -2297,36 +2383,42 @@ fn parse_harmony(s: &str) -> Option<String> {
             let open_end = kb.find('>').map(|q| q + 1).unwrap_or(kb.len());
             attr_value(&kb[..open_end], "text")
         })
-        .map(|t| unescape_xml(t.trim()))
-        .filter(|t| !t.is_empty());
+        .map(|t| unescape_xml(t.trim()));
     let suffix = if let Some(txt) = kind_text_attr {
-        txt.strip_prefix(&root_str)
-            .map(str::to_string)
-            .unwrap_or(txt)
+        strip_harmony_root(&txt, root, alter).to_string()
     } else {
         let kind = tag_text(s, "kind").unwrap_or_default();
-        match kind.as_str() {
-            "" | "major" | "none" => String::new(),
+        match kind.trim() {
+            "major" => String::new(),
             "minor" => "m".to_string(),
+            "augmented" => "aug".to_string(),
+            "diminished" => "dim".to_string(),
             "dominant" => "7".to_string(),
             "major-seventh" => "maj7".to_string(),
             "minor-seventh" => "m7".to_string(),
-            "diminished" => "dim".to_string(),
             "diminished-seventh" => "dim7".to_string(),
-            "half-diminished" => "m7b5".to_string(),
-            "augmented" => "aug".to_string(),
             "augmented-seventh" => "aug7".to_string(),
+            "half-diminished" => "m7b5".to_string(),
+            "major-minor" => "m(maj7)".to_string(),
             "major-sixth" => "6".to_string(),
             "minor-sixth" => "m6".to_string(),
             "dominant-ninth" => "9".to_string(),
             "major-ninth" => "maj9".to_string(),
             "minor-ninth" => "m9".to_string(),
-            "suspended-fourth" => "sus4".to_string(),
+            "dominant-11th" => "11".to_string(),
+            "major-11th" => "maj11".to_string(),
+            "minor-11th" => "m11".to_string(),
+            "dominant-13th" => "13".to_string(),
+            "major-13th" => "maj13".to_string(),
+            "minor-13th" => "m13".to_string(),
             "suspended-second" => "sus2".to_string(),
+            "suspended-fourth" => "sus4".to_string(),
             "power" => "5".to_string(),
-            other => other.to_string(),
+            "pedal" => "ped".to_string(),
+            "none" | "other" | _ => String::new(),
         }
     };
+    let suffix_norm = normalize_harmony_accidentals(&suffix);
     let mut out = format!("{root_str}{suffix}");
     for deg in blocks_inclusive(s, "degree") {
         if is_hidden_element(deg) {
@@ -2335,16 +2427,15 @@ fn parse_harmony(s: &str) -> Option<String> {
         let Some(val) = tag_text(deg, "degree-value").filter(|v| !v.is_empty()) else {
             continue;
         };
-        let dalt = harmony_alter_str(
-            tag_text(deg, "degree-alter").and_then(|v| v.parse::<i32>().ok()),
-        );
+        let dalt = harmony_alter_str(parse_harmony_alter(tag_text(deg, "degree-alter")));
         let dtype = tag_text(deg, "degree-type").unwrap_or_default();
         let frag = match dtype.as_str() {
             "add" => format!("add{dalt}{val}"),
             "subtract" => format!("no{val}"),
             _ => format!("{dalt}{val}"),
         };
-        if !frag.is_empty() && !suffix.contains(&frag) {
+        let frag_norm = normalize_harmony_accidentals(&frag);
+        if !frag.is_empty() && !suffix_norm.contains(&frag_norm) {
             out.push_str(&frag);
         }
     }
@@ -2352,9 +2443,8 @@ fn parse_harmony(s: &str) -> Option<String> {
         if let Some(bass) = block_inclusive(s, "bass") {
             if !is_hidden_element(bass) {
                 if let Some(bstep) = tag_text(bass, "bass-step").filter(|v| !v.is_empty()) {
-                    let balter = harmony_alter_str(
-                        tag_text(bass, "bass-alter").and_then(|v| v.parse::<i32>().ok()),
-                    );
+                    let balter =
+                        harmony_alter_str(parse_harmony_alter(tag_text(bass, "bass-alter")));
                     out.push('/');
                     out.push_str(&bstep);
                     out.push_str(balter);
@@ -2370,17 +2460,25 @@ fn parse_figured_bass(s: &str) -> Option<String> {
         return None;
     }
     let mut nums = Vec::new();
-    let mut rest = s;
-    while let Some(p) = rest.find("<figure-number") {
-        let sub = &rest[p..];
-        if let Some(num) = tag_text(sub, "figure-number") {
-            if !num.is_empty() {
-                nums.push(num);
+    let figures = blocks_inclusive(s, "figure");
+    let containers: Vec<&str> = if figures.is_empty() {
+        vec![s]
+    } else {
+        figures
+            .into_iter()
+            .filter(|fb| !is_hidden_element(fb))
+            .collect()
+    };
+    for fig in containers {
+        for fnb in blocks_inclusive(fig, "figure-number") {
+            if is_hidden_element(fnb) {
+                continue;
             }
-        }
-        match sub.find("</figure-number>") {
-            Some(q) => rest = &sub[q + "</figure-number>".len()..],
-            None => break,
+            if let Some(num) = tag_text(fnb, "figure-number") {
+                if !num.is_empty() {
+                    nums.push(num);
+                }
+            }
         }
     }
     if nums.is_empty() {
@@ -2544,16 +2642,20 @@ fn parse_note(s: &str) -> NoteEv {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(1)
             .max(1);
-        if let Some(txt) = tag_text(blk, "text") {
-            let has_ext = has_open(blk, "extend");
-            let syl = match tag_text(blk, "syllabic").as_deref() {
-                Some("begin") => "lyr-beg",
-                Some("middle") => "lyr-mid",
-                Some("end") => "lyr-end",
-                _ if has_ext => "lyr-ext",
-                _ => "",
-            };
-            lyrics.push((verse, syl.to_string(), txt));
+        if let Some(tb) = blocks_inclusive(blk, "text").into_iter().next() {
+            if !is_hidden_element(tb) {
+                if let Some(txt) = tag_text(tb, "text") {
+                    let has_ext = has_open(blk, "extend");
+                    let syl = match tag_text(blk, "syllabic").as_deref() {
+                        Some("begin") => "lyr-beg",
+                        Some("middle") => "lyr-mid",
+                        Some("end") => "lyr-end",
+                        _ if has_ext => "lyr-ext",
+                        _ => "",
+                    };
+                    lyrics.push((verse, syl.to_string(), txt));
+                }
+            }
         }
         lpos += p + end;
     }
@@ -2935,108 +3037,151 @@ fn parse_direction(s: &str) -> DirEv {
     if is_hidden_element(s) {
         return DirEv::default();
     }
+    let dir_types = blocks_inclusive(s, "direction-type");
+    let visible_containers: Vec<&str> = if dir_types.is_empty() {
+        vec![s]
+    } else {
+        dir_types
+            .into_iter()
+            .filter(|dt| !is_hidden_element(dt))
+            .collect()
+    };
     let mut dynamic = None;
     let mut v2_dynamic = None;
     let mut notation_dynamic = None;
-    if let Some(dd) = block_inclusive(s, "dynamics") {
-        let open_end = dd.find('>').map(|q| q + 1).unwrap_or(dd.len());
-        let inner = &dd[open_end..];
-        if let Some(lt) = inner.find('<') {
-            let name: String = inner[lt + 1..]
-                .chars()
-                .take_while(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '/' | '>'))
-                .collect();
-            if name != "/dynamics" {
-                dynamic = dyn_token_name(&name).map(str::to_string);
-                v2_dynamic = v2_dyn_token_name(&name).map(str::to_string);
-                notation_dynamic = notation_dyn_token_name(&name);
-            }
-        }
-    }
     let mut wedge = None;
     let mut full_hairpin = None;
-    let mut pos = 0;
-    while let Some(p) = s[pos..].find("<wedge") {
-        let tag = &s[pos + p..];
-        let end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
-        let t = &tag[..end];
-        let num = attr_value(t, "number")
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(1)
-            .clamp(1, 3);
-        if t.contains("type=\"crescendo\"") {
-            wedge = Some("hairpin-cresc-start".to_string());
-            full_hairpin = Some(format!("hairpin-{num}-cresc"));
-        } else if t.contains("type=\"diminuendo\"") {
-            wedge = Some("hairpin-dim-start".to_string());
-            full_hairpin = Some(format!("hairpin-{num}-dim"));
-        } else if t.contains("type=\"stop\"") {
-            wedge = Some("hairpin-stop".to_string());
-            full_hairpin = Some(format!("hairpin-{num}-close"));
-        }
-        pos += p + end;
-    }
     let mut ottava = None;
     let mut ottava_15 = None;
-    let mut opos = 0;
-    while let Some(p) = s[opos..].find("<octave-shift") {
-        let tag = &s[opos + p..];
-        let end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
-        let t = &tag[..end];
-        let is_15 = attr_value(t, "size").as_deref() == Some("15");
-        if t.contains("type=\"down\"") {
-            if is_15 {
-                ottava_15 = Some("15ma-open".to_string());
-            } else {
-                ottava = Some("ottava-8va".to_string());
-            }
-        } else if t.contains("type=\"up\"") {
-            if is_15 {
-                ottava_15 = Some("15mb-open".to_string());
-            } else {
-                ottava = Some("ottava-8vb".to_string());
-            }
-        } else if t.contains("type=\"stop\"") {
-            if is_15 {
-                ottava_15 = Some("15-stop".to_string());
-            } else {
-                ottava = Some("ottava-stop".to_string());
-            }
-        }
-        opos += p + end;
-    }
     let mut pedal = None;
-    if let Some(p) = s.find("<pedal") {
-        let tag = &s[p..];
-        let end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
-        let t = &tag[..end];
-        let is_sost_type = t.contains("type=\"sostenuto\"");
-        let is_sost = is_sost_type || t.contains("sostenuto=\"yes\"");
-        let is_uc = t.contains("soft=\"yes\"");
-        let is_start = t.contains("type=\"start\"");
-        let is_stop = t.contains("type=\"stop\"");
-        if is_sost_type {
-            pedal = Some("pedal-sost-open".to_string());
-        } else if is_sost {
-            if is_start {
-                pedal = Some("pedal-sost-open".to_string());
-            } else if is_stop {
-                pedal = Some("pedal-sost-close".to_string());
-            }
-        } else if is_uc {
-            if is_start {
-                pedal = Some("pedal-uc-open".to_string());
-            } else if is_stop {
-                pedal = Some("pedal-uc-close".to_string());
+    let mut navigation = Vec::new();
+    for dt in &visible_containers {
+        if dynamic.is_none() && v2_dynamic.is_none() && notation_dynamic.is_none() {
+            for dd in blocks_inclusive(dt, "dynamics") {
+                if is_hidden_element(dd) {
+                    continue;
+                }
+                let open_end = dd.find('>').map(|q| q + 1).unwrap_or(dd.len());
+                let inner = &dd[open_end..];
+                if let Some(lt) = inner.find('<') {
+                    let name: String = inner[lt + 1..]
+                        .chars()
+                        .take_while(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '/' | '>'))
+                        .collect();
+                    if name != "/dynamics" {
+                        dynamic = dyn_token_name(&name).map(str::to_string);
+                        v2_dynamic = v2_dyn_token_name(&name).map(str::to_string);
+                        notation_dynamic = notation_dyn_token_name(&name);
+                        break;
+                    }
+                }
             }
         }
-    }
-    let mut navigation = Vec::new();
-    if s.contains("<segno") {
-        navigation.push("Segno".to_string());
-    }
-    if s.contains("<coda") {
-        navigation.push("Coda".to_string());
+        for wb in blocks_inclusive(dt, "wedge") {
+            if is_hidden_element(wb) {
+                continue;
+            }
+            let end = wb.find('>').map(|q| q + 1).unwrap_or(wb.len());
+            let t = &wb[..end];
+            let num = attr_value(t, "number")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(1)
+                .clamp(1, 3);
+            match attr_value(t, "type").as_deref() {
+                Some("crescendo") => {
+                    wedge = Some("hairpin-cresc-start".to_string());
+                    full_hairpin = Some(format!("hairpin-{num}-cresc"));
+                }
+                Some("diminuendo") => {
+                    wedge = Some("hairpin-dim-start".to_string());
+                    full_hairpin = Some(format!("hairpin-{num}-dim"));
+                }
+                Some("stop") => {
+                    wedge = Some("hairpin-stop".to_string());
+                    full_hairpin = Some(format!("hairpin-{num}-close"));
+                }
+                _ => {}
+            }
+        }
+        for ob in blocks_inclusive(dt, "octave-shift") {
+            if is_hidden_element(ob) {
+                continue;
+            }
+            let end = ob.find('>').map(|q| q + 1).unwrap_or(ob.len());
+            let t = &ob[..end];
+            let is_15 = attr_value(t, "size").as_deref() == Some("15");
+            match attr_value(t, "type").as_deref() {
+                Some("down") => {
+                    if is_15 {
+                        ottava_15 = Some("15ma-open".to_string());
+                    } else {
+                        ottava = Some("ottava-8va".to_string());
+                    }
+                }
+                Some("up") => {
+                    if is_15 {
+                        ottava_15 = Some("15mb-open".to_string());
+                    } else {
+                        ottava = Some("ottava-8vb".to_string());
+                    }
+                }
+                Some("stop") => {
+                    if is_15 {
+                        ottava_15 = Some("15-stop".to_string());
+                    } else {
+                        ottava = Some("ottava-stop".to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pedal.is_none() {
+            for pb in blocks_inclusive(dt, "pedal") {
+                if is_hidden_element(pb) {
+                    continue;
+                }
+                let end = pb.find('>').map(|q| q + 1).unwrap_or(pb.len());
+                let t = &pb[..end];
+                let ptype = attr_value(t, "type");
+                let is_sost_type = ptype.as_deref() == Some("sostenuto");
+                let is_sost = is_sost_type || attr_value(t, "sostenuto").as_deref() == Some("yes");
+                let is_uc = attr_value(t, "soft").as_deref() == Some("yes");
+                let is_start = ptype.as_deref() == Some("start");
+                let is_stop = ptype.as_deref() == Some("stop");
+                if is_sost_type {
+                    pedal = Some("pedal-sost-open".to_string());
+                } else if is_sost {
+                    if is_start {
+                        pedal = Some("pedal-sost-open".to_string());
+                    } else if is_stop {
+                        pedal = Some("pedal-sost-close".to_string());
+                    }
+                } else if is_uc {
+                    if is_start {
+                        pedal = Some("pedal-uc-open".to_string());
+                    } else if is_stop {
+                        pedal = Some("pedal-uc-close".to_string());
+                    }
+                }
+                if pedal.is_some() {
+                    break;
+                }
+            }
+        }
+        if blocks_inclusive(dt, "segno")
+            .into_iter()
+            .any(|b| !is_hidden_element(b))
+            && !navigation.iter().any(|n| n == "Segno")
+        {
+            navigation.push("Segno".to_string());
+        }
+        if blocks_inclusive(dt, "coda")
+            .into_iter()
+            .any(|b| !is_hidden_element(b))
+            && !navigation.iter().any(|n| n == "Coda")
+        {
+            navigation.push("Coda".to_string());
+        }
     }
     if s.contains("dacapo=\"yes\"") {
         navigation.push("D.C.".to_string());
@@ -3049,15 +3194,6 @@ fn parse_direction(s: &str) -> DirEv {
     }
     let mut inst_change = None;
     let mut text_spans = Vec::new();
-    let dir_types = blocks_inclusive(s, "direction-type");
-    let visible_containers: Vec<&str> = if dir_types.is_empty() {
-        vec![s]
-    } else {
-        dir_types
-            .into_iter()
-            .filter(|dt| !is_hidden_element(dt))
-            .collect()
-    };
     let mut words_parts: Vec<String> = Vec::new();
     for dt in &visible_containers {
         for rb in blocks_inclusive(dt, "rehearsal") {
@@ -4273,5 +4409,149 @@ mod tests {
             ev2.text_spans,
             vec![("<dir>".to_string(), "poco a poco".to_string())]
         );
+    }
+
+    #[test]
+    fn attr_value_requires_whitespace_and_handles_quotes_and_spaces() {
+        assert_eq!(
+            super::attr_value(r#"<kind context="wrong" text="m7">"#, "text").as_deref(),
+            Some("m7")
+        );
+        assert_eq!(
+            super::attr_value(r#"<kind context="wrong">"#, "text"),
+            None
+        );
+        assert_eq!(
+            super::attr_value(r#"<measure page-number="2" number="7">"#, "number").as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            super::attr_value(r#"<print page-number="2"/>"#, "number"),
+            None
+        );
+        assert_eq!(
+            super::attr_value(r#"<words print-object='no'>x</words>"#, "print-object").as_deref(),
+            Some("no")
+        );
+        assert_eq!(
+            super::attr_value(r#"<words print-object = "no">x</words>"#, "print-object").as_deref(),
+            Some("no")
+        );
+        assert!(super::is_hidden_element(r#"<words print-object='no'>x</words>"#));
+        assert!(super::is_hidden_element(r#"<words print-object = "no">x</words>"#));
+        assert!(super::is_hidden_element(r#"<words print-object = 'no'>x</words>"#));
+        assert!(!super::is_hidden_element(r#"<words no-print-object="no">x</words>"#));
+    }
+
+    #[test]
+    fn parse_harmony_unicode_lowercase_empty_text_decimal_and_full_kind_table() {
+        // Unicode flat accidental in kind/@text strips cleanly.
+        let bbm7 = r#"<harmony>
+          <root><root-step>B</root-step><root-alter>-1</root-alter></root>
+          <kind text="B♭m7">minor-seventh</kind>
+        </harmony>"#;
+        assert_eq!(super::parse_harmony(bbm7).as_deref(), Some("Bbm7"));
+
+        // Lowercase root in kind/@text strips case-insensitively.
+        let cm7 = r#"<harmony>
+          <root><root-step>C</root-step></root>
+          <kind text="cm7">minor-seventh</kind>
+        </harmony>"#;
+        assert_eq!(super::parse_harmony(cm7).as_deref(), Some("Cm7"));
+
+        // Unicode accidental in kind/@text deduplicates matching <degree>.
+        let cm7b5_uni = r#"<harmony>
+          <root><root-step>C</root-step></root>
+          <kind text="m7(♭5)">half-diminished</kind>
+          <degree><degree-value>5</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree>
+        </harmony>"#;
+        assert_eq!(super::parse_harmony(cm7b5_uni).as_deref(), Some("Cm7(♭5)"));
+
+        // Explicit empty text="" suppresses enum fallback.
+        let empty_text = r#"<harmony>
+          <root><root-step>C</root-step></root>
+          <kind text="">minor</kind>
+        </harmony>"#;
+        assert_eq!(super::parse_harmony(empty_text).as_deref(), Some("C"));
+
+        // Decimal alters from music21 ("-1.0", "1.0").
+        let decimal_alters = r#"<harmony>
+          <root><root-step>B</root-step><root-alter>-1.0</root-alter></root>
+          <kind>minor-seventh</kind>
+          <degree><degree-value>9</degree-value><degree-alter>1.0</degree-alter><degree-type>alter</degree-type></degree>
+          <bass><bass-step>F</bass-step><bass-alter>1.0</bass-alter></bass>
+        </harmony>"#;
+        assert_eq!(
+            super::parse_harmony(decimal_alters).as_deref(),
+            Some("Bbm7#9/F#")
+        );
+
+        // Full MusicXML 3.1 <kind-value> table + unknown/other fallback.
+        let dom11 = r#"<harmony><root><root-step>G</root-step></root><kind>dominant-11th</kind></harmony>"#;
+        assert_eq!(super::parse_harmony(dom11).as_deref(), Some("G11"));
+
+        let maj_min = r#"<harmony><root><root-step>C</root-step></root><kind>major-minor</kind></harmony>"#;
+        assert_eq!(super::parse_harmony(maj_min).as_deref(), Some("Cm(maj7)"));
+
+        let other_kind = r#"<harmony><root><root-step>D</root-step></root><kind>other</kind></harmony>"#;
+        assert_eq!(super::parse_harmony(other_kind).as_deref(), Some("D"));
+
+        let ped_kind = r#"<harmony><root><root-step>A</root-step></root><kind>pedal</kind></harmony>"#;
+        assert_eq!(super::parse_harmony(ped_kind).as_deref(), Some("Aped"));
+
+        let unknown_kind = r#"<harmony><root><root-step>E</root-step></root><kind>Neapolitan</kind></harmony>"#;
+        assert_eq!(super::parse_harmony(unknown_kind).as_deref(), Some("E"));
+    }
+
+    #[test]
+    fn nested_print_object_no_skips_figures_lyrics_and_layer2_directions() {
+        // Figured bass: hidden <figure> and hidden <figure-number>.
+        let fb = r#"<figured-bass>
+          <figure print-object="no"><figure-number>6</figure-number></figure>
+          <figure>
+            <figure-number print-object='no'>4</figure-number>
+            <figure-number>3</figure-number>
+          </figure>
+        </figured-bass>"#;
+        assert_eq!(super::parse_figured_bass(fb).as_deref(), Some("3"));
+
+        // Lyric: hidden <text> inside visible <lyric>.
+        let note_xml = r#"<note>
+          <pitch><step>C</step><octave>4</octave></pitch>
+          <duration>4</duration><voice>1</voice><type>quarter</type>
+          <lyric number="1"><syllabic>single</syllabic><text print-object="no">Hidden</text></lyric>
+          <lyric number="2"><syllabic>single</syllabic><text>Kept</text></lyric>
+        </note>"#;
+        let nev = super::parse_note(note_xml);
+        let full = nev.full.as_deref().expect("full ext");
+        assert_eq!(full.lyrics, vec![(2, String::new(), "Kept".to_string())]);
+
+        // Direction: hidden <direction-type> and hidden Layer-2 child elements.
+        let dir_xml = r#"<direction>
+          <direction-type print-object="no">
+            <dynamics><ff/></dynamics>
+            <wedge type="crescendo"/>
+            <octave-shift type="down"/>
+            <pedal type="start" soft="yes"/>
+            <segno/>
+            <coda/>
+          </direction-type>
+          <direction-type>
+            <dynamics print-object='no'><pp/></dynamics>
+            <dynamics><mf/></dynamics>
+            <wedge print-object = "no" type="diminuendo"/>
+            <octave-shift print-object="no" type="up"/>
+            <pedal print-object="no" type="start" sostenuto="yes"/>
+            <segno print-object="no"/>
+            <coda print-object='no'/>
+          </direction-type>
+        </direction>"#;
+        let dev = super::parse_direction(dir_xml);
+        assert_eq!(dev.dynamic.as_deref(), Some("dyn-mf"));
+        assert_eq!(dev.wedge, None);
+        assert_eq!(dev.full_hairpin, None);
+        assert_eq!(dev.ottava, None);
+        assert_eq!(dev.pedal, None);
+        assert!(dev.navigation.is_empty());
     }
 }

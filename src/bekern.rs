@@ -900,18 +900,20 @@ fn to_bekern_inner(
                 }
             }
         }
-        let is_beat_zero_start = prev_key != Some(key) && e.onset <= GAP_MIN_BEATS;
+        let is_first_in_voice = prev_key != Some(key);
+        let is_beat_zero_start = is_first_in_voice && e.onset <= GAP_MIN_BEATS;
+        // On the first measure of a slice (`--measures START..END`), the
+        // opening `StaffHeader` already carries any beat-0 attributes active
+        // at `START`; suppress redundant duplicates matching that header on
+        // both the beat-0 path and the `!is_beat_zero_start` fallback (e.g.
+        // when voice 1 starts after `<forward>`).
+        let open_head = if Some(e.measure) == first_measure && is_first_in_voice {
+            heads.iter().find(|h| h.staff == e.staff).copied()
+        } else {
+            None
+        };
         if is_beat_zero_start {
             // Beat-0 attributes/directions before `voice-N` (canonical legacy order).
-            // On the first measure of a slice (`--measures START..END`), the
-            // opening `StaffHeader` already carries any beat-0 attributes active
-            // at `START`; suppress redundant duplicates matching that header.
-            let is_first_meas = Some(e.measure) == first_measure;
-            let open_head = if is_first_meas {
-                heads.iter().find(|h| h.staff == e.staff).copied()
-            } else {
-                None
-            };
             if let Some((sign, line, oct)) = skipped_clef.remove(&e.measure) {
                 if !open_head
                     .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
@@ -1015,22 +1017,38 @@ fn to_bekern_inner(
         if e.measure_rest {
             if !is_beat_zero_start {
                 if let Some((sign, line, oct)) = skipped_clef.remove(&e.measure) {
-                    out.push(clef_token(sign, line, oct));
+                    if !open_head
+                        .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
+                    {
+                        out.push(clef_token(sign, line, oct));
+                    }
                 }
                 if let Some((sign, line, oct)) = e.clef_change {
-                    out.push(clef_token(sign, line, oct));
+                    if !open_head
+                        .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
+                    {
+                        out.push(clef_token(sign, line, oct));
+                    }
                 }
                 if let Some(k) = skipped_key.remove(&e.measure) {
-                    out.push(key_token(k));
+                    if !open_head.is_some_and(|h| h.key_fifths == k) {
+                        out.push(key_token(k));
+                    }
                 }
                 if let Some(k) = e.key_change {
-                    out.push(key_token(k));
+                    if !open_head.is_some_and(|h| h.key_fifths == k) {
+                        out.push(key_token(k));
+                    }
                 }
                 if let Some((b, t)) = skipped_time.remove(&e.measure) {
-                    out.push(format!("time-{b}-{t}"));
+                    if !open_head.is_some_and(|h| (h.beats, h.beat_type) == (b, t)) {
+                        out.push(format!("time-{b}-{t}"));
+                    }
                 }
                 if let Some((b, t)) = e.time_change {
-                    out.push(format!("time-{b}-{t}"));
+                    if !open_head.is_some_and(|h| (h.beats, h.beat_type) == (b, t)) {
+                        out.push(format!("time-{b}-{t}"));
+                    }
                 }
                 if let Some(ds) = skipped_dyn.remove(&e.measure) {
                     out.extend(ds);
@@ -1300,22 +1318,38 @@ fn to_bekern_inner(
         // mark lands at this event's exact active voice cursor onset.
         if !is_beat_zero_start {
             if let Some((sign, line, oct)) = skipped_clef.remove(&e.measure) {
-                out.push(clef_token(sign, line, oct));
+                if !open_head
+                    .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
+                {
+                    out.push(clef_token(sign, line, oct));
+                }
             }
             if let Some((sign, line, oct)) = e.clef_change {
-                out.push(clef_token(sign, line, oct));
+                if !open_head
+                    .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
+                {
+                    out.push(clef_token(sign, line, oct));
+                }
             }
             if let Some(k) = skipped_key.remove(&e.measure) {
-                out.push(key_token(k));
+                if !open_head.is_some_and(|h| h.key_fifths == k) {
+                    out.push(key_token(k));
+                }
             }
             if let Some(k) = e.key_change {
-                out.push(key_token(k));
+                if !open_head.is_some_and(|h| h.key_fifths == k) {
+                    out.push(key_token(k));
+                }
             }
             if let Some((b, t)) = skipped_time.remove(&e.measure) {
-                out.push(format!("time-{b}-{t}"));
+                if !open_head.is_some_and(|h| (h.beats, h.beat_type) == (b, t)) {
+                    out.push(format!("time-{b}-{t}"));
+                }
             }
             if let Some((b, t)) = e.time_change {
-                out.push(format!("time-{b}-{t}"));
+                if !open_head.is_some_and(|h| (h.beats, h.beat_type) == (b, t)) {
+                    out.push(format!("time-{b}-{t}"));
+                }
             }
             if let Some(ds) = skipped_dyn.remove(&e.measure) {
                 out.extend(ds);
@@ -4091,5 +4125,44 @@ mod tests {
         let bare_p2 = "quarter A 4 quarter B 4 bar";
         let stitched2 = super::stitch_pages_bekern(&["   ", page1, "", bare_p2]);
         assert!(stitched2.ends_with("<sys> clef-G-2 key+1 time-6-8 quarter A 4 quarter B 4 bar"));
+    }
+
+    #[test]
+    fn slice_first_measure_starting_after_forward_dedups_beat0_headers() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <attributes>
+        <key><fifths>1</fifths></key>
+        <time><beats>3</beats><beat-type>4</beat-type></time>
+        <clef><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <forward><duration>4</duration></forward>
+      <note><pitch><step>G</step><octave>3</octave></pitch><duration>8</duration><voice>1</voice><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let headers_m2 =
+            super::super::musicxml_import::staff_headers_at_measure(xml, 2).unwrap();
+        let events_m2: Vec<_> = super::super::musicxml_import::bekern_events(xml)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.measure == 2)
+            .collect();
+        let (toks, _) = to_bekern(&events_m2, &headers_m2).unwrap();
+        assert_eq!(toks.iter().filter(|t| t.starts_with("clef-")).count(), 1);
+        assert_eq!(toks.iter().filter(|t| t.starts_with("key")).count(), 1);
+        assert_eq!(toks.iter().filter(|t| t.starts_with("time-")).count(), 1);
     }
 }
