@@ -1157,7 +1157,7 @@ fn decode_inner(
         }
     }
 
-    let mut tagged_notes: Vec<(u32, usize, NoteInput)> = Vec::new();
+    let mut tagged_notes: Vec<(u32, usize, usize, NoteInput)> = Vec::new();
     let mut measure_attrs: Vec<MeasureAttr> = Vec::new();
     let mut seg_clefs: Vec<(u32, Option<usize>, usize, char, u32, Option<i32>)> = Vec::new();
     let mut seg_keys: Vec<(u32, Option<usize>, usize, i32)> = Vec::new();
@@ -1253,9 +1253,10 @@ fn decode_inner(
         }
         Some((num.min(u32::MAX as u64) as u32, den.min(u32::MAX as u64) as u32))
     };
-    let push_rest = |notes: &mut Vec<(u32, usize, NoteInput)>,
+    let push_rest = |notes: &mut Vec<(u32, usize, usize, NoteInput)>,
                      m: u32,
                      st: usize,
+                     orig_seg: usize,
                      onset: f64,
                      dur: f64,
                      voice: u32,
@@ -1265,6 +1266,7 @@ fn decode_inner(
         notes.push((
             m,
             st,
+            orig_seg,
             NoteInput {
                 pitch: None,
                 rest: true,
@@ -1699,7 +1701,7 @@ fn decode_inner(
             let mut cur_syl: Option<&'static str> = None;
             let mut cur_ext = false;
             let mut cur_words: Vec<&str> = Vec::new();
-            let flush_lyr = |tagged_notes: &mut Vec<(u32, usize, NoteInput)>,
+            let flush_lyr = |tagged_notes: &mut Vec<(u32, usize, usize, NoteInput)>,
                              emitted_note_indices: &[Option<usize>],
                              anchor: Option<usize>,
                              syl: Option<&'static str>,
@@ -1709,7 +1711,7 @@ fn decode_inner(
                     let text = words.join(" ");
                     if !text.is_empty() {
                         if let Some(tn_idx) = emitted_note_indices.get(aidx).copied().flatten() {
-                            if let Some((_, _, note)) = tagged_notes.get_mut(tn_idx) {
+                            if let Some((_, _, _, note)) = tagged_notes.get_mut(tn_idx) {
                                 if verse == 1 && note.lyric.is_none() {
                                     note.lyric = Some(text.clone());
                                 }
@@ -1791,7 +1793,7 @@ fn decode_inner(
             i += 1;
             let mut cur_anchor: Option<usize> = None;
             let mut cur_words: Vec<&str> = Vec::new();
-            let flush_span = |tagged_notes: &[(u32, usize, NoteInput)],
+            let flush_span = |tagged_notes: &[(u32, usize, usize, NoteInput)],
                               emitted_note_indices: &[Option<usize>],
                               measure_bar_starts: &[f64],
                               measure_attrs: &mut Vec<MeasureAttr>,
@@ -1802,15 +1804,15 @@ fn decode_inner(
                               words: &mut Vec<&str>| {
                 let text = words.join(" ");
                 if !text.is_empty() {
-                    let (m, st_idx, onset_in_meas) = anchor
+                    let (m, st_idx, orig_seg, onset_in_meas) = anchor
                         .and_then(|aidx| emitted_note_indices.get(aidx).copied().flatten())
                         .and_then(|tn_idx| tagged_notes.get(tn_idx))
-                        .map(|(m, st, n)| {
+                        .map(|(m, st, s, n)| {
                             let m_start = measure_bar_starts.get(*m as usize).copied().unwrap_or(0.0);
                             let local_onset = (n.onset - m_start).max(0.0);
-                            (*m, *st, local_onset)
+                            (*m, *st, *s, local_onset)
                         })
-                        .unwrap_or((0, 0, 0.0));
+                        .unwrap_or((0, 0, 0, 0.0));
                     let te = TimedEvent {
                         onset_beats: onset_in_meas,
                         kind: kind.to_string(),
@@ -1819,7 +1821,7 @@ fn decode_inner(
                     if leading_clefs_len <= 1 && !has_explicit_staff {
                         attr_for(measure_attrs, m + 1).timed_events.push(te);
                     } else {
-                        seg_timed.push((m, Some(st_idx), 0, te));
+                        seg_timed.push((m, Some(st_idx), orig_seg, te));
                     }
                 }
                 words.clear();
@@ -2471,6 +2473,7 @@ fn decode_inner(
                 &mut tagged_notes,
                 measure,
                 cur_staff_idx,
+                seg,
                 onset,
                 barlen,
                 seg as u32 + 1,
@@ -2722,7 +2725,7 @@ fn decode_inner(
                         cur_tuplet,
                     ) {
                         emitted_note_indices.push(Some(tagged_notes.len()));
-                        tagged_notes.push((sm, sst, note));
+                        tagged_notes.push((sm, sst, seg, note));
                     } else {
                         emitted_note_indices.push(None);
                     }
@@ -2740,7 +2743,7 @@ fn decode_inner(
                     note.tuplet = None;
                 }
                 emitted_note_indices.push(Some(tagged_notes.len()));
-                tagged_notes.push((measure, cur_staff_idx, note));
+                tagged_notes.push((measure, cur_staff_idx, seg, note));
             }
             // Chord tones never advance the cursor.
         } else {
@@ -2774,7 +2777,7 @@ fn decode_inner(
                             cur_tuplet,
                         ) {
                             emitted_note_indices.push(Some(tagged_notes.len()));
-                            tagged_notes.push((sm, sst, note));
+                            tagged_notes.push((sm, sst, seg, note));
                         } else {
                             emitted_note_indices.push(None);
                         }
@@ -2792,7 +2795,7 @@ fn decode_inner(
                         note.tuplet = None;
                     }
                     emitted_note_indices.push(Some(tagged_notes.len()));
-                    tagged_notes.push((measure, cur_staff_idx, note));
+                    tagged_notes.push((measure, cur_staff_idx, seg, note));
                     last_onset[seg] = Some(onset);
                 }
             } else if merge_ties && is_grace {
@@ -2802,6 +2805,7 @@ fn decode_inner(
                     &mut tagged_notes,
                     measure,
                     cur_staff_idx,
+                    seg,
                     onset,
                     if is_grace { dur_written } else { performed },
                     eff_voice,
@@ -2887,12 +2891,12 @@ fn decode_inner(
         for (sm, sst, fseg, onset, acc, fmods, ftup) in stack {
             let pitch = format!("{s}{}{}", alter_suffix(a)?, o);
             let note = mk_note(pitch, onset, acc, fseg as u32 + 1, &fmods, ftup);
-            tagged_notes.push((sm, sst, note));
+            tagged_notes.push((sm, sst, fseg, note));
         }
     }
     let has_pitched = tagged_notes
         .iter()
-        .any(|(_, _, n)| !n.rest && n.pitch.is_some());
+        .any(|(_, _, _, n)| !n.rest && n.pitch.is_some());
     if !has_pitched && (tagged_notes.is_empty() || bar_rest_count == tagged_notes.len()) {
         tagged_notes.clear();
         measure_attrs.clear();
@@ -2912,7 +2916,7 @@ fn decode_inner(
         };
         vec![PartInput {
             name: "decoded".to_string(),
-            notes: tagged_notes.into_iter().map(|(_, _, n)| n).collect(),
+            notes: tagged_notes.into_iter().map(|(_, _, _, n)| n).collect(),
             clef_sign,
             clef_line,
             clef_octave_change,
@@ -2923,7 +2927,7 @@ fn decode_inner(
     } else if has_explicit_staff {
         let num_measures = measure_staff_counts.len();
         let mut populated = vec![false; num_measures];
-        for &(m, _, _) in &tagged_notes {
+        for &(m, _, _, _) in &tagged_notes {
             if let Some(slot) = populated.get_mut(m as usize) {
                 *slot = true;
             }
@@ -2939,7 +2943,7 @@ fn decode_inner(
             let target_st = modal_m - 1;
             let mut target_max_voice: std::collections::HashMap<u32, u32> =
                 std::collections::HashMap::new();
-            for &(m, st_idx, ref n) in &tagged_notes {
+            for &(m, st_idx, _, ref n) in &tagged_notes {
                 if measure_staff_counts
                     .get(m as usize)
                     .is_some_and(|&cnt| cnt > modal_m)
@@ -2949,7 +2953,7 @@ fn decode_inner(
                     *e = (*e).max(n.voice.max(1));
                 }
             }
-            for (m, st_idx, n) in &mut tagged_notes {
+            for (m, st_idx, _, n) in &mut tagged_notes {
                 if *st_idx >= modal_m
                     && measure_staff_counts
                         .get(*m as usize)
@@ -2982,52 +2986,66 @@ fn decode_inner(
                 ('G', 2, None)
             });
         }
-        // Grand-staff missing-`<staff>` recovery: when a 2-staff score (`k == 2`,
-        // e.g. Piano `clef-G-2 ... clef-F-4`) has `<staff>` in at least one measure
-        // (`has_explicit_staff == true`) but drops `<staff>` in other measures that
-        // emit multiple voices (`voice-1`, `voice-2`, `voice-3+`), partition those
-        // single-staff measures across staves 0..2 using `assign_segments_to_staves`
-        // instead of dumping all voices onto staff 1 and leaving staff 2 empty.
-        let mut implicit_split_maps: std::collections::BTreeMap<u32, Vec<(usize, u32)>> =
-            std::collections::BTreeMap::new();
-        if k == 2 {
-            let clef_gap = (clef_center_midi(clefs[0].0, clefs[0].1, clefs[0].2)
-                - clef_center_midi(clefs[1].0, clefs[1].1, clefs[1].2))
-            .abs();
-            let mut running_midi: Vec<Option<f64>> = vec![None; 2];
-            let mut full_acc = [(0.0f64, 0usize); 2];
-            for (m, st_idx, n) in &tagged_notes {
-                let cnt = measure_staff_counts.get(*m as usize).copied().unwrap_or(2);
-                if cnt >= 2 && !n.rest {
-                    if let Some(p_str) = n.pitch.as_deref() {
-                        if let Ok(parsed) = crate::pitch::parse_pitch(p_str) {
-                            let st = (*st_idx).min(1);
-                            let midi = crate::pitch::pitch_to_midi(
-                                parsed.step,
-                                parsed.alter,
-                                parsed.octave,
-                            );
-                            full_acc[st].0 += midi as f64;
-                            full_acc[st].1 += 1;
+        // Multi-staff missing-`<staff>` recovery: when a `k >= 2` score has `<staff>`
+        // in at least one measure (`has_explicit_staff == true`) but drops some or all
+        // `<staff>` separators in other measures (e.g. a hybrid v1/v2 stream emitting
+        // `voice-1..voice-K` without `<staff>`, or a partial measure like
+        // `voice-1 ... <staff> voice-2 ... voice-3 ... voice-4`), partition those
+        // collapsed measures' `(st_idx, orig_seg)` slots across staves `0..k` via
+        // `assign_segments_to_staves` instead of dumping all voices onto one staff
+        // (or letting cutaway alignment map the collapsed mean pitch onto a middle clef).
+        let mut implicit_split_maps: std::collections::BTreeMap<
+            u32,
+            std::collections::BTreeMap<(usize, usize), (usize, u32)>,
+        > = std::collections::BTreeMap::new();
+        if k >= 2 {
+            let clef_gap = if k == 2 {
+                (clef_center_midi(clefs[0].0, clefs[0].1, clefs[0].2)
+                    - clef_center_midi(clefs[1].0, clefs[1].1, clefs[1].2))
+                .abs()
+            } else {
+                0.0
+            };
+            let mut running_midi: Vec<Option<f64>> = vec![None; k];
+            let mut full_acc = vec![(0.0f64, 0usize); k];
+            let mut has_any_full_k = false;
+            for (m, st_idx, _orig_seg, n) in &tagged_notes {
+                let cnt = measure_staff_counts.get(*m as usize).copied().unwrap_or(k);
+                if cnt >= k {
+                    has_any_full_k = true;
+                    if !n.rest {
+                        if let Some(p_str) = n.pitch.as_deref() {
+                            if let Ok(parsed) = crate::pitch::parse_pitch(p_str) {
+                                let st = (*st_idx).min(k - 1);
+                                let midi = crate::pitch::pitch_to_midi(
+                                    parsed.step,
+                                    parsed.alter,
+                                    parsed.octave,
+                                );
+                                full_acc[st].0 += midi as f64;
+                                full_acc[st].1 += 1;
+                            }
                         }
                     }
                 }
             }
-            for st in 0..2 {
+            for st in 0..k {
                 if full_acc[st].1 > 0 {
                     running_midi[st] = Some(full_acc[st].0 / full_acc[st].1 as f64);
                 }
             }
-            let mut single_by_meas: std::collections::BTreeMap<u32, Vec<(f64, usize, bool)>> =
-                std::collections::BTreeMap::new();
-            for (m, _st_idx, n) in &tagged_notes {
-                if measure_staff_counts.get(*m as usize).copied() == Some(1) {
-                    let seg_idx = (n.voice.saturating_sub(1) % 4) as usize;
-                    let entry = single_by_meas.entry(*m).or_default();
-                    if entry.len() <= seg_idx {
-                        entry.resize(seg_idx + 1, (0.0, 0, false));
-                    }
-                    entry[seg_idx].2 = true;
+            let mut reduced_by_meas: std::collections::BTreeMap<
+                u32,
+                std::collections::BTreeMap<(usize, usize), (f64, usize)>,
+            > = std::collections::BTreeMap::new();
+            for (m, st_idx, orig_seg, n) in &tagged_notes {
+                let m_st = measure_staff_counts.get(*m as usize).copied().unwrap_or(k);
+                if m_st > 0 && m_st < k {
+                    let slot = reduced_by_meas
+                        .entry(*m)
+                        .or_default()
+                        .entry((*st_idx, *orig_seg))
+                        .or_insert((0.0, 0));
                     if !n.rest {
                         if let Some(p_str) = n.pitch.as_deref() {
                             if let Ok(parsed) = crate::pitch::parse_pitch(p_str) {
@@ -3036,30 +3054,53 @@ fn decode_inner(
                                     parsed.alter,
                                     parsed.octave,
                                 );
-                                entry[seg_idx].0 += midi as f64;
-                                entry[seg_idx].1 += 1;
+                                slot.0 += midi as f64;
+                                slot.1 += 1;
                             }
                         }
                     }
                 }
             }
-            for (m, stats) in single_by_meas {
-                let distinct_segs = stats.iter().filter(|s| s.2).count();
-                let has_voice3_plus = stats.len() >= 3;
-                if distinct_segs >= 2 && (has_voice3_plus || clef_gap >= 10.0) {
-                    let means: Vec<Option<f64>> = stats
+            for (m, slots) in reduced_by_meas {
+                let m_st = measure_staff_counts.get(m as usize).copied().unwrap_or(k);
+                let n_slots = slots.len();
+                let should_recover = if k == 2 {
+                    let has_voice3_plus = slots.keys().any(|&(_, s)| s >= 2);
+                    m_st == 1 && n_slots >= 2 && (has_voice3_plus || clef_gap >= 10.0)
+                } else {
+                    n_slots >= 2
+                        && (n_slots >= k
+                            || (!has_any_full_k && (m_st == 1 || n_slots > m_st))
+                            || (m_st == 1 && n_slots >= 3))
+                };
+                if should_recover {
+                    let keys: Vec<(usize, usize)> = slots.keys().copied().collect();
+                    let means: Vec<Option<f64>> = keys
                         .iter()
-                        .map(|&(sum, cnt, _)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                        .map(|key| {
+                            let (sum, cnt) = slots[key];
+                            if cnt > 0 {
+                                Some(sum / cnt as f64)
+                            } else {
+                                None
+                            }
+                        })
                         .collect();
                     let map = assign_segments_to_staves(&means, &clefs, &running_midi);
-                    let mut staff_acc = [(0.0f64, 0usize); 2];
-                    for (seg_idx, &(st, _)) in map.iter().enumerate() {
-                        if st < 2 && seg_idx < stats.len() {
-                            staff_acc[st].0 += stats[seg_idx].0;
-                            staff_acc[st].1 += stats[seg_idx].1;
+                    let mut staff_acc = vec![(0.0f64, 0usize); k];
+                    let mut slot_map: std::collections::BTreeMap<(usize, usize), (usize, u32)> =
+                        std::collections::BTreeMap::new();
+                    for (idx, &key) in keys.iter().enumerate() {
+                        if let Some(&(st, local_voice)) = map.get(idx) {
+                            slot_map.insert(key, (st, local_voice));
+                            if st < k {
+                                let (sum, cnt) = slots[&key];
+                                staff_acc[st].0 += sum;
+                                staff_acc[st].1 += cnt;
+                            }
                         }
                     }
-                    for st in 0..2 {
+                    for st in 0..k {
                         if staff_acc[st].1 > 0 {
                             let cur_mean = staff_acc[st].0 / staff_acc[st].1 as f64;
                             running_midi[st] = Some(match running_midi[st] {
@@ -3068,18 +3109,19 @@ fn decode_inner(
                             });
                         }
                     }
-                    implicit_split_maps.insert(m, map);
+                    implicit_split_maps.insert(m, slot_map);
                     if let Some(cnt) = measure_staff_counts.get_mut(m as usize) {
-                        *cnt = 2;
+                        *cnt = k;
                     }
                 }
             }
             if !implicit_split_maps.is_empty() {
-                for (m, st_idx, n) in &mut tagged_notes {
-                    if let Some(map) = implicit_split_maps.get(m) {
-                        let wrap_off = ((n.voice.saturating_sub(1)) / 4) * 4;
-                        let seg_idx = (n.voice.saturating_sub(1) % 4) as usize;
-                        if let Some(&(assigned_st, local_voice)) = map.get(seg_idx) {
+                for (m, st_idx, orig_seg, n) in &mut tagged_notes {
+                    if let Some(slot_map) = implicit_split_maps.get(m) {
+                        let wrap_off = n.voice.saturating_sub(*orig_seg as u32 + 1);
+                        if let Some(&(assigned_st, local_voice)) =
+                            slot_map.get(&(*st_idx, *orig_seg))
+                        {
                             *st_idx = assigned_st;
                             n.voice = local_voice.saturating_add(wrap_off);
                         }
@@ -3094,7 +3136,7 @@ fn decode_inner(
         // by clef/register/activity continuity instead of stuffing them into `0..m_st`.
         // Measures with full staff count (`m_st >= k`) always use positional identity.
         let has_reduced_measure = k >= 2
-            && tagged_notes.iter().any(|(m, _, _)| {
+            && tagged_notes.iter().any(|(m, _, _, _)| {
                 measure_staff_counts
                     .get(*m as usize)
                     .is_some_and(|&cnt| cnt > 0 && cnt < k)
@@ -3103,7 +3145,7 @@ fn decode_inner(
             // Gather per-staff activity and mean MIDI from full-staff measures (`cnt >= k`).
             let mut active_in_full = vec![false; k];
             let mut full_midi_acc = vec![(0.0f64, 0usize); k];
-            for (m, st_idx, n) in &tagged_notes {
+            for (m, st_idx, _, n) in &tagged_notes {
                 let cnt = measure_staff_counts.get(*m as usize).copied().unwrap_or(k);
                 if cnt >= k && !n.rest {
                     if let Some(p_str) = n.pitch.as_deref() {
@@ -3130,7 +3172,7 @@ fn decode_inner(
             let mut meas_pitch_stats: Vec<Vec<(f64, usize, bool)>> = (0..num_measures)
                 .map(|m| vec![(0.0, 0, false); measure_staff_counts[m].min(k)])
                 .collect();
-            for (m, st_idx, n) in &tagged_notes {
+            for (m, st_idx, _, n) in &tagged_notes {
                 if let Some(row) = meas_pitch_stats.get_mut(*m as usize) {
                     if let Some(slot) = row.get_mut(*st_idx) {
                         if !n.rest {
@@ -3225,16 +3267,20 @@ fn decode_inner(
                 .min(k - 1)
         };
         let mut part_notes: Vec<Vec<NoteInput>> = vec![Vec::new(); k];
-        for (m, st_idx, n) in tagged_notes {
+        for (m, st_idx, _orig_seg, n) in tagged_notes {
             let st = map_staff(m, st_idx);
             part_notes[st].push(n);
         }
         let map_staff_seg = |m: u32, explicit_st: Option<usize>, s_idx: usize| -> usize {
-            if let Some(map) = implicit_split_maps.get(&m) {
-                return map
-                    .get(s_idx)
-                    .map(|&(st, _)| st)
-                    .unwrap_or_else(|| s_idx.min(k - 1));
+            if let Some(slot_map) = implicit_split_maps.get(&m) {
+                let raw_st = explicit_st.unwrap_or(0);
+                if let Some(&(st, _)) = slot_map.get(&(raw_st, s_idx)) {
+                    return st;
+                }
+                if let Some((_, &(st, _))) = slot_map.iter().find(|&(&(_, seg), _)| seg == s_idx) {
+                    return st;
+                }
+                return s_idx.min(k - 1);
             }
             map_staff(m, explicit_st.unwrap_or(0))
         };
@@ -3307,8 +3353,8 @@ fn decode_inner(
         // Per-measure voice-segment pitch statistics for monotonic staff assignment.
         let mut by_measure: std::collections::BTreeMap<u32, Vec<(f64, usize)>> =
             std::collections::BTreeMap::new();
-        for (m, _st, n) in &tagged_notes {
-            let seg_idx = n.voice.saturating_sub(1) as usize;
+        for (m, _st, orig_seg, n) in &tagged_notes {
+            let seg_idx = *orig_seg;
             let entry = by_measure.entry(*m).or_default();
             if entry.len() <= seg_idx {
                 entry.resize(seg_idx + 1, (0.0, 0));
@@ -3355,13 +3401,14 @@ fn decode_inner(
 
         let total_notes = tagged_notes.len();
         let mut part_notes: Vec<Vec<NoteInput>> = vec![Vec::new(); k];
-        for (m, _st, mut n) in tagged_notes {
-            let seg_idx = n.voice.saturating_sub(1) as usize;
+        for (m, _st, orig_seg, mut n) in tagged_notes {
+            let seg_idx = orig_seg;
+            let wrap_off = n.voice.saturating_sub(orig_seg as u32 + 1);
             let (staff_idx, local_voice) = measure_maps
                 .get(&m)
                 .and_then(|map| map.get(seg_idx).copied())
                 .unwrap_or((seg_idx.min(k - 1), 1));
-            n.voice = local_voice;
+            n.voice = local_voice.saturating_add(wrap_off);
             part_notes[staff_idx].push(n);
         }
 
@@ -6021,5 +6068,97 @@ mod tests {
         let xml2 = to_musicxml(&sc2, &mut losses2);
         assert!(xml2.contains("<measure number=\"0\" implicit=\"yes\">"));
         assert!(validate_musicxml(&xml2).is_empty());
+    }
+
+    #[test]
+    fn quartet_sparse_staff_and_schema_full_multisystem_routes_all_four_parts() {
+        use super::decode_bekern_unmerged_lenient;
+        use crate::{parse_score, to_musicxml, validate_musicxml};
+
+        // Regression (iter19_s1 2k cdr-haydn-op74n1-1 P0 bug):
+        // 4-part string quartet (G-2, G-2, C-3, F-4) where m1 emits one stray `<staff>`
+        // between voice-1 and voice-2..4 (`m_st = 2 < k = 4`), and m2..m3 across `<sys>`
+        // drop `<staff>` completely (`voice-1..4` on `m_st = 1`). Previously `k == 2`
+        // skipped recovery and `align_cutaway_staves` dumped all 4 parts' notes into P3 (Viola).
+        let hybrid = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-C-3 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            dyn-f voice-1 whole D 4 fermata chord whole B 4 \
+            <staff> dyn-f voice-2 whole G 3 fermata chord whole F 4 \
+            dyn-f voice-3 whole B 3 fermata chord whole D 4 \
+            dyn-f voice-4 whole G 2 fermata bar \
+            voice-1 quarter G 3 chord quarter E 4 chord quarter C 5 rest quarter rest half \
+            voice-2 quarter G 3 chord quarter E 4 rest quarter rest half \
+            voice-3 quarter C 3 chord quarter G 3 chord quarter E 4 rest quarter rest half \
+            voice-4 quarter C 2 chord quarter C 3 rest quarter rest half bar \
+            <sys> \
+            dyn-p voice-1 half C 5 half D 5 \
+            dyn-p voice-2 half G 4 half A 4 \
+            dyn-p voice-3 half E 4 half F 4 \
+            dyn-p voice-4 half C 3 half G 2 bar";
+
+        let (dec, _w) = decode_bekern_unmerged_lenient(hybrid).expect("quartet hybrid decodes");
+        assert_eq!(dec.parts.len(), 4, "must emit 4 quartet parts P1..P4");
+
+        let pitched_by_part: Vec<Vec<String>> = dec
+            .parts
+            .iter()
+            .map(|p| {
+                p.notes
+                    .iter()
+                    .filter(|n| !n.rest)
+                    .filter_map(|n| n.pitch.clone())
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(
+            pitched_by_part[0],
+            vec!["D4", "B4", "G3", "E4", "C5", "C5", "D5"],
+            "P1 (Violin 1) must receive its exact 7 notes across both systems"
+        );
+        assert_eq!(
+            pitched_by_part[1],
+            vec!["G3", "F4", "G3", "E4", "G4", "A4"],
+            "P2 (Violin 2) must receive its exact 6 notes across both systems"
+        );
+        assert_eq!(
+            pitched_by_part[2],
+            vec!["B3", "D4", "C3", "G3", "E4", "E4", "F4"],
+            "P3 (Viola) must receive ONLY its exact 7 notes (not all 4 parts)"
+        );
+        assert_eq!(
+            pitched_by_part[3],
+            vec!["G2", "C2", "C3", "C3", "G2"],
+            "P4 (Cello) must receive its exact 5 notes across both systems"
+        );
+
+        // Dynamics in m1 (`f`) and m3 (`p`) must route 1-to-1 to each part P1..P4.
+        for (idx, part) in dec.parts.iter().enumerate() {
+            let m1_dyns: Vec<&str> = part
+                .measure_attrs
+                .iter()
+                .filter(|a| a.measure == 1)
+                .flat_map(|a| a.all_dynamics())
+                .collect();
+            let m3_dyns: Vec<&str> = part
+                .measure_attrs
+                .iter()
+                .filter(|a| a.measure == 3)
+                .flat_map(|a| a.all_dynamics())
+                .collect();
+            assert_eq!(m1_dyns, vec!["f"], "P{} m1 dynamic must be [f]", idx + 1);
+            assert_eq!(m3_dyns, vec!["p"], "P{} m3 dynamic must be [p]", idx + 1);
+        }
+
+        let (sc, _) = parse_score(&dec).expect("parse quartet");
+        let mut losses = Default::default();
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(xml.contains("<part id=\"P1\">"));
+        assert!(xml.contains("<part id=\"P2\">"));
+        assert!(xml.contains("<part id=\"P3\">"));
+        assert!(xml.contains("<part id=\"P4\">"));
+        assert!(validate_musicxml(&xml).is_empty());
     }
 }
