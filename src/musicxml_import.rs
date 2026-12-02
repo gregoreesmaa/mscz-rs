@@ -2419,7 +2419,7 @@ fn parse_harmony(s: &str) -> Option<String> {
         }
     };
     let suffix_norm = normalize_harmony_accidentals(&suffix);
-    let mut out = format!("{root_str}{suffix}");
+    let mut out = format!("{root_str}{suffix_norm}");
     for deg in blocks_inclusive(s, "degree") {
         if is_hidden_element(deg) {
             continue;
@@ -2476,7 +2476,7 @@ fn parse_figured_bass(s: &str) -> Option<String> {
             }
             if let Some(num) = tag_text(fnb, "figure-number") {
                 if !num.is_empty() {
-                    nums.push(num);
+                    nums.push(normalize_harmony_accidentals(&num));
                 }
             }
         }
@@ -4459,13 +4459,20 @@ mod tests {
         </harmony>"#;
         assert_eq!(super::parse_harmony(cm7).as_deref(), Some("Cm7"));
 
-        // Unicode accidental in kind/@text deduplicates matching <degree>.
+        // Unicode accidental in kind/@text normalizes to ASCII and deduplicates matching <degree>.
         let cm7b5_uni = r#"<harmony>
           <root><root-step>C</root-step></root>
           <kind text="m7(♭5)">half-diminished</kind>
           <degree><degree-value>5</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree>
         </harmony>"#;
-        assert_eq!(super::parse_harmony(cm7b5_uni).as_deref(), Some("Cm7(♭5)"));
+        assert_eq!(super::parse_harmony(cm7b5_uni).as_deref(), Some("Cm7(b5)"));
+
+        // Figured bass also normalizes Unicode accidentals to ASCII.
+        let fb_uni = r#"<figured-bass>
+          <figure><figure-number>6♭</figure-number></figure>
+          <figure><figure-number>4♯</figure-number></figure>
+        </figured-bass>"#;
+        assert_eq!(super::parse_figured_bass(fb_uni).as_deref(), Some("6b/4#"));
 
         // Explicit empty text="" suppresses enum fallback.
         let empty_text = r#"<harmony>

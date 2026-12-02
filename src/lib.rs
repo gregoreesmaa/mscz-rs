@@ -2159,6 +2159,148 @@ fn write_midbar_attr_xml(out: &mut String, kind: &str, value: &str, staff_num: O
     }
 }
 
+/// Parsed components of a chord symbol such as `"Bbm7/F"`, `"F#maj7"`, or `"C"`.
+struct ParsedHarmony<'a> {
+    root_step: char,
+    root_alter: i32,
+    suffix: &'a str,
+    kind_enum: &'static str,
+    bass: Option<(char, i32)>,
+}
+
+fn parse_alter_prefix(s: &str) -> (i32, &str) {
+    if let Some(rest) = s
+        .strip_prefix("##")
+        .or_else(|| s.strip_prefix("♯♯"))
+        .or_else(|| s.strip_prefix('𝄪'))
+    {
+        (2, rest)
+    } else if let Some(rest) = s
+        .strip_prefix("bb")
+        .or_else(|| s.strip_prefix("♭♭"))
+        .or_else(|| s.strip_prefix('𝄫'))
+    {
+        (-2, rest)
+    } else if let Some(rest) = s.strip_prefix('#').or_else(|| s.strip_prefix('♯')) {
+        (1, rest)
+    } else if let Some(rest) = s.strip_prefix('b').or_else(|| s.strip_prefix('♭')) {
+        (-1, rest)
+    } else {
+        (0, s)
+    }
+}
+
+fn parse_exact_pitch_class(s: &str) -> Option<(char, i32)> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    let step = first.to_ascii_uppercase();
+    if !matches!(step, 'A'..='G') {
+        return None;
+    }
+    let (alter, rem) = parse_alter_prefix(chars.as_str());
+    if rem.is_empty() {
+        Some((step, alter))
+    } else {
+        None
+    }
+}
+
+fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
+    match suffix {
+        "" => "major",
+        "m" | "min" | "-" => "minor",
+        "7" => "dominant",
+        "maj7" | "M7" | "Δ7" | "Δ" => "major-seventh",
+        "m7" | "min7" | "-7" => "minor-seventh",
+        "dim" | "°" | "o" => "diminished",
+        "dim7" | "°7" | "o7" => "diminished-seventh",
+        "m7b5" | "m7(b5)" | "m7♭5" | "m7(♭5)" | "ø" | "ø7" | "-7b5" => "half-diminished",
+        "aug" | "+" => "augmented",
+        "aug7" | "+7" | "7#5" => "augmented-seventh",
+        "6" => "major-sixth",
+        "m6" | "min6" | "-6" => "minor-sixth",
+        "9" => "dominant-ninth",
+        "maj9" | "M9" => "major-ninth",
+        "m9" | "min9" | "-9" => "minor-ninth",
+        "11" => "dominant-11th",
+        "maj11" | "M11" => "major-11th",
+        "m11" | "min11" | "-11" => "minor-11th",
+        "13" => "dominant-13th",
+        "maj13" | "M13" => "major-13th",
+        "m13" | "min13" | "-13" => "minor-13th",
+        "sus2" => "suspended-second",
+        "sus4" | "sus" => "suspended-fourth",
+        "5" => "power",
+        "m(maj7)" | "mmaj7" | "mM7" => "major-minor",
+        "ped" => "pedal",
+        _ => "other",
+    }
+}
+
+fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
+    let s = raw.trim();
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return ParsedHarmony {
+            root_step: 'C',
+            root_alter: 0,
+            suffix: "",
+            kind_enum: "major",
+            bass: None,
+        };
+    };
+    let root_step = first.to_ascii_uppercase();
+    if !matches!(root_step, 'A'..='G') {
+        return ParsedHarmony {
+            root_step: 'C',
+            root_alter: 0,
+            suffix: s,
+            kind_enum: "other",
+            bass: None,
+        };
+    }
+    let (root_alter, rest) = parse_alter_prefix(chars.as_str());
+    let (suffix, bass) = if let Some(slash_idx) = rest.rfind('/') {
+        let bass_cand = rest[slash_idx + 1..].trim();
+        if let Some(parsed_bass) = parse_exact_pitch_class(bass_cand) {
+            (rest[..slash_idx].trim(), Some(parsed_bass))
+        } else {
+            (rest.trim(), None)
+        }
+    } else {
+        (rest.trim(), None)
+    };
+    let kind_enum = chord_suffix_to_kind_enum(suffix);
+    ParsedHarmony {
+        root_step,
+        root_alter,
+        suffix,
+        kind_enum,
+        bass,
+    }
+}
+
+/// Write a MuseScore 4 `<Harmony>` element using tonal pitch classes (`<root>`,
+/// optional `<name>`, optional `<base>`).
+fn write_mscx_harmony_xml(out: &mut String, raw: &str) {
+    let parsed = parse_chord_symbol(raw);
+    out.push_str("          <Harmony>\n");
+    let _ = writeln!(
+        out,
+        "            <root>{}</root>",
+        tpc(parsed.root_step, parsed.root_alter)
+    );
+    if !parsed.suffix.is_empty() {
+        out.push_str("            <name>");
+        write_escaped_xml(out, parsed.suffix);
+        out.push_str("</name>\n");
+    }
+    if let Some((b_step, b_alter)) = parsed.bass {
+        let _ = writeln!(out, "            <base>{}</base>", tpc(b_step, b_alter));
+    }
+    out.push_str("            </Harmony>\n");
+}
+
 /// Write one [`TimedEvent`] at the current cursor (with optional `<offset>` for directions).
 fn write_timed_event_xml(
     out: &mut String,
@@ -2226,19 +2368,26 @@ fn write_timed_event_xml(
             }
             out.push_str("</direction>\n");
         }
-        "harm" => {
-            let root_step = ev
-                .value
-                .chars()
-                .next()
-                .filter(|c| "ABCDEFG".contains(c.to_ascii_uppercase()))
-                .map(|c| c.to_ascii_uppercase())
-                .unwrap_or('C');
+        "harm" | "harmony" => {
+            let parsed = parse_chord_symbol(&ev.value);
             out.push_str("      <harmony><root><root-step>");
-            out.push(root_step);
-            out.push_str("</root-step></root><kind text=\"");
-            write_escaped_xml(out, &ev.value);
-            out.push_str("\">major</kind>");
+            out.push(parsed.root_step);
+            out.push_str("</root-step>");
+            if parsed.root_alter != 0 {
+                let _ = write!(out, "<root-alter>{}</root-alter>", parsed.root_alter);
+            }
+            out.push_str("</root><kind text=\"");
+            write_escaped_xml(out, parsed.suffix);
+            let _ = write!(out, "\">{}</kind>", parsed.kind_enum);
+            if let Some((b_step, b_alter)) = parsed.bass {
+                out.push_str("<bass><bass-step>");
+                out.push(b_step);
+                out.push_str("</bass-step>");
+                if b_alter != 0 {
+                    let _ = write!(out, "<bass-alter>{b_alter}</bass-alter>");
+                }
+                out.push_str("</bass>");
+            }
             if let Some(off) = offset_ticks.filter(|&o| o != 0) {
                 let _ = write!(out, "<offset>{off}</offset>");
             }
@@ -2336,6 +2485,7 @@ fn push_voice_with_timed_events(
                         | "ottava-15"
                         | "pedal"
                         | "harm"
+                        | "harmony"
                         | "tempo"
                         | "dir"
                         | "reh"
@@ -3892,10 +4042,39 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     }
                 }
 
+                // Collect measure-scoped harmony symbols for voice 0, sorted by tick offset.
+                let mut m_harms: Vec<(i64, &str)> = Vec::new();
+                if vi == 0 {
+                    if let Some(a) = attrs {
+                        for te in &a.timed_events {
+                            if matches!(te.kind.as_str(), "harm" | "harmony") {
+                                let tick = (te.onset_beats * score.divisions as f64).round() as i64;
+                                m_harms.push((tick, te.value.as_str()));
+                            }
+                        }
+                    }
+                    if let Some(a) = p_attrs {
+                        for te in &a.timed_events {
+                            if matches!(te.kind.as_str(), "harm" | "harmony") {
+                                let tick = (te.onset_beats * score.divisions as f64).round() as i64;
+                                m_harms.push((tick, te.value.as_str()));
+                            }
+                        }
+                    }
+                    m_harms.sort_by_key(|&(off, _)| off);
+                }
+                let mut hi = 0usize;
+
                 // Track open <Tuplet> state: (actual, normal, written_acc, target_written).
                 let mut open_tuplet: Option<(u32, u32, i64, i64)> = None;
 
                 for (ii, item) in items.iter().enumerate() {
+                    if vi == 0 {
+                        while hi < m_harms.len() && m_harms[hi].0 <= item.off_ticks {
+                            write_mscx_harmony_xml(&mut out, m_harms[hi].1);
+                            hi += 1;
+                        }
+                    }
                     let is_measure_rest =
                         item.is_rest && !item.grace && items.len() == 1 && item.dur_ticks == mlen;
                     let tup = if !item.grace && !is_measure_rest {
@@ -4132,6 +4311,10 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 }
 
                 if vi == 0 {
+                    while hi < m_harms.len() {
+                        write_mscx_harmony_xml(&mut out, m_harms[hi].1);
+                        hi += 1;
+                    }
                     if let Some(stops) = hp_stop_end.get(&m) {
                         for &(dm, df) in stops {
                             out.push_str("          <Spanner type=\"HairPin\">\n");
@@ -5665,5 +5848,104 @@ mod tests {
             .collect();
         assert_eq!(tied_starts, vec!["C#4", "Db4"]);
         assert_eq!(tied_stops, vec!["C#4", "Db4"]);
+    }
+
+    #[test]
+    fn harmony_structured_musicxml_and_mscx_roundtrip() {
+        // Test C, Bbm7/F, F#maj7, Dm7b5/A, Gsus4, C6/9, Bbm7/F# across bekern -> MusicXML & MSCX.
+        let chords = ["C", "Bbm7/F", "F#maj7", "Dm7b5/A", "Gsus4", "C6/9", "Bbm7/F#"];
+        let mut bk = String::from("clef-G-2 key+0 time-4-4 voice-1");
+        for _ in &chords {
+            bk.push_str(" whole C 4 bar");
+        }
+        bk.push_str(" <harm>");
+        for (idx, c) in chords.iter().enumerate() {
+            bk.push_str(&format!(" @{idx} {c}"));
+        }
+        bk.push_str(" </text_span>");
+
+        let decoded = crate::decode::decode_bekern(&bk).unwrap();
+        let (score, mut losses) = parse_score(&decoded).unwrap();
+        let xml = to_musicxml(&score, &mut losses);
+
+        // Verify exact structured MusicXML tags (no doubled root in kind/@text!).
+        assert!(
+            xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"\">major</kind></harmony>"),
+            "missing structured C:\n{xml}"
+        );
+        assert!(
+            xml.contains("<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text=\"m7\">minor-seventh</kind><bass><bass-step>F</bass-step></bass></harmony>"),
+            "missing structured Bbm7/F:\n{xml}"
+        );
+        assert!(
+            xml.contains("<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text=\"maj7\">major-seventh</kind></harmony>"),
+            "missing structured F#maj7:\n{xml}"
+        );
+        assert!(
+            xml.contains("<harmony><root><root-step>D</root-step></root><kind text=\"m7b5\">half-diminished</kind><bass><bass-step>A</bass-step></bass></harmony>"),
+            "missing structured Dm7b5/A:\n{xml}"
+        );
+        assert!(
+            xml.contains("<harmony><root><root-step>G</root-step></root><kind text=\"sus4\">suspended-fourth</kind></harmony>"),
+            "missing structured Gsus4:\n{xml}"
+        );
+        assert!(
+            xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"6/9\">other</kind></harmony>"),
+            "C6/9 must not misparse /9 as bass:\n{xml}"
+        );
+        assert!(
+            xml.contains("<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text=\"m7\">minor-seventh</kind><bass><bass-step>F</bass-step><bass-alter>1</bass-alter></bass></harmony>"),
+            "missing structured Bbm7/F#:\n{xml}"
+        );
+        assert!(
+            !xml.contains("text=\"Bbm7/F\""),
+            "root/bass must never be duplicated in kind/@text:\n{xml}"
+        );
+
+        // Round-trip MusicXML -> bekern via musicxml_import::bekern_events + bekern::to_bekern_full.
+        let events = crate::musicxml_import::bekern_events(&xml).unwrap();
+        let re_harms: Vec<String> = events
+            .iter()
+            .filter_map(|ev| ev.full.as_ref())
+            .flat_map(|f| {
+                f.text_spans
+                    .iter()
+                    .filter(|(k, _)| k == "<harm>")
+                    .map(|(_, v)| v.clone())
+            })
+            .collect();
+        assert_eq!(
+            re_harms,
+            chords.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        let headers = crate::musicxml_import::staff_headers(&xml).unwrap();
+        let (re_toks, _) = crate::bekern::to_bekern_full(&events, &headers).unwrap();
+        let re_bk = re_toks.join(" ");
+        for c in &chords {
+            assert!(
+                re_bk.contains(c),
+                "round-trip bekern_full missing {c}:\n{re_bk}"
+            );
+        }
+
+        // Also verify structured MuseScore 4 <Harmony> emission and import_mscx round-trip!
+        let mut mscx_losses = LossTable::default();
+        let mscx = to_mscx(&score, &mut mscx_losses);
+        assert!(
+            mscx.contains("<Harmony>\n            <root>12</root>\n            <name>m7</name>\n            <base>13</base>"),
+            "missing structured MSCX <Harmony> for Bbm7/F:\n{mscx}"
+        );
+        let re_mscx = crate::mscx_import::import_mscx(&mscx).unwrap();
+        let mscx_harms: Vec<String> = re_mscx.parts[0]
+            .measure_attrs
+            .iter()
+            .flat_map(|ma| ma.timed_events.iter())
+            .filter(|te| te.kind == "harmony")
+            .map(|te| te.value.clone())
+            .collect();
+        assert_eq!(
+            mscx_harms,
+            chords.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
     }
 }

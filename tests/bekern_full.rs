@@ -532,7 +532,7 @@ fn bekern_full_layer3_anchored_lyrics_and_text_spans_roundtrip() {
     assert!(xml.contains("<rehearsal>A</rehearsal>"));
     assert!(xml.contains("<words>Allegro ma non troppo</words>"));
     assert!(xml.contains("<words>dolce espressivo</words>"));
-    assert!(xml.contains("text=\"Cmaj7\""));
+    assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"maj7\">major-seventh</kind></harmony>"));
     assert!(xml.contains("<figure><figure-number>6</figure-number></figure><figure><figure-number>4</figure-number></figure>"));
     let issues = validate_musicxml(&xml);
     assert!(!has_errors(&issues), "Layer 3 MusicXML errors: {issues:?}");
