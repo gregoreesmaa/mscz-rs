@@ -425,8 +425,10 @@ fn bekern_full_layer2_lossless_expressive_split_roundtrip() {
     assert!(xml.contains("<tremolo type=\"start\">3</tremolo>"));
     assert!(xml.contains("<octave-shift type=\"down\" size=\"15\"/>"));
     assert!(xml.contains("<octave-shift type=\"up\" size=\"15\"/>"));
-    assert!(xml.contains("<pedal type=\"sostenuto\"/>"));
-    assert!(xml.contains("<pedal type=\"start\"/>"));
+    assert!(xml.contains("<pedal type=\"sost\"/>"));
+    assert!(xml.contains("<words>una corda</words>"));
+    assert!(xml.contains("<words>tre corde</words>"));
+    assert!(!xml.contains("<pedal type=\"sostenuto\"/>"));
     assert!(!xml.contains("sostenuto=\"yes\""));
     assert!(!xml.contains("soft=\"yes\""));
     assert!(xml.contains("<arpeggiate direction=\"up\"/>"));

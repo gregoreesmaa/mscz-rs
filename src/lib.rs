@@ -1492,8 +1492,14 @@ fn tie_elements(seg: &Segment) -> (bool, bool) {
 /// slurs + articulations + fermata. Emits nothing when the segment carries
 /// none. Rests only ever carry fermatas (the corpus has no slurred/articulated
 /// rests), but the rendering is uniform.
-fn write_notations_xml(out: &mut String, seg: &Segment, tremolo_2n_open: &mut bool) {
+fn write_notations_xml(
+    out: &mut String,
+    seg: &Segment,
+    tremolo_2n_open: &mut bool,
+    tuplet_edge: (bool, bool),
+) {
     let (tie_start, tie_stop) = tie_elements(seg);
+    let (tuplet_start, tuplet_stop) = tuplet_edge;
     let full = seg.note.full.as_deref();
     let has_num_slurs =
         full.is_some_and(|f| !f.slur_starts.is_empty() || !f.slur_stops.is_empty());
@@ -1560,6 +1566,8 @@ fn write_notations_xml(out: &mut String, seg: &Segment, tremolo_2n_open: &mut bo
         .any(|a| matches!(a.as_str(), "gliss-open" | "gliss-close"));
     if !tie_start
         && !tie_stop
+        && !tuplet_start
+        && !tuplet_stop
         && !seg.note.slur_start
         && !seg.note.slur_stop
         && !has_num_slurs
@@ -1578,6 +1586,12 @@ fn write_notations_xml(out: &mut String, seg: &Segment, tremolo_2n_open: &mut bo
     }
     if tie_stop {
         out.push_str("<tied type=\"stop\"/>");
+    }
+    if tuplet_start {
+        out.push_str("<tuplet type=\"start\"/>");
+    }
+    if tuplet_stop {
+        out.push_str("<tuplet type=\"stop\"/>");
     }
     if has_num_slurs {
         if let Some(f) = full {
@@ -1766,6 +1780,64 @@ fn write_note_pitch_xml(out: &mut String, seg: &Segment) {
     let _ = writeln!(out, "<octave>{}</octave></pitch>", seg.note.octave);
 }
 
+fn seg_tuplet_info(seg: &Segment, divisions: u32) -> Option<(u32, u32, i64)> {
+    if seg.chord || seg.forward || seg.note.grace {
+        return None;
+    }
+    if let Some((actual, normal)) = seg.note.tuplet {
+        if actual > 0 && normal > 0 {
+            let written_est =
+                (seg.dur_ticks * actual as i64 + normal as i64 / 2) / normal as i64;
+            let (_, _, base_ticks) = quantize_duration(written_est, divisions);
+            return Some((actual, normal, base_ticks));
+        }
+    }
+    tuplet_duration(seg.dur_ticks, divisions).map(|(_, _, base_ticks, a, n)| (a, n, base_ticks))
+}
+
+/// Compute `(tuplet_start, tuplet_stop)` notation edges for each segment in a voice measure.
+fn compute_tuplet_edges(segs: &[Segment], divisions: u32) -> Vec<(bool, bool)> {
+    let mut edges = vec![(false, false); segs.len()];
+    let mut active: Option<(u32, u32, i64, i64, usize, usize)> = None;
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.chord || seg.forward || seg.note.grace {
+            continue;
+        }
+        if let Some((a, n, base_ticks)) = seg_tuplet_info(seg, divisions) {
+            if let Some((pa, pn, _, _, _, last_idx)) = active {
+                if (pa, pn) != (a, n) {
+                    edges[last_idx].1 = true;
+                    active = None;
+                }
+            }
+            if let Some((_, _, accum, min_base, count, last_idx)) = active.as_mut() {
+                *accum += seg.dur_ticks;
+                *min_base = (*min_base).min(base_ticks);
+                *count += 1;
+                *last_idx = i;
+            } else {
+                edges[i].0 = true;
+                active = Some((a, n, seg.dur_ticks, base_ticks, 1, i));
+            }
+            if let Some((_, pn, accum, min_base, count, _)) = active {
+                if count >= 2 && accum >= pn as i64 * min_base {
+                    let (_, dots, shown) = quantize_duration(accum, divisions);
+                    if dots == 0 && shown == accum {
+                        edges[i].1 = true;
+                        active = None;
+                    }
+                }
+            }
+        } else if let Some((_, _, _, _, _, last_idx)) = active.take() {
+            edges[last_idx].1 = true;
+        }
+    }
+    if let Some((_, _, _, _, _, last_idx)) = active {
+        edges[last_idx].1 = true;
+    }
+    edges
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_note_xml(
     out: &mut String,
@@ -1776,6 +1848,7 @@ fn push_note_xml(
     voice_override: Option<u32>,
     staff_num: Option<u32>,
     tremolo_2n_open: &mut bool,
+    tuplet_edge: (bool, bool),
 ) {
     let full = seg.note.full.as_deref();
     let voice_num = voice_override.unwrap_or(seg.note.voice);
@@ -1845,7 +1918,7 @@ fn push_note_xml(
         if let Some(bm) = full.and_then(|f| f.beam.as_deref()) {
             let _ = writeln!(out, "        <beam number=\"1\">{bm}</beam>");
         }
-        write_notations_xml(out, seg, tremolo_2n_open);
+        write_notations_xml(out, seg, tremolo_2n_open, (false, false));
         out.push_str("      </note>\n");
         return;
     }
@@ -1932,7 +2005,7 @@ fn push_note_xml(
         let _ = writeln!(out, "        <beam number=\"1\">{bm}</beam>");
     }
     if !seg.note.rest {
-        write_notations_xml(out, seg, tremolo_2n_open);
+        write_notations_xml(out, seg, tremolo_2n_open, tuplet_edge);
         if let Some(f) = full.filter(|f| !f.lyrics.is_empty()) {
             for (verse, syl, text, ext) in &f.lyrics {
                 let _ = write!(out, "        <lyric number=\"{verse}\">");
@@ -1953,7 +2026,7 @@ fn push_note_xml(
             out.push_str("</text></lyric>\n");
         }
     } else {
-        write_notations_xml(out, seg, tremolo_2n_open);
+        write_notations_xml(out, seg, tremolo_2n_open, tuplet_edge);
     }
     out.push_str("      </note>\n");
 }
@@ -2166,6 +2239,7 @@ struct ParsedHarmony<'a> {
     suffix: &'a str,
     kind_enum: &'static str,
     bass: Option<(char, i32)>,
+    no_chord: bool,
 }
 
 fn parse_alter_prefix(s: &str) -> (i32, &str) {
@@ -2217,8 +2291,8 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
         "m7b5" | "m7(b5)" | "m7♭5" | "m7(♭5)" | "ø" | "ø7" | "-7b5" => "half-diminished",
         "aug" | "+" => "augmented",
         "aug7" | "+7" | "7#5" => "augmented-seventh",
-        "6" => "major-sixth",
-        "m6" | "min6" | "-6" => "minor-sixth",
+        "6" | "6/9" | "69" => "major-sixth",
+        "m6" | "min6" | "-6" | "m6/9" | "min6/9" | "-6/9" => "minor-sixth",
         "9" => "dominant-ninth",
         "maj9" | "M9" => "major-ninth",
         "m9" | "min9" | "-9" => "minor-ninth",
@@ -2229,16 +2303,79 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
         "maj13" | "M13" => "major-13th",
         "m13" | "min13" | "-13" => "minor-13th",
         "sus2" => "suspended-second",
-        "sus4" | "sus" => "suspended-fourth",
+        "sus4" | "sus" | "7sus4" | "7sus" | "9sus4" => "suspended-fourth",
         "5" => "power",
         "m(maj7)" | "mmaj7" | "mM7" => "major-minor",
         "ped" => "pedal",
-        _ => "other",
+        s => {
+            // Map base quality prefixes before degree alterations (e.g. `7b9`, `maj7#11`, `add9`, `m(add9)`).
+            if s.starts_with("7sus4") || s.starts_with("7sus") || s.starts_with("9sus4") || s.starts_with("sus4") {
+                "suspended-fourth"
+            } else if s.starts_with("sus2") {
+                "suspended-second"
+            } else if s.starts_with("m7b5") || s.starts_with("m7(b5)") || s.starts_with("ø") || s.starts_with("-7b5") {
+                "half-diminished"
+            } else if s.starts_with("maj13") || s.starts_with("M13") {
+                "major-13th"
+            } else if s.starts_with("maj11") || s.starts_with("M11") {
+                "major-11th"
+            } else if s.starts_with("maj9") || s.starts_with("M9") {
+                "major-ninth"
+            } else if s.starts_with("maj7") || s.starts_with("M7") || s.starts_with("Δ7") || s.starts_with('Δ') {
+                "major-seventh"
+            } else if s.starts_with("m(add") || s.starts_with("min(add") || s.starts_with("madd") {
+                "minor"
+            } else if s.starts_with("add") || s.starts_with("(add") {
+                "major"
+            } else if s.starts_with("m13") || s.starts_with("min13") || s.starts_with("-13") {
+                "minor-13th"
+            } else if s.starts_with("m11") || s.starts_with("min11") || s.starts_with("-11") {
+                "minor-11th"
+            } else if s.starts_with("m9") || s.starts_with("min9") || s.starts_with("-9") {
+                "minor-ninth"
+            } else if s.starts_with("m7") || s.starts_with("min7") || s.starts_with("-7") {
+                "minor-seventh"
+            } else if s.starts_with("m6") || s.starts_with("min6") || s.starts_with("-6") {
+                "minor-sixth"
+            } else if s.starts_with("dim7") || s.starts_with("°7") {
+                "diminished-seventh"
+            } else if s.starts_with("dim") || s.starts_with('°') {
+                "diminished"
+            } else if s.starts_with("aug7") || s.starts_with("+7") {
+                "augmented-seventh"
+            } else if s.starts_with("aug") || s.starts_with('+') {
+                "augmented"
+            } else if s.starts_with("13") {
+                "dominant-13th"
+            } else if s.starts_with("11") {
+                "dominant-11th"
+            } else if s.starts_with('9') {
+                "dominant-ninth"
+            } else if s.starts_with('7') {
+                "dominant"
+            } else if s.starts_with('6') {
+                "major-sixth"
+            } else if s.starts_with("m(") || s.starts_with("min") {
+                "minor"
+            } else {
+                "other"
+            }
+        }
     }
 }
 
 fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
     let s = raw.trim();
+    if s.eq_ignore_ascii_case("N.C.") || s.eq_ignore_ascii_case("NC") {
+        return ParsedHarmony {
+            root_step: 'C',
+            root_alter: 0,
+            suffix: "N.C.",
+            kind_enum: "none",
+            bass: None,
+            no_chord: true,
+        };
+    }
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return ParsedHarmony {
@@ -2247,6 +2384,7 @@ fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
             suffix: "",
             kind_enum: "major",
             bass: None,
+            no_chord: false,
         };
     };
     let root_step = first.to_ascii_uppercase();
@@ -2257,6 +2395,7 @@ fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
             suffix: s,
             kind_enum: "other",
             bass: None,
+            no_chord: false,
         };
     }
     let (root_alter, rest) = parse_alter_prefix(chars.as_str());
@@ -2277,6 +2416,7 @@ fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
         suffix,
         kind_enum,
         bass,
+        no_chord: false,
     }
 }
 
@@ -2285,6 +2425,11 @@ fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
 fn write_mscx_harmony_xml(out: &mut String, raw: &str) {
     let parsed = parse_chord_symbol(raw);
     out.push_str("          <Harmony>\n");
+    if parsed.no_chord {
+        out.push_str("            <name>N.C.</name>\n");
+        out.push_str("            </Harmony>\n");
+        return;
+    }
     let _ = writeln!(
         out,
         "            <root>{}</root>",
@@ -2299,6 +2444,100 @@ fn write_mscx_harmony_xml(out: &mut String, raw: &str) {
         let _ = writeln!(out, "            <base>{}</base>", tpc(b_step, b_alter));
     }
     out.push_str("            </Harmony>\n");
+}
+
+fn parse_metronome_tempo(val: &str) -> Option<(&str, usize, &str, f64)> {
+    let (lhs, rhs) = val.split_once('=')?;
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    let unit = lhs.trim_end_matches('.');
+    let dots = lhs.len() - unit.len();
+    let unit_mult = match unit {
+        "long" => 16.0,
+        "breve" => 8.0,
+        "whole" => 4.0,
+        "half" => 2.0,
+        "quarter" => 1.0,
+        "eighth" => 0.5,
+        "16th" => 0.25,
+        "32nd" => 0.125,
+        "64th" => 0.0625,
+        "128th" => 0.03125,
+        _ => return None,
+    };
+    let pm: f64 = rhs.parse().ok()?;
+    if !pm.is_finite() || pm <= 0.0 {
+        return None;
+    }
+    let dot_mult = 2.0 - 0.5_f64.powi(dots as i32);
+    Some((unit, dots, rhs, pm * unit_mult * dot_mult))
+}
+
+fn format_tempo_bpm(bpm: f64) -> String {
+    if (bpm - bpm.round()).abs() < 1e-6 {
+        format!("{}", bpm.round() as i64)
+    } else {
+        let s = format!("{bpm:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn write_figured_bass_xml(out: &mut String, raw: &str) {
+    let mut figs: Vec<(Option<&'static str>, String, Option<&'static str>)> = Vec::new();
+    for part in raw.split('/') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            // An empty segment immediately after a figure represents a trailing `/` slash suffix
+            // (e.g. `6//4` -> figure `6/` then `4`, or `6/` -> figure `6/`).
+            if let Some(last) = figs.last_mut() {
+                if last.2.is_none() {
+                    last.2 = Some("slash");
+                }
+            }
+            continue;
+        }
+        let (prefix, rest) = if let Some(r) = trimmed.strip_prefix("##") {
+            (Some("double-sharp"), r)
+        } else if let Some(r) = trimmed.strip_prefix("bb") {
+            (Some("flat-flat"), r)
+        } else if let Some(r) = trimmed.strip_prefix('#') {
+            (Some("sharp"), r)
+        } else if let Some(r) = trimmed.strip_prefix('b') {
+            (Some("flat"), r)
+        } else if let Some(r) = trimmed.strip_prefix('n') {
+            (Some("natural"), r)
+        } else {
+            (None, trimmed)
+        };
+        let (num_part, suffix) = if let Some(r) = rest.strip_suffix('+') {
+            (r, Some("cross"))
+        } else if let Some(r) = rest.strip_suffix('\\') {
+            (r, Some("back-slash"))
+        } else {
+            (rest, None)
+        };
+        figs.push((prefix, num_part.to_string(), suffix));
+    }
+    out.push_str("      <figured-bass>");
+    for (prefix, num, suffix) in figs {
+        if prefix.is_none() && num.is_empty() && suffix.is_none() {
+            continue;
+        }
+        out.push_str("<figure>");
+        if let Some(p) = prefix {
+            let _ = write!(out, "<prefix>{p}</prefix>");
+        }
+        if !num.is_empty() {
+            out.push_str("<figure-number>");
+            write_escaped_xml(out, &num);
+            out.push_str("</figure-number>");
+        }
+        if let Some(sf) = suffix {
+            let _ = write!(out, "<suffix>{sf}</suffix>");
+        }
+        out.push_str("</figure>");
+    }
+    out.push_str("</figured-bass>\n");
 }
 
 /// Write one [`TimedEvent`] at the current cursor (with optional `<offset>` for directions).
@@ -2351,15 +2590,20 @@ fn write_timed_event_xml(
             out.push_str("</direction>\n");
         }
         "pedal" => {
-            let ptype = match ev.value.as_str() {
-                "sost-open" => "sostenuto",
-                "uc-open" => "start",
-                _ => "stop",
-            };
-            let _ = write!(
-                out,
-                "      <direction placement=\"below\"><direction-type><pedal type=\"{ptype}\"/></direction-type>"
-            );
+            match ev.value.as_str() {
+                "uc-open" => {
+                    out.push_str("      <direction placement=\"below\"><direction-type><words>una corda</words></direction-type>");
+                }
+                "uc-close" => {
+                    out.push_str("      <direction placement=\"below\"><direction-type><words>tre corde</words></direction-type>");
+                }
+                "sost-open" => {
+                    out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"sost\"/></direction-type>");
+                }
+                _ => {
+                    out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"stop\"/></direction-type>");
+                }
+            }
             if let Some(off) = offset_ticks.filter(|&o| o != 0) {
                 let _ = write!(out, "<offset>{off}</offset>");
             }
@@ -2370,23 +2614,27 @@ fn write_timed_event_xml(
         }
         "harm" | "harmony" => {
             let parsed = parse_chord_symbol(&ev.value);
-            out.push_str("      <harmony><root><root-step>");
-            out.push(parsed.root_step);
-            out.push_str("</root-step>");
-            if parsed.root_alter != 0 {
-                let _ = write!(out, "<root-alter>{}</root-alter>", parsed.root_alter);
-            }
-            out.push_str("</root><kind text=\"");
-            write_escaped_xml(out, parsed.suffix);
-            let _ = write!(out, "\">{}</kind>", parsed.kind_enum);
-            if let Some((b_step, b_alter)) = parsed.bass {
-                out.push_str("<bass><bass-step>");
-                out.push(b_step);
-                out.push_str("</bass-step>");
-                if b_alter != 0 {
-                    let _ = write!(out, "<bass-alter>{b_alter}</bass-alter>");
+            if parsed.no_chord {
+                out.push_str("      <harmony><root><root-step text=\"\">C</root-step></root><kind text=\"N.C.\">none</kind>");
+            } else {
+                out.push_str("      <harmony><root><root-step>");
+                out.push(parsed.root_step);
+                out.push_str("</root-step>");
+                if parsed.root_alter != 0 {
+                    let _ = write!(out, "<root-alter>{}</root-alter>", parsed.root_alter);
                 }
-                out.push_str("</bass>");
+                out.push_str("</root><kind text=\"");
+                write_escaped_xml(out, parsed.suffix);
+                let _ = write!(out, "\">{}</kind>", parsed.kind_enum);
+                if let Some((b_step, b_alter)) = parsed.bass {
+                    out.push_str("<bass><bass-step>");
+                    out.push(b_step);
+                    out.push_str("</bass-step>");
+                    if b_alter != 0 {
+                        let _ = write!(out, "<bass-alter>{b_alter}</bass-alter>");
+                    }
+                    out.push_str("</bass>");
+                }
             }
             if let Some(off) = offset_ticks.filter(|&o| o != 0) {
                 let _ = write!(out, "<offset>{off}</offset>");
@@ -2396,12 +2644,41 @@ fn write_timed_event_xml(
             }
             out.push_str("</harmony>\n");
         }
-        "tempo" | "dir" => {
-            let placement = if ev.kind == "tempo" { "above" } else { "below" };
-            let _ = write!(
-                out,
-                "      <direction placement=\"{placement}\"><direction-type><words>"
-            );
+        "tempo" => {
+            if let Some((unit, dots, pm_str, q_bpm)) = parse_metronome_tempo(&ev.value) {
+                let _ = write!(
+                    out,
+                    "      <direction placement=\"above\"><direction-type><metronome><beat-unit>{unit}</beat-unit>"
+                );
+                for _ in 0..dots {
+                    out.push_str("<beat-unit-dot/>");
+                }
+                out.push_str("<per-minute>");
+                write_escaped_xml(out, pm_str);
+                out.push_str("</per-minute></metronome></direction-type>");
+                if let Some(off) = offset_ticks.filter(|&o| o != 0) {
+                    let _ = write!(out, "<offset>{off}</offset>");
+                }
+                if let Some(st) = staff_num {
+                    let _ = write!(out, "<staff>{st}</staff>");
+                }
+                let _ = write!(out, "<sound tempo=\"{}\"/>", format_tempo_bpm(q_bpm));
+                out.push_str("</direction>\n");
+            } else {
+                out.push_str("      <direction placement=\"above\"><direction-type><words>");
+                write_escaped_xml(out, &ev.value);
+                out.push_str("</words></direction-type>");
+                if let Some(off) = offset_ticks.filter(|&o| o != 0) {
+                    let _ = write!(out, "<offset>{off}</offset>");
+                }
+                if let Some(st) = staff_num {
+                    let _ = write!(out, "<staff>{st}</staff>");
+                }
+                out.push_str("</direction>\n");
+            }
+        }
+        "dir" => {
+            out.push_str("      <direction placement=\"below\"><direction-type><words>");
             write_escaped_xml(out, &ev.value);
             out.push_str("</words></direction-type>");
             if let Some(off) = offset_ticks.filter(|&o| o != 0) {
@@ -2425,19 +2702,7 @@ fn write_timed_event_xml(
             out.push_str("</direction>\n");
         }
         "fb" => {
-            out.push_str("      <figured-bass>");
-            for fig in ev.value.split('/') {
-                out.push_str("<figure><figure-number>");
-                write_escaped_xml(out, fig);
-                out.push_str("</figure-number></figure>");
-            }
-            if let Some(off) = offset_ticks.filter(|&o| o != 0) {
-                let _ = write!(out, "<offset>{off}</offset>");
-            }
-            if let Some(st) = staff_num {
-                let _ = write!(out, "<staff>{st}</staff>");
-            }
-            out.push_str("</figured-bass>\n");
+            write_figured_bass_xml(out, &ev.value);
         }
         "clef" | "key" | "time" => write_midbar_attr_xml(out, &ev.kind, &ev.value, staff_num),
         _ => {}
@@ -2460,7 +2725,8 @@ fn push_voice_with_timed_events(
     let mut ti = 0usize;
     let mut cur_off = 0i64;
     let mut tremolo_2n_open = false;
-    for s in segs {
+    let tuplet_edges = compute_tuplet_edges(segs, divisions);
+    for (si, s) in segs.iter().enumerate() {
         let seg_off = s.note.start_ticks.max(m0) - m0;
         if !s.chord {
             // Flush events at or before this note's onset right at `cur_off`.
@@ -2507,6 +2773,7 @@ fn push_voice_with_timed_events(
             None,
             staff_num,
             &mut tremolo_2n_open,
+            tuplet_edges[si],
         );
         if !s.chord && !s.note.grace {
             cur_off = cur_off.max(seg_off + s.dur_ticks);
@@ -2518,53 +2785,55 @@ fn push_voice_with_timed_events(
     }
 }
 
-/// Write a left `<barline>` carrying an optional forward repeat and/or volta ending.
+/// Write a left `<barline>` carrying an optional forward repeat and/or volta ending
+/// in MusicXML 3.1 DTD order (`<bar-style>`, `<ending>`, `<repeat>`).
 fn write_left_barline_xml(out: &mut String, barline_left: Option<&str>, volta: Option<&str>) {
     if barline_left.is_none() && volta.is_none() {
         return;
     }
     out.push_str("      <barline location=\"left\">");
     if barline_left == Some("repeat-left") {
-        out.push_str("<bar-style>heavy-light</bar-style><repeat direction=\"forward\"/>");
+        out.push_str("<bar-style>heavy-light</bar-style>");
     }
     if let Some(v) = volta {
         let _ = write!(out, "<ending number=\"{v}\" type=\"start\"/>");
     }
+    if barline_left == Some("repeat-left") {
+        out.push_str("<repeat direction=\"forward\"/>");
+    }
     out.push_str("</barline>\n");
 }
 
-/// Write `<barline>` for a recorded bar style. The rendering re-parses to the
-/// same token (repeat direction wins over style, like the importer), so
-/// barlines are idempotent across round trips.
-fn write_barline_xml(out: &mut String, right: bool, style: &str) {
-    let loc = if right { "right" } else { "left" };
+/// Write a right `<barline>` carrying an optional bar style, closing volta `<ending>`,
+/// and/or backward `<repeat>` in MusicXML 3.1 DTD order (`<bar-style>`, `<ending>`, `<repeat>`).
+fn write_right_barline_xml(
+    out: &mut String,
+    style: Option<&str>,
+    closing_volta: Option<(&str, &str)>,
+) {
+    let has_known_style = matches!(
+        style,
+        Some("repeat-left" | "repeat-right" | "light-heavy" | "double")
+    );
+    if !has_known_style && closing_volta.is_none() {
+        return;
+    }
+    out.push_str("      <barline location=\"right\">");
     match style {
-        "repeat-left" => {
-            let _ = writeln!(
-                out,
-                "      <barline location=\"{loc}\"><bar-style>heavy-light</bar-style><repeat direction=\"forward\"/></barline>"
-            );
-        }
-        "repeat-right" => {
-            let _ = writeln!(
-                out,
-                "      <barline location=\"{loc}\"><bar-style>light-heavy</bar-style><repeat direction=\"backward\"/></barline>"
-            );
-        }
-        "light-heavy" => {
-            let _ = writeln!(
-                out,
-                "      <barline location=\"{loc}\"><bar-style>light-heavy</bar-style></barline>"
-            );
-        }
-        "double" => {
-            let _ = writeln!(
-                out,
-                "      <barline location=\"{loc}\"><bar-style>light-light</bar-style></barline>"
-            );
-        }
+        Some("repeat-left") => out.push_str("<bar-style>heavy-light</bar-style>"),
+        Some("repeat-right" | "light-heavy") => out.push_str("<bar-style>light-heavy</bar-style>"),
+        Some("double") => out.push_str("<bar-style>light-light</bar-style>"),
         _ => {}
     }
+    if let Some((num, etype)) = closing_volta {
+        let _ = write!(out, "<ending number=\"{num}\" type=\"{etype}\"/>");
+    }
+    match style {
+        Some("repeat-left") => out.push_str("<repeat direction=\"forward\"/>"),
+        Some("repeat-right") => out.push_str("<repeat direction=\"backward\"/>"),
+        _ => {}
+    }
+    out.push_str("</barline>\n");
 }
 
 /// MusicXML schema version to emit.
@@ -2734,6 +3003,8 @@ pub fn to_musicxml_version(
     for (i, part) in score.parts.iter().take(single_count).enumerate() {
         let _ = writeln!(out, "  <part id=\"P{}\">", i + 1);
         let layout = layout_part(score, part, losses);
+        let mut measure_repeat_open = false;
+        let mut open_volta: Option<String> = None;
         for (m, voices) in layout.iter().enumerate() {
             let mlen = windows
                 .get(m)
@@ -2808,6 +3079,7 @@ pub fn to_musicxml_version(
                             out,
                             "        <measure-style><measure-repeat type=\"start\">{mrep}</measure-repeat></measure-style>"
                         );
+                        measure_repeat_open = true;
                     }
                 }
                 out.push_str("      </attributes>\n");
@@ -2831,8 +3103,11 @@ pub fn to_musicxml_version(
                 let time_change = p_attrs
                     .and_then(|a| a.time)
                     .or_else(|| s_attrs.and_then(|a| a.time));
-                let has_mstyle =
-                    m_full.is_some_and(|f| f.multirest.is_some() || f.measure_repeat.is_some());
+                let cur_mrep = m_full.and_then(|f| f.measure_repeat);
+                let stop_mrep = measure_repeat_open && cur_mrep.is_none();
+                let has_mstyle = m_full.is_some_and(|f| f.multirest.is_some())
+                    || cur_mrep.is_some()
+                    || stop_mrep;
                 if clef_src.is_some() || key_change.is_some() || time_change.is_some() || has_mstyle
                 {
                     out.push_str("      <attributes>\n");
@@ -2855,6 +3130,10 @@ pub fn to_musicxml_version(
                             None,
                         );
                     }
+                    if stop_mrep {
+                        out.push_str("        <measure-style><measure-repeat type=\"stop\"/></measure-style>\n");
+                        measure_repeat_open = false;
+                    }
                     if let Some(mf) = m_full {
                         if let Some(mr) = mf.multirest {
                             let _ = writeln!(
@@ -2866,6 +3145,7 @@ pub fn to_musicxml_version(
                                 out,
                                 "        <measure-style><measure-repeat type=\"start\">{mrep}</measure-repeat></measure-style>"
                             );
+                            measure_repeat_open = true;
                         }
                     }
                     out.push_str("      </attributes>\n");
@@ -2873,7 +3153,7 @@ pub fn to_musicxml_version(
             }
             if let Some(mf) = m_full {
                 if mf.inst_change {
-                    out.push_str("      <direction placement=\"above\"><direction-type><words>inst-change</words></direction-type></direction>\n");
+                    out.push_str("      <direction placement=\"above\"><direction-type><words print-object=\"no\">inst-change</words></direction-type></direction>\n");
                 }
                 for nav in &mf.navigation {
                     match nav.as_str() {
@@ -2892,6 +3172,9 @@ pub fn to_musicxml_version(
             let volta = p_attrs
                 .and_then(|a| a.volta.as_deref())
                 .or_else(|| s_attrs.and_then(|a| a.volta.as_deref()));
+            if let Some(v) = volta {
+                open_volta = Some(v.to_string());
+            }
             write_left_barline_xml(&mut out, barline_left, volta);
             let mut timed: Vec<(i64, &TimedEvent)> = Vec::new();
             let mut s_has_timed_dyn = false;
@@ -2955,7 +3238,8 @@ pub fn to_musicxml_version(
                     if vi > 0 {
                         let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
                         let mut tremolo_2n_open = false;
-                        for s in segs {
+                        let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
+                        for (si, s) in segs.iter().enumerate() {
                             if s.forward {
                                 push_forward_xml(&mut out, s.dur_ticks, s.note.voice, None);
                             } else {
@@ -2968,6 +3252,7 @@ pub fn to_musicxml_version(
                                     None,
                                     None,
                                     &mut tremolo_2n_open,
+                                    tuplet_edges[si],
                                 );
                             }
                         }
@@ -2985,12 +3270,37 @@ pub fn to_musicxml_version(
                     }
                 }
             }
-            if let Some(b) = p_attrs
+            let barline_right = p_attrs
                 .and_then(|a| a.barline_right.as_deref())
-                .or_else(|| s_attrs.and_then(|a| a.barline_right.as_deref()))
-            {
-                write_barline_xml(&mut out, true, b);
-            }
+                .or_else(|| s_attrs.and_then(|a| a.barline_right.as_deref()));
+            let next_has_volta = if m + 1 < layout.len() {
+                let nm1 = (m + 2) as u32;
+                part_measure_attr(part, nm1)
+                    .and_then(|a| a.volta.as_deref())
+                    .or_else(|| measure_attr(score, nm1).and_then(|a| a.volta.as_deref()))
+                    .is_some()
+            } else {
+                false
+            };
+            let closing_volta = if open_volta.is_some() {
+                if barline_right == Some("repeat-right") {
+                    open_volta.take().map(|v| (v, "stop"))
+                } else if m + 1 == layout.len()
+                    || next_has_volta
+                    || matches!(barline_right, Some("light-heavy" | "double"))
+                {
+                    open_volta.take().map(|v| (v, "discontinue"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            write_right_barline_xml(
+                &mut out,
+                barline_right,
+                closing_volta.as_ref().map(|(v, t)| (v.as_str(), *t)),
+            );
             out.push_str("    </measure>\n");
         }
         out.push_str("  </part>\n");
@@ -3005,6 +3315,8 @@ pub fn to_musicxml_version(
         let n_measures = layout_hi.len().max(layout_lo.len());
 
         let _ = writeln!(out, "  <part id=\"P{p_id}\">");
+        let mut measure_repeat_open = false;
+        let mut open_volta: Option<String> = None;
         for m in 0..n_measures {
             let mlen = windows
                 .get(m)
@@ -3090,6 +3402,7 @@ pub fn to_musicxml_version(
                             out,
                             "        <measure-style><measure-repeat type=\"start\">{mrep}</measure-repeat></measure-style>"
                         );
+                        measure_repeat_open = true;
                     }
                 }
                 out.push_str("      </attributes>\n");
@@ -3105,8 +3418,11 @@ pub fn to_musicxml_version(
                     .or_else(|| p2_attrs.and_then(|a| a.key_fifths))
                     .or_else(|| s_attrs.and_then(|a| a.key_fifths));
                 let time_change = s_attrs.and_then(|a| a.time);
-                let has_mstyle =
-                    m_full.is_some_and(|f| f.multirest.is_some() || f.measure_repeat.is_some());
+                let cur_mrep = m_full.and_then(|f| f.measure_repeat);
+                let stop_mrep = measure_repeat_open && cur_mrep.is_none();
+                let has_mstyle = m_full.is_some_and(|f| f.multirest.is_some())
+                    || cur_mrep.is_some()
+                    || stop_mrep;
                 if p1_clef.is_some()
                     || p2_clef.is_some()
                     || key_change.is_some()
@@ -3142,6 +3458,10 @@ pub fn to_musicxml_version(
                             Some(2),
                         );
                     }
+                    if stop_mrep {
+                        out.push_str("        <measure-style><measure-repeat type=\"stop\"/></measure-style>\n");
+                        measure_repeat_open = false;
+                    }
                     if let Some(mf) = m_full {
                         if let Some(mr) = mf.multirest {
                             let _ = writeln!(
@@ -3153,6 +3473,7 @@ pub fn to_musicxml_version(
                                 out,
                                 "        <measure-style><measure-repeat type=\"start\">{mrep}</measure-repeat></measure-style>"
                             );
+                            measure_repeat_open = true;
                         }
                     }
                     out.push_str("      </attributes>\n");
@@ -3160,7 +3481,7 @@ pub fn to_musicxml_version(
             }
             if let Some(mf) = m_full {
                 if mf.inst_change {
-                    out.push_str("      <direction placement=\"above\"><direction-type><words>inst-change</words></direction-type></direction>\n");
+                    out.push_str("      <direction placement=\"above\"><direction-type><words print-object=\"no\">inst-change</words></direction-type></direction>\n");
                 }
                 for nav in &mf.navigation {
                     match nav.as_str() {
@@ -3175,6 +3496,9 @@ pub fn to_musicxml_version(
             }
             let barline_left = s_attrs.and_then(|a| a.barline_left.as_deref());
             let volta = s_attrs.and_then(|a| a.volta.as_deref());
+            if let Some(v) = volta {
+                open_volta = Some(v.to_string());
+            }
             write_left_barline_xml(&mut out, barline_left, volta);
             let m0 = windows.get(m).map(|&(a, _)| a).unwrap_or(0);
             let mut timed1: Vec<(i64, &TimedEvent)> = Vec::new();
@@ -3239,7 +3563,8 @@ pub fn to_musicxml_version(
                     if vi > 0 {
                         let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
                         let mut tremolo_2n_open = false;
-                        for s in segs {
+                        let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
+                        for (si, s) in segs.iter().enumerate() {
                             if s.forward {
                                 push_forward_xml(&mut out, s.dur_ticks, s.note.voice, Some(1));
                             } else {
@@ -3252,6 +3577,7 @@ pub fn to_musicxml_version(
                                     None,
                                     Some(1),
                                     &mut tremolo_2n_open,
+                                    tuplet_edges[si],
                                 );
                             }
                         }
@@ -3309,7 +3635,8 @@ pub fn to_musicxml_version(
                     if vi > 0 {
                         let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
                         let mut tremolo_2n_open = false;
-                        for s in segs {
+                        let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
+                        for (si, s) in segs.iter().enumerate() {
                             if s.forward {
                                 push_forward_xml(&mut out, s.dur_ticks, s.note.voice, Some(2));
                             } else {
@@ -3322,6 +3649,7 @@ pub fn to_musicxml_version(
                                     None,
                                     Some(2),
                                     &mut tremolo_2n_open,
+                                    tuplet_edges[si],
                                 );
                             }
                         }
@@ -3339,9 +3667,34 @@ pub fn to_musicxml_version(
                     }
                 }
             }
-            if let Some(b) = s_attrs.and_then(|a| a.barline_right.as_deref()) {
-                write_barline_xml(&mut out, true, b);
-            }
+            let barline_right = s_attrs.and_then(|a| a.barline_right.as_deref());
+            let next_has_volta = if m + 1 < n_measures {
+                let nm1 = (m + 2) as u32;
+                measure_attr(score, nm1)
+                    .and_then(|a| a.volta.as_deref())
+                    .is_some()
+            } else {
+                false
+            };
+            let closing_volta = if open_volta.is_some() {
+                if barline_right == Some("repeat-right") {
+                    open_volta.take().map(|v| (v, "stop"))
+                } else if m + 1 == n_measures
+                    || next_has_volta
+                    || matches!(barline_right, Some("light-heavy" | "double"))
+                {
+                    open_volta.take().map(|v| (v, "discontinue"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            write_right_barline_xml(
+                &mut out,
+                barline_right,
+                closing_volta.as_ref().map(|(v, t)| (v.as_str(), *t)),
+            );
             out.push_str("    </measure>\n");
         }
         out.push_str("  </part>\n");
@@ -5890,7 +6243,7 @@ mod tests {
             "missing structured Gsus4:\n{xml}"
         );
         assert!(
-            xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"6/9\">other</kind></harmony>"),
+            xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"6/9\">major-sixth</kind></harmony>"),
             "C6/9 must not misparse /9 as bass:\n{xml}"
         );
         assert!(
@@ -5947,5 +6300,180 @@ mod tests {
             mscx_harms,
             chords.iter().map(|s| s.to_string()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn mega_hardening_export_metronome_fb_pedal_inst_harmony_barline_mrep_tuplet() {
+        let mut ma1 = MeasureAttr {
+            measure: 1,
+            volta: Some("1".to_string()),
+            barline_left: Some("repeat-left".to_string()),
+            barline_right: Some("repeat-right".to_string()),
+            timed_events: vec![
+                TimedEvent {
+                    onset_beats: 0.0,
+                    kind: "tempo".to_string(),
+                    value: "quarter.=60".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 0.0,
+                    kind: "fb".to_string(),
+                    value: "#6/4+".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 0.0,
+                    kind: "pedal".to_string(),
+                    value: "sost-open".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 1.0,
+                    kind: "pedal".to_string(),
+                    value: "uc-open".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 2.0,
+                    kind: "pedal".to_string(),
+                    value: "uc-close".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 0.0,
+                    kind: "harm".to_string(),
+                    value: "N.C.".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 1.0,
+                    kind: "harm".to_string(),
+                    value: "G7b9".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 2.0,
+                    kind: "harm".to_string(),
+                    value: "Cmaj7#11".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 3.0,
+                    kind: "harm".to_string(),
+                    value: "Am(add9)".to_string(),
+                },
+            ],
+            full: Some(Box::new(FullMeasureExt {
+                inst_change: true,
+                measure_repeat: Some(1),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let ma2 = MeasureAttr {
+            measure: 2,
+            volta: Some("2".to_string()),
+            timed_events: vec![
+                TimedEvent {
+                    onset_beats: 0.0,
+                    kind: "tempo".to_string(),
+                    value: "Allegro".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 0.0,
+                    kind: "harm".to_string(),
+                    value: "D7sus4".to_string(),
+                },
+                TimedEvent {
+                    onset_beats: 2.0,
+                    kind: "harm".to_string(),
+                    value: "Cadd9".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        ma1.measure = 1;
+        let input = ScoreInput {
+            title: Some("Hardening".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            parts: vec![PartInput {
+                name: "Piano".to_string(),
+                notes: vec![
+                    // Measure 1: 3 triplet eighths (= 1 beat) + 3 quarters
+                    NoteInput { pitch: Some("C4".into()), onset: 0.0, dur: 1.0 / 3.0, tuplet: Some((3, 2)), ..Default::default() },
+                    NoteInput { pitch: Some("D4".into()), onset: 1.0 / 3.0, dur: 1.0 / 3.0, tuplet: Some((3, 2)), ..Default::default() },
+                    NoteInput { pitch: Some("E4".into()), onset: 2.0 / 3.0, dur: 1.0 / 3.0, tuplet: Some((3, 2)), ..Default::default() },
+                    NoteInput { pitch: Some("G4".into()), onset: 1.0, dur: 3.0, ..Default::default() },
+                    // Measure 2: whole note
+                    NoteInput { pitch: Some("C5".into()), onset: 4.0, dur: 4.0, ..Default::default() },
+                ],
+                measure_attrs: vec![ma1, ma2],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (score, mut losses) = parse_score(&input).expect("parse score");
+        let xml = to_musicxml(&score, &mut losses);
+
+        // 1. Real <metronome> + <sound tempo="90"/> for quarter.=60, prose <words> for Allegro.
+        assert!(
+            xml.contains("<metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>60</per-minute></metronome>"),
+            "missing real <metronome>:\n{xml}"
+        );
+        assert!(xml.contains("<sound tempo=\"90\"/>"), "missing scaled quarter BPM:\n{xml}");
+        assert!(xml.contains("<words>Allegro</words>"), "missing prose tempo:\n{xml}");
+
+        // 2. <figured-bass> has <prefix>/<suffix> and NO illegal <offset>/<staff>.
+        assert!(
+            xml.contains("<figured-bass><figure><prefix>sharp</prefix><figure-number>6</figure-number></figure><figure><figure-number>4</figure-number><suffix>cross</suffix></figure></figured-bass>"),
+            "figured-bass prefix/suffix mismatch:\n{xml}"
+        );
+
+        // 3. <pedal type="sost"/> and una corda / tre corde <words>.
+        assert!(xml.contains("<pedal type=\"sost\"/>"));
+        assert!(xml.contains("<words>una corda</words>"));
+        assert!(xml.contains("<words>tre corde</words>"));
+        assert!(!xml.contains("type=\"sostenuto\""));
+
+        // 4. <inst-change> has print-object="no".
+        assert!(xml.contains("<words print-object=\"no\">inst-change</words>"));
+
+        // 5. Harmonies: N.C. + base quality prefixes (not "other").
+        assert!(xml.contains("<harmony><root><root-step text=\"\">C</root-step></root><kind text=\"N.C.\">none</kind></harmony>"));
+        assert!(xml.contains("<kind text=\"7b9\">dominant</kind>"));
+        assert!(xml.contains("<kind text=\"maj7#11\">major-seventh</kind>"));
+        assert!(xml.contains("<kind text=\"m(add9)\">minor</kind>"));
+        assert!(xml.contains("<kind text=\"7sus4\">suspended-fourth</kind>"));
+        assert!(xml.contains("<kind text=\"add9\">major</kind>"));
+
+        // 6. <barline> DTD order (<ending> before <repeat>) + closing <ending> stop & discontinue.
+        assert!(
+            xml.contains("<barline location=\"left\"><bar-style>heavy-light</bar-style><ending number=\"1\" type=\"start\"/><repeat direction=\"forward\"/></barline>"),
+            "left barline DTD order broken:\n{xml}"
+        );
+        assert!(
+            xml.contains("<barline location=\"right\"><bar-style>light-heavy</bar-style><ending number=\"1\" type=\"stop\"/><repeat direction=\"backward\"/></barline>"),
+            "right barline DTD order or closing ending broken:\n{xml}"
+        );
+        assert!(
+            xml.contains("<barline location=\"right\"><ending number=\"2\" type=\"discontinue\"/></barline>"),
+            "missing discontinue ending at end of score:\n{xml}"
+        );
+
+        // 7. <measure-repeat type="stop"/> on measure 2.
+        assert!(
+            xml.contains("<measure-style><measure-repeat type=\"stop\"/></measure-style>"),
+            "missing measure-repeat stop:\n{xml}"
+        );
+
+        // 8. <tuplet type="start"/> and <tuplet type="stop"/> on triplet endpoints.
+        assert!(xml.contains("<tuplet type=\"start\"/>"), "missing tuplet start:\n{xml}");
+        assert!(xml.contains("<tuplet type=\"stop\"/>"), "missing tuplet stop:\n{xml}");
+
+        // 9. MSCX N.C. harmony omits <root>.
+        let mut mscx_losses = LossTable::default();
+        let mscx = to_mscx(&score, &mut mscx_losses);
+        assert!(
+            mscx.contains("<Harmony>\n            <name>N.C.</name>\n            </Harmony>"),
+            "MSCX N.C. must omit <root>:\n{mscx}"
+        );
+
+        // 10. Validate MusicXML has zero errors.
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
     }
 }

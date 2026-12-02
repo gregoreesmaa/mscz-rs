@@ -1956,10 +1956,8 @@ pub struct GtCoverageSidecar {
 }
 
 fn xml_attr(tag: &str, name: &str) -> Option<String> {
-    let pat = format!("{name}=\"");
-    let start = tag.find(&pat)? + pat.len();
-    let end = tag[start..].find('"')? + start;
-    Some(tag[start..end].to_string())
+    let open_end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
+    super::musicxml_import::attr_value(&tag[..open_end], name)
 }
 
 fn xml_tag_text(s: &str, tag: &str) -> Option<String> {
@@ -1980,7 +1978,8 @@ fn xml_tag_text(s: &str, tag: &str) -> Option<String> {
             }
             let close = format!("</{tag}>");
             let end = s[gt + 1..].find(&close)? + gt + 1;
-            let trimmed = s[gt + 1..end].trim();
+            let unescaped = super::musicxml_import::unescape_xml(&s[gt + 1..end]);
+            let trimmed = unescaped.trim();
             return if trimmed.is_empty() {
                 None
             } else {
@@ -2226,7 +2225,7 @@ fn extract_gt_sidecar_inner(
                         break;
                     };
                     let blk = &rest[..end];
-                    if in_range {
+                    if in_range && !super::musicxml_import::is_hidden_element(blk) {
                         let local = xml_tag_text(blk, "staff")
                             .and_then(|v| v.parse::<u32>().ok())
                             .unwrap_or(last_staff)
@@ -2238,122 +2237,152 @@ fn extract_gt_sidecar_inner(
                         let onset =
                             super::musicxml_import::round3(cursor as f64 / divisions as f64);
 
-                        for dyn_blk in xml_blocks(blk, "dynamics") {
-                            let mut inner = match dyn_blk.find('>') {
-                                Some(q) => &dyn_blk[q + 1..],
-                                None => continue,
-                            };
-                            while let Some(p) = inner.find('<') {
-                                inner = &inner[p..];
-                                if inner.starts_with("</dynamics>") {
-                                    break;
+                        let dir_types = xml_blocks(blk, "direction-type");
+                        let visible_dts: Vec<&str> = if dir_types.is_empty() {
+                            vec![blk]
+                        } else {
+                            dir_types
+                                .into_iter()
+                                .filter(|dt| !super::musicxml_import::is_hidden_element(dt))
+                                .collect()
+                        };
+
+                        for dt in visible_dts {
+                            for dyn_blk in xml_blocks(dt, "dynamics") {
+                                if super::musicxml_import::is_hidden_element(dyn_blk) {
+                                    continue;
                                 }
-                                if inner.starts_with("</") {
-                                    if let Some(q) = inner.find('>') {
-                                        inner = &inner[q + 1..];
-                                        continue;
-                                    }
-                                    break;
-                                }
-                                let name: String = inner[1..]
-                                    .chars()
-                                    .take_while(|c| {
-                                        !matches!(c, ' ' | '\t' | '\n' | '\r' | '/' | '>')
-                                    })
-                                    .collect();
-                                let mark = if name == "other-dynamics" {
-                                    xml_tag_text(inner, "other-dynamics")
-                                        .unwrap_or_else(|| "other".to_string())
-                                } else {
-                                    name.clone()
+                                let mut inner = match dyn_blk.find('>') {
+                                    Some(q) => &dyn_blk[q + 1..],
+                                    None => continue,
                                 };
-                                if !mark.is_empty() {
-                                    dynamics.push(DynamicEvent {
-                                        measure,
-                                        onset,
-                                        staff: gstaff,
-                                        voice,
-                                        bekern_token: bekern_dyn_token(&mark),
-                                        mark,
-                                    });
-                                }
-                                if name == "other-dynamics" {
-                                    if let Some(q) = inner.find("</other-dynamics>") {
-                                        inner = &inner[q + "</other-dynamics>".len()..];
-                                        continue;
+                                while let Some(p) = inner.find('<') {
+                                    inner = &inner[p..];
+                                    if inner.starts_with("</dynamics>") {
+                                        break;
+                                    }
+                                    if inner.starts_with("</") {
+                                        if let Some(q) = inner.find('>') {
+                                            inner = &inner[q + 1..];
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                    let open_end = inner.find('>').map(|q| q + 1).unwrap_or(inner.len());
+                                    let child_hidden = super::musicxml_import::is_hidden_element(&inner[..open_end]);
+                                    let name: String = inner[1..]
+                                        .chars()
+                                        .take_while(|c| {
+                                            !matches!(c, ' ' | '\t' | '\n' | '\r' | '/' | '>')
+                                        })
+                                        .collect();
+                                    let mark = if name == "other-dynamics" {
+                                        xml_tag_text(inner, "other-dynamics")
+                                            .unwrap_or_else(|| "other".to_string())
+                                    } else {
+                                        name.clone()
+                                    };
+                                    if !child_hidden && !mark.is_empty() {
+                                        dynamics.push(DynamicEvent {
+                                            measure,
+                                            onset,
+                                            staff: gstaff,
+                                            voice,
+                                            bekern_token: bekern_dyn_token(&mark),
+                                            mark,
+                                        });
+                                    }
+                                    if name == "other-dynamics" {
+                                        if let Some(q) = inner.find("</other-dynamics>") {
+                                            inner = &inner[q + "</other-dynamics>".len()..];
+                                            continue;
+                                        }
+                                    }
+                                    match inner.find('>') {
+                                        Some(q) => inner = &inner[q + 1..],
+                                        None => break,
                                     }
                                 }
-                                match inner.find('>') {
-                                    Some(q) => inner = &inner[q + 1..],
-                                    None => break,
+                            }
+
+                            for wedge in xml_blocks(dt, "wedge") {
+                                if super::musicxml_import::is_hidden_element(wedge) {
+                                    continue;
+                                }
+                                if let Some(wtype) = xml_attr(wedge, "type") {
+                                    if matches!(
+                                        wtype.as_str(),
+                                        "crescendo" | "diminuendo" | "stop" | "continue"
+                                    ) {
+                                        let number = xml_attr(wedge, "number")
+                                            .and_then(|v| v.parse::<u32>().ok())
+                                            .unwrap_or(1)
+                                            .max(1);
+                                        hairpins.push(HairpinEvent {
+                                            measure,
+                                            onset,
+                                            staff: gstaff,
+                                            voice,
+                                            bekern_token: bekern_wedge_token(&wtype),
+                                            wedge_type: wtype,
+                                            number,
+                                        });
+                                    }
                                 }
                             }
-                        }
 
-                        for wedge in xml_blocks(blk, "wedge") {
-                            if let Some(wtype) = xml_attr(wedge, "type") {
-                                if matches!(
-                                    wtype.as_str(),
-                                    "crescendo" | "diminuendo" | "stop" | "continue"
-                                ) {
-                                    let number = xml_attr(wedge, "number")
-                                        .and_then(|v| v.parse::<u32>().ok())
-                                        .unwrap_or(1)
-                                        .max(1);
-                                    hairpins.push(HairpinEvent {
+                            for w in xml_blocks(dt, "words") {
+                                if super::musicxml_import::is_hidden_element(w) {
+                                    continue;
+                                }
+                                if let Some(txt) = xml_tag_text(w, "words") {
+                                    text_directions.push(TextDirectionEvent {
                                         measure,
                                         onset,
                                         staff: gstaff,
                                         voice,
-                                        bekern_token: bekern_wedge_token(&wtype),
-                                        wedge_type: wtype,
-                                        number,
+                                        kind: "words".to_string(),
+                                        text: txt,
                                     });
                                 }
                             }
-                        }
-
-                        for w in xml_blocks(blk, "words") {
-                            if let Some(txt) = xml_tag_text(w, "words") {
-                                text_directions.push(TextDirectionEvent {
-                                    measure,
-                                    onset,
-                                    staff: gstaff,
-                                    voice,
-                                    kind: "words".to_string(),
-                                    text: txt,
-                                });
+                            for r in xml_blocks(dt, "rehearsal") {
+                                if super::musicxml_import::is_hidden_element(r) {
+                                    continue;
+                                }
+                                if let Some(txt) = xml_tag_text(r, "rehearsal") {
+                                    text_directions.push(TextDirectionEvent {
+                                        measure,
+                                        onset,
+                                        staff: gstaff,
+                                        voice,
+                                        kind: "rehearsal".to_string(),
+                                        text: txt,
+                                    });
+                                }
                             }
-                        }
-                        for r in xml_blocks(blk, "rehearsal") {
-                            if let Some(txt) = xml_tag_text(r, "rehearsal") {
-                                text_directions.push(TextDirectionEvent {
-                                    measure,
-                                    onset,
-                                    staff: gstaff,
-                                    voice,
-                                    kind: "rehearsal".to_string(),
-                                    text: txt,
-                                });
-                            }
-                        }
-                        for m in xml_blocks(blk, "metronome") {
-                            let bu = xml_tag_text(m, "beat-unit").unwrap_or_default();
-                            let pm = xml_tag_text(m, "per-minute").unwrap_or_default();
-                            let txt = if !bu.is_empty() && !pm.is_empty() {
-                                format!("{bu}={pm}")
-                            } else {
-                                format!("{bu}{pm}")
-                            };
-                            if !txt.is_empty() {
-                                text_directions.push(TextDirectionEvent {
-                                    measure,
-                                    onset,
-                                    staff: gstaff,
-                                    voice,
-                                    kind: "metronome".to_string(),
-                                    text: txt,
-                                });
+                            for m in xml_blocks(dt, "metronome") {
+                                if super::musicxml_import::is_hidden_element(m) {
+                                    continue;
+                                }
+                                let bu = xml_tag_text(m, "beat-unit").unwrap_or_default();
+                                let dots = ".".repeat(xml_blocks(m, "beat-unit-dot").len());
+                                let pm = xml_tag_text(m, "per-minute").unwrap_or_default();
+                                let txt = if !bu.is_empty() && !pm.is_empty() {
+                                    format!("{bu}{dots}={pm}")
+                                } else {
+                                    format!("{bu}{dots}{pm}")
+                                };
+                                if !txt.is_empty() {
+                                    text_directions.push(TextDirectionEvent {
+                                        measure,
+                                        onset,
+                                        staff: gstaff,
+                                        voice,
+                                        kind: "metronome".to_string(),
+                                        text: txt,
+                                    });
+                                }
                             }
                         }
                     }
@@ -2369,42 +2398,7 @@ fn extract_gt_sidecar_inner(
                             .unwrap_or(last_staff)
                             .max(1);
                         let gstaff = staff_base + local - 1;
-                        if let Some(step) = xml_tag_text(blk, "root-step") {
-                            let alter = xml_tag_text(blk, "root-alter")
-                                .and_then(|v| v.parse::<i32>().ok())
-                                .unwrap_or(0);
-                            let acc = match alter {
-                                1 => "#",
-                                2 => "##",
-                                -1 => "b",
-                                -2 => "bb",
-                                _ => "",
-                            };
-                            let mut htxt = format!("{step}{acc}");
-                            if let Some(kind_blk) = xml_blocks(blk, "kind").into_iter().next() {
-                                let k = xml_attr(kind_blk, "text")
-                                    .or_else(|| xml_tag_text(kind_blk, "kind"))
-                                    .unwrap_or_default();
-                                if !k.is_empty() && k != "major" {
-                                    htxt.push(':');
-                                    htxt.push_str(&k);
-                                }
-                            }
-                            if let Some(bstep) = xml_tag_text(blk, "bass-step") {
-                                let balter = xml_tag_text(blk, "bass-alter")
-                                    .and_then(|v| v.parse::<i32>().ok())
-                                    .unwrap_or(0);
-                                let bacc = match balter {
-                                    1 => "#",
-                                    2 => "##",
-                                    -1 => "b",
-                                    -2 => "bb",
-                                    _ => "",
-                                };
-                                htxt.push('/');
-                                htxt.push_str(&bstep);
-                                htxt.push_str(bacc);
-                            }
+                        if let Some(htxt) = super::musicxml_import::parse_harmony(blk) {
                             text_directions.push(TextDirectionEvent {
                                 measure,
                                 onset: super::musicxml_import::round3(
@@ -2448,9 +2442,15 @@ fn extract_gt_sidecar_inner(
 
                     if in_range {
                         for lyr in xml_blocks(blk, "lyric") {
+                            if super::musicxml_import::is_hidden_element(lyr) {
+                                continue;
+                            }
                             let verse = xml_attr(lyr, "number").unwrap_or_else(|| "1".to_string());
                             let syllabic = xml_tag_text(lyr, "syllabic");
-                            let text = xml_tag_text(lyr, "text");
+                            let text = xml_blocks(lyr, "text")
+                                .into_iter()
+                                .find(|tb| !super::musicxml_import::is_hidden_element(tb))
+                                .and_then(|tb| xml_tag_text(tb, "text"));
                             let extend = lyr.contains("<extend");
                             if text.is_some() || extend {
                                 lyrics.push(LyricEvent {
@@ -3606,13 +3606,54 @@ mod tests {
         assert!(sc
             .text_directions
             .iter()
-            .any(|t| t.kind == "harmony" && t.text == "C:maj7"));
+            .any(|t| t.kind == "harmony" && t.text == "Cmaj7"));
 
         // Measure slicing keeps only measure 2 events.
         let m2 = extract_gt_sidecar_measures(xml, 2, 2, &GtCoverageOptions::default()).unwrap();
         assert_eq!(m2.dynamics.len(), 1);
         assert_eq!(m2.dynamics[0].mark, "rfz");
         assert_eq!(m2.lyrics.len(), 0);
+    }
+
+    #[test]
+    fn sidecar_unescapes_respects_print_object_no_and_uses_parse_harmony() {
+        use super::{extract_gt_sidecar, GtCoverageOptions};
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <direction><direction-type><words>Rock &amp; Roll&#160;B&#x266d;</words></direction-type></direction>
+      <direction print-object="no"><direction-type><words>HiddenDir</words></direction-type></direction>
+      <direction><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>60</per-minute></metronome></direction-type></direction>
+      <harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bbm7">minor-seventh</kind></harmony>
+      <harmony><root><root-step>C</root-step></root><kind>minor-seventh</kind></harmony>
+      <harmony print-object="no"><root><root-step>F</root-step></root><kind>major</kind></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let sc = extract_gt_sidecar(xml, &GtCoverageOptions::default()).unwrap();
+        assert!(sc
+            .text_directions
+            .iter()
+            .any(|t| t.kind == "words" && t.text == "Rock & Roll B♭"));
+        assert!(!sc
+            .text_directions
+            .iter()
+            .any(|t| t.text == "HiddenDir"));
+        assert!(sc
+            .text_directions
+            .iter()
+            .any(|t| t.kind == "metronome" && t.text == "quarter.=60"));
+        let harms: Vec<&str> = sc
+            .text_directions
+            .iter()
+            .filter(|t| t.kind == "harmony")
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(harms, vec!["Bbm7", "Cm7"]);
     }
 
     #[test]

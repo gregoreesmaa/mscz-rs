@@ -114,53 +114,119 @@ struct Doc {
     parts: Vec<DocPart>,
 }
 
-/// Unescape standard XML character entities (`&lt;`, `&gt;`, `&quot;`, `&apos;`, `&amp;`).
-fn unescape_xml(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
+fn push_normalized_xml_char(out: &mut String, ch: char) {
+    match ch {
+        '\u{200b}' | '\u{feff}' | '\u{00ad}' => {}
+        '\u{00a0}' => out.push(' '),
+        _ => out.push(ch),
     }
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+}
+
+/// Unescape standard XML character entities (`&lt;`, `&gt;`, `&quot;`, `&apos;`,
+/// `&amp;`) and decimal/hex numeric character references (`&#NNN;`, `&#xHHH;`),
+/// while stripping zero-width characters (`\u{200b}`, `\u{feff}`, `\u{00ad}`)
+/// and normalizing non-breaking spaces (`\u{00a0}`) to ASCII spaces.
+pub(crate) fn unescape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = s[i + 1..].find(';') {
+                let entity = &s[i + 1..i + 1 + semi_rel];
+                let decoded: Option<char> = match entity {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "amp" => Some('&'),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    push_normalized_xml_char(&mut out, ch);
+                    i += 1 + semi_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        push_normalized_xml_char(&mut out, ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[inline]
+fn is_tag_boundary(b: Option<u8>) -> bool {
+    matches!(b, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'))
 }
 
 /// Text of the first `<tag ...>text</tag>` occurrence, trimmed and XML-unescaped.
 fn tag_text(s: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
-    let mut pos = s.find(&open)?;
-    pos = s[pos..].find('>')? + pos + 1;
-    let end = s[pos..].find(&format!("</{tag}>"))? + pos;
-    Some(unescape_xml(s[pos..end].trim()))
+    let close = format!("</{tag}>");
+    let mut pos = 0;
+    while let Some(rel) = s[pos..].find(&open) {
+        let start = pos + rel;
+        let after_name = start + open.len();
+        if !is_tag_boundary(s.as_bytes().get(after_name).copied()) {
+            pos = after_name;
+            continue;
+        }
+        let gt = start + s[start..].find('>')?;
+        if s[start..=gt].ends_with("/>") {
+            pos = gt + 1;
+            continue;
+        }
+        let body_start = gt + 1;
+        let end = body_start + s[body_start..].find(&close)?;
+        return Some(unescape_xml(&s[body_start..end]).trim().to_string());
+    }
+    None
 }
 
 /// True when `<tag .../>` or `<tag ...>` opens inside `s`.
 fn has_open(s: &str, tag: &str) -> bool {
-    match s.find(&format!("<{tag}")) {
-        None => false,
-        Some(p) => {
-            let rest = &s[p + tag.len() + 1..];
-            rest.starts_with('>')
-                || rest.starts_with(' ')
-                || rest.starts_with('/')
-                || rest.starts_with('\t')
-                || rest.starts_with('\n')
-                || rest.starts_with('\r')
+    let open = format!("<{tag}");
+    let mut pos = 0;
+    while let Some(rel) = s[pos..].find(&open) {
+        let after_name = pos + rel + open.len();
+        if is_tag_boundary(s.as_bytes().get(after_name).copied()) {
+            return true;
         }
+        pos = after_name;
     }
+    false
 }
 
 /// Split `s` into element bodies for `<name ...>...</name>` in order.
 fn elements<'a>(s: &'a str, name: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut rest = s;
+    let open = format!("<{name}");
     let close = format!("</{name}>");
-    while let Some(start) = rest.find(&format!("<{name}")) {
+    while let Some(start) = rest.find(&open) {
+        let after_name = start + open.len();
+        if !is_tag_boundary(rest.as_bytes().get(after_name).copied()) {
+            rest = &rest[after_name..];
+            continue;
+        }
         let body_start = match rest[start..].find('>') {
             Some(q) => start + q + 1,
             None => break,
         };
+        if rest[start..body_start].ends_with("/>") {
+            rest = &rest[body_start..];
+            continue;
+        }
         let end = match rest[body_start..].find(&close) {
             Some(q) => body_start + q,
             None => break,
@@ -390,7 +456,7 @@ fn ticks_to_beats(ticks: i64, divisions: u32) -> f64 {
     ticks as f64 / divisions as f64
 }
 
-fn attr_value(s: &str, attr: &str) -> Option<String> {
+pub(crate) fn attr_value(s: &str, attr: &str) -> Option<String> {
     if attr.is_empty() {
         return None;
     }
@@ -1707,13 +1773,26 @@ pub fn split_measures(xml: &str, size: u32) -> Result<Vec<(u32, String)>, String
     Ok(out)
 }
 
-/// `<name ...>...</name>` slice, open tag through close tag inclusive.
+/// `<name ...>...</name>` (or self-closing `<name .../>`) slice, open tag through close tag inclusive.
 fn block_inclusive<'a>(s: &'a str, name: &str) -> Option<&'a str> {
-    let start = s.find(&format!("<{name}"))?;
-    let after_open = start + s[start..].find('>')? + 1;
+    let open = format!("<{name}");
     let close = format!("</{name}>");
-    let end = after_open + s[after_open..].find(&close)? + close.len();
-    Some(&s[start..end])
+    let mut pos = 0;
+    while let Some(rel) = s[pos..].find(&open) {
+        let start = pos + rel;
+        let after_name = start + open.len();
+        if !is_tag_boundary(s.as_bytes().get(after_name).copied()) {
+            pos = after_name;
+            continue;
+        }
+        let after_open = start + s[start..].find('>')? + 1;
+        if s[start..after_open].ends_with("/>") {
+            return Some(&s[start..after_open]);
+        }
+        let end = after_open + s[after_open..].find(&close)? + close.len();
+        return Some(&s[start..end]);
+    }
+    None
 }
 
 /// All `<name ...>...</name>` (or self-closing `<name .../>`) slices in `s`
@@ -1751,7 +1830,7 @@ fn blocks_inclusive<'a>(s: &'a str, name: &str) -> Vec<&'a str> {
 }
 
 /// True when the opening tag of `elem` carries `print-object="no"`.
-fn is_hidden_element(elem: &str) -> bool {
+pub(crate) fn is_hidden_element(elem: &str) -> bool {
     let open_end = elem.find('>').map(|q| q + 1).unwrap_or(elem.len());
     attr_value(&elem[..open_end], "print-object").as_deref() == Some("no")
 }
@@ -2318,6 +2397,13 @@ fn normalize_harmony_accidentals(s: &str) -> String {
         .replace('𝄪', "##")
         .replace('♭', "b")
         .replace('♯', "#")
+        .replace('♮', "n")
+        .replace(['Δ', '∆'], "maj")
+        .replace("ø7", "m7b5")
+        .replace("Ø7", "m7b5")
+        .replace(['ø', 'Ø'], "m7b5")
+        .replace(['°', 'º'], "dim")
+        .replace(['−', '–', '—'], "-")
 }
 
 fn strip_harmony_root<'a>(txt: &'a str, root_step: &str, root_alter: &str) -> &'a str {
@@ -2338,10 +2424,43 @@ fn strip_harmony_root<'a>(txt: &'a str, root_step: &str, root_alter: &str) -> &'
             // Do not strip lowercase `b` when it is a flat alteration (e.g. `b5`, `b9`)
             // on a `B` root chord.
             if first == 'b' && after_step.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
-                txt
-            } else {
-                after_step
+                return txt;
             }
+            // Do not strip lowercase root letter when it begins a chord-quality
+            // keyword such as `aug`/`add9`/`alt` (on A) or `dim`/`dim7`/`dom` (on D).
+            if first.is_ascii_lowercase() {
+                let ok_after = match after_step.chars().next() {
+                    None => true,
+                    Some(c) => {
+                        c.is_ascii_digit()
+                            || matches!(
+                                c,
+                                '#' | 'b'
+                                    | '♭'
+                                    | '♯'
+                                    | 'm'
+                                    | 'M'
+                                    | '+'
+                                    | '-'
+                                    | '−'
+                                    | '–'
+                                    | '—'
+                                    | '°'
+                                    | 'º'
+                                    | 'ø'
+                                    | 'Ø'
+                                    | 'Δ'
+                                    | '∆'
+                                    | '('
+                                    | '/'
+                            )
+                    }
+                };
+                if !ok_after {
+                    return txt;
+                }
+            }
+            after_step
         }
         "b" => after_step
             .strip_prefix('b')
@@ -2365,7 +2484,7 @@ fn strip_harmony_root<'a>(txt: &'a str, root_step: &str, root_alter: &str) -> &'
     }
 }
 
-fn parse_harmony(s: &str) -> Option<String> {
+pub(crate) fn parse_harmony(s: &str) -> Option<String> {
     if is_hidden_element(s) {
         return None;
     }
@@ -2439,20 +2558,35 @@ fn parse_harmony(s: &str) -> Option<String> {
             out.push_str(&frag);
         }
     }
-    if !out.contains('/') {
-        if let Some(bass) = block_inclusive(s, "bass") {
-            if !is_hidden_element(bass) {
-                if let Some(bstep) = tag_text(bass, "bass-step").filter(|v| !v.is_empty()) {
-                    let balter =
-                        harmony_alter_str(parse_harmony_alter(tag_text(bass, "bass-alter")));
-                    out.push('/');
-                    out.push_str(&bstep);
-                    out.push_str(balter);
+    if let Some(bass) = block_inclusive(s, "bass") {
+        if !is_hidden_element(bass) {
+            if let Some(bstep) = tag_text(bass, "bass-step").filter(|v| !v.is_empty()) {
+                let balter = harmony_alter_str(parse_harmony_alter(tag_text(bass, "bass-alter")));
+                let bass_suffix = format!("/{bstep}{balter}");
+                if !out
+                    .to_ascii_lowercase()
+                    .ends_with(&bass_suffix.to_ascii_lowercase())
+                {
+                    out.push_str(&bass_suffix);
                 }
             }
         }
     }
     Some(out)
+}
+
+fn figured_bass_accidental(s: &str) -> Option<&'static str> {
+    match s.trim() {
+        "sharp" => Some("#"),
+        "flat" => Some("b"),
+        "natural" => Some("n"),
+        "double-sharp" => Some("##"),
+        "flat-flat" => Some("bb"),
+        "slash" => Some("/"),
+        "back-slash" => Some("\\"),
+        "cross" => Some("+"),
+        _ => None,
+    }
 }
 
 fn parse_figured_bass(s: &str) -> Option<String> {
@@ -2461,16 +2595,8 @@ fn parse_figured_bass(s: &str) -> Option<String> {
     }
     let mut nums = Vec::new();
     let figures = blocks_inclusive(s, "figure");
-    let containers: Vec<&str> = if figures.is_empty() {
-        vec![s]
-    } else {
-        figures
-            .into_iter()
-            .filter(|fb| !is_hidden_element(fb))
-            .collect()
-    };
-    for fig in containers {
-        for fnb in blocks_inclusive(fig, "figure-number") {
+    if figures.is_empty() {
+        for fnb in blocks_inclusive(s, "figure-number") {
             if is_hidden_element(fnb) {
                 continue;
             }
@@ -2478,6 +2604,42 @@ fn parse_figured_bass(s: &str) -> Option<String> {
                 if !num.is_empty() {
                     nums.push(normalize_harmony_accidentals(&num));
                 }
+            }
+        }
+    } else {
+        for fig in figures {
+            if is_hidden_element(fig) {
+                continue;
+            }
+            let prefix = blocks_inclusive(fig, "prefix")
+                .into_iter()
+                .find(|b| !is_hidden_element(b))
+                .and_then(|b| tag_text(b, "prefix"))
+                .map(|p| {
+                    figured_bass_accidental(&p)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| normalize_harmony_accidentals(&p))
+                })
+                .unwrap_or_default();
+            let num = blocks_inclusive(fig, "figure-number")
+                .into_iter()
+                .find(|b| !is_hidden_element(b))
+                .and_then(|b| tag_text(b, "figure-number"))
+                .map(|n| normalize_harmony_accidentals(&n))
+                .unwrap_or_default();
+            let suffix = blocks_inclusive(fig, "suffix")
+                .into_iter()
+                .find(|b| !is_hidden_element(b))
+                .and_then(|b| tag_text(b, "suffix"))
+                .map(|sf| {
+                    figured_bass_accidental(&sf)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| normalize_harmony_accidentals(&sf))
+                })
+                .unwrap_or_default();
+            let combined = format!("{prefix}{num}{suffix}");
+            if !combined.is_empty() {
+                nums.push(combined);
             }
         }
     }
@@ -2513,18 +2675,23 @@ fn parse_note(s: &str) -> NoteEv {
         None => false,
     };
     let (mut tie_start, mut tie_stop) = (false, false);
-    let mut pos = 0;
-    while let Some(p) = s[pos..].find("<tie") {
-        let t = &s[pos + p..];
-        let e = t.find('>').map(|q| q + 1).unwrap_or(t.len());
-        let tag = &t[..e];
-        if tag.contains("type=\"start\"") {
-            tie_start = true;
+    for tb in blocks_inclusive(s, "tie") {
+        let open_end = tb.find('>').map(|q| q + 1).unwrap_or(tb.len());
+        match attr_value(&tb[..open_end], "type").as_deref() {
+            Some("start") => tie_start = true,
+            Some("stop") => tie_stop = true,
+            _ => {}
         }
-        if tag.contains("type=\"stop\"") {
-            tie_stop = true;
+    }
+    if !tie_start && !tie_stop {
+        for tb in blocks_inclusive(s, "tied") {
+            let open_end = tb.find('>').map(|q| q + 1).unwrap_or(tb.len());
+            match attr_value(&tb[..open_end], "type").as_deref() {
+                Some("start") => tie_start = true,
+                Some("stop") => tie_stop = true,
+                _ => {}
+            }
         }
-        pos += p + e;
     }
     let mut microtone: Option<String> = None;
     let pitch = if rest {
@@ -2814,22 +2981,31 @@ fn parse_notations(
     let mut numbered_slurs = Vec::new();
     let mut pos = 0;
     while let Some(p) = block[pos..].find("<slur") {
-        let tag = &block[pos + p..];
+        let tag_start = pos + p;
+        let after_name = tag_start + 5;
+        if !is_tag_boundary(block.as_bytes().get(after_name).copied()) {
+            pos = after_name;
+            continue;
+        }
+        let tag = &block[tag_start..];
         let end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
         let t = &tag[..end];
         let num = attr_value(t, "number")
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(1)
             .clamp(1, 4);
-        if t.contains("type=\"start\"") {
-            start = true;
-            numbered_slurs.push(format!("slur-{num}-open"));
+        match attr_value(t, "type").as_deref() {
+            Some("start") => {
+                start = true;
+                numbered_slurs.push(format!("slur-{num}-open"));
+            }
+            Some("stop") => {
+                stop = true;
+                numbered_slurs.push(format!("slur-{num}-close"));
+            }
+            _ => {}
         }
-        if t.contains("type=\"stop\"") {
-            stop = true;
-            numbered_slurs.push(format!("slur-{num}-close"));
-        }
-        pos += p + end;
+        pos = tag_start + end;
     }
     let mut arts = Vec::new();
     let mut v2_arts = Vec::new();
@@ -3055,6 +3231,7 @@ fn parse_direction(s: &str) -> DirEv {
     let mut ottava_15 = None;
     let mut pedal = None;
     let mut navigation = Vec::new();
+    let mut text_spans = Vec::new();
     for dt in &visible_containers {
         if dynamic.is_none() && v2_dynamic.is_none() && notation_dynamic.is_none() {
             for dd in blocks_inclusive(dt, "dynamics") {
@@ -3062,18 +3239,78 @@ fn parse_direction(s: &str) -> DirEv {
                     continue;
                 }
                 let open_end = dd.find('>').map(|q| q + 1).unwrap_or(dd.len());
-                let inner = &dd[open_end..];
-                if let Some(lt) = inner.find('<') {
-                    let name: String = inner[lt + 1..]
+                let mut inner = &dd[open_end..];
+                while let Some(lt) = inner.find('<') {
+                    inner = &inner[lt..];
+                    if inner.starts_with("</dynamics>") {
+                        break;
+                    }
+                    if inner.starts_with("</") || inner.starts_with("<!--") || inner.starts_with("<?") {
+                        match inner.find('>') {
+                            Some(q) => {
+                                inner = &inner[q + 1..];
+                                continue;
+                            }
+                            None => break,
+                        }
+                    }
+                    let name: String = inner[1..]
                         .chars()
                         .take_while(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '/' | '>'))
                         .collect();
-                    if name != "/dynamics" {
-                        dynamic = dyn_token_name(&name).map(str::to_string);
-                        v2_dynamic = v2_dyn_token_name(&name).map(str::to_string);
-                        notation_dynamic = notation_dyn_token_name(&name);
+                    let Some(gt) = inner.find('>') else {
                         break;
+                    };
+                    let open_tag = &inner[..=gt];
+                    let is_self_closing = open_tag.ends_with("/>");
+                    let hidden = is_hidden_element(open_tag);
+                    if name == "other-dynamics" {
+                        let close_tag = "</other-dynamics>";
+                        let next_inner = if is_self_closing {
+                            &inner[gt + 1..]
+                        } else if let Some(cpos) = inner[gt + 1..].find(close_tag) {
+                            let raw_txt = &inner[gt + 1..gt + 1 + cpos];
+                            if !hidden {
+                                let txt = unescape_xml(raw_txt).trim().to_string();
+                                if !txt.is_empty() {
+                                    let low = txt.to_ascii_lowercase();
+                                    let d = dyn_token_name(&low).map(str::to_string);
+                                    let v2 = v2_dyn_token_name(&low).map(str::to_string);
+                                    let nd = notation_dyn_token_name(&low);
+                                    if d.is_some() || v2.is_some() || nd.is_some() {
+                                        dynamic = d;
+                                        v2_dynamic = v2;
+                                        notation_dynamic = nd;
+                                    } else {
+                                        text_spans.push(("<dir>".to_string(), txt));
+                                    }
+                                }
+                            }
+                            &inner[gt + 1 + cpos + close_tag.len()..]
+                        } else {
+                            &inner[gt + 1..]
+                        };
+                        inner = next_inner;
+                        if dynamic.is_some() || v2_dynamic.is_some() || notation_dynamic.is_some() {
+                            break;
+                        }
+                        continue;
                     }
+                    if !hidden && !name.is_empty() {
+                        let d = dyn_token_name(&name).map(str::to_string);
+                        let v2 = v2_dyn_token_name(&name).map(str::to_string);
+                        let nd = notation_dyn_token_name(&name);
+                        if d.is_some() || v2.is_some() || nd.is_some() {
+                            dynamic = d;
+                            v2_dynamic = v2;
+                            notation_dynamic = nd;
+                            break;
+                        }
+                    }
+                    inner = &inner[gt + 1..];
+                }
+                if dynamic.is_some() || v2_dynamic.is_some() || notation_dynamic.is_some() {
+                    break;
                 }
             }
         }
@@ -3143,7 +3380,7 @@ fn parse_direction(s: &str) -> DirEv {
                 let end = pb.find('>').map(|q| q + 1).unwrap_or(pb.len());
                 let t = &pb[..end];
                 let ptype = attr_value(t, "type");
-                let is_sost_type = ptype.as_deref() == Some("sostenuto");
+                let is_sost_type = matches!(ptype.as_deref(), Some("sost" | "sostenuto"));
                 let is_sost = is_sost_type || attr_value(t, "sostenuto").as_deref() == Some("yes");
                 let is_uc = attr_value(t, "soft").as_deref() == Some("yes");
                 let is_start = ptype.as_deref() == Some("start");
@@ -3193,7 +3430,6 @@ fn parse_direction(s: &str) -> DirEv {
         navigation.push("Fine".to_string());
     }
     let mut inst_change = None;
-    let mut text_spans = Vec::new();
     let mut words_parts: Vec<String> = Vec::new();
     for dt in &visible_containers {
         for rb in blocks_inclusive(dt, "rehearsal") {
@@ -3211,7 +3447,8 @@ fn parse_direction(s: &str) -> DirEv {
                 continue;
             }
             if let (Some(bu), Some(pm)) = (tag_text(mb, "beat-unit"), tag_text(mb, "per-minute")) {
-                text_spans.push(("<tempo>".to_string(), format!("{bu}={pm}")));
+                let dots = ".".repeat(blocks_inclusive(mb, "beat-unit-dot").len());
+                text_spans.push(("<tempo>".to_string(), format!("{bu}{dots}={pm}")));
             }
         }
         for wb in blocks_inclusive(dt, "words") {
@@ -4560,5 +4797,93 @@ mod tests {
         assert_eq!(dev.ottava, None);
         assert_eq!(dev.pedal, None);
         assert!(dev.navigation.is_empty());
+    }
+
+    #[test]
+    fn mega_hardening_harmony_root_bass_unicode_entities_boundaries_fb_metronome_dynamics() {
+        // 1. strip_harmony_root: must NOT strip lowercase quality keywords on A/D roots.
+        let a_aug = r#"<harmony><root><root-step>A</root-step></root><kind text="aug">augmented</kind></harmony>"#;
+        let a_add9 = r#"<harmony><root><root-step>A</root-step></root><kind text="add9">major</kind></harmony>"#;
+        let a_alt = r#"<harmony><root><root-step>A</root-step></root><kind text="alt">dominant</kind></harmony>"#;
+        let d_dim = r#"<harmony><root><root-step>D</root-step></root><kind text="dim">diminished</kind></harmony>"#;
+        let d_dim7 = r#"<harmony><root><root-step>D</root-step></root><kind text="dim7">diminished-seventh</kind></harmony>"#;
+        let a_m7_lower = r#"<harmony><root><root-step>A</root-step></root><kind text="am7">minor-seventh</kind></harmony>"#;
+        let b_b5 = r#"<harmony><root><root-step>B</root-step></root><kind text="b5">major</kind></harmony>"#;
+        assert_eq!(super::parse_harmony(a_aug).as_deref(), Some("Aaug"));
+        assert_eq!(super::parse_harmony(a_add9).as_deref(), Some("Aadd9"));
+        assert_eq!(super::parse_harmony(a_alt).as_deref(), Some("Aalt"));
+        assert_eq!(super::parse_harmony(d_dim).as_deref(), Some("Ddim"));
+        assert_eq!(super::parse_harmony(d_dim7).as_deref(), Some("Ddim7"));
+        assert_eq!(super::parse_harmony(a_m7_lower).as_deref(), Some("Am7"));
+        assert_eq!(super::parse_harmony(b_b5).as_deref(), Some("Bb5"));
+
+        // 2. 6/9 + <bass>G</bass> must emit C6/9/G (and C/G must not duplicate /G/G).
+        let c69_g = r#"<harmony><root><root-step>C</root-step></root><kind text="6/9">major-sixth</kind><bass><bass-step>G</bass-step></bass></harmony>"#;
+        assert_eq!(super::parse_harmony(c69_g).as_deref(), Some("C6/9/G"));
+        let c_g_dup = r#"<harmony><root><root-step>C</root-step></root><kind text="C/G">major</kind><bass><bass-step>G</bass-step></bass></harmony>"#;
+        assert_eq!(super::parse_harmony(c_g_dup).as_deref(), Some("C/G"));
+
+        // 3. Unicode chord symbol normalization (ø7 -> m7b5, not m7b57).
+        assert_eq!(super::normalize_harmony_accidentals("Δ7"), "maj7");
+        assert_eq!(super::normalize_harmony_accidentals("∆"), "maj");
+        assert_eq!(super::normalize_harmony_accidentals("ø7"), "m7b5");
+        assert_eq!(super::normalize_harmony_accidentals("Ø"), "m7b5");
+        assert_eq!(super::normalize_harmony_accidentals("°7"), "dim7");
+        assert_eq!(super::normalize_harmony_accidentals("º"), "dim");
+        assert_eq!(super::normalize_harmony_accidentals("♮"), "n");
+        assert_eq!(super::normalize_harmony_accidentals("−7–9—5"), "-7-9-5");
+
+        // 4. Numeric XML entities + zero-width strip + NBSP normalization.
+        assert_eq!(
+            super::unescape_xml("B&#x266d; &amp; it&#8217;s&#160;ok\u{200b}\u{feff}\u{00ad}"),
+            "B♭ & it\u{2019}s ok"
+        );
+
+        // 5. Tag boundaries on elements, tag_text, block_inclusive.
+        let xml = "<score-partwise><part-list><score-part id='P1'><part-name>Pno</part-name></score-part></part-list><part id='P1'>body</part></score-partwise>";
+        let parts = super::elements(xml, "part");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].starts_with("<part id='P1'>"));
+        assert_eq!(super::tag_text(xml, "part").as_deref(), Some("body"));
+        let harm_xml = "<harmony><bass-step>G</bass-step><bass><bass-step>D</bass-step></bass></harmony>";
+        assert_eq!(
+            super::block_inclusive(harm_xml, "bass"),
+            Some("<bass><bass-step>D</bass-step></bass>")
+        );
+
+        // 6. <figured-bass> <prefix>, <figure-number>, <suffix>.
+        let fb = r#"<figured-bass>
+          <figure><prefix>sharp</prefix><figure-number>6</figure-number></figure>
+          <figure><prefix>sharp</prefix></figure>
+          <figure><figure-number>5</figure-number><suffix>slash</suffix></figure>
+          <figure><prefix print-object="no">flat</prefix><figure-number>4</figure-number><suffix>cross</suffix></figure>
+        </figured-bass>"#;
+        assert_eq!(super::parse_figured_bass(fb).as_deref(), Some("#6/#/5//4+"));
+
+        // 7. <metronome> <beat-unit-dot/> counting + <pedal type="sost"/>.
+        let met_dir = r#"<direction><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>60</per-minute></metronome></direction-type></direction>"#;
+        let mdev = super::parse_direction(met_dir);
+        assert_eq!(mdev.text_spans, vec![("<tempo>".to_string(), "quarter.=60".to_string())]);
+        let sost_dir = r#"<direction><direction-type><pedal type="sost"/></direction-type></direction>"#;
+        assert_eq!(super::parse_direction(sost_dir).pedal.as_deref(), Some("pedal-sost-open"));
+
+        // 8. <dynamics><other-dynamics> recognized vs unrecognized -> <dir>.
+        let od_sfz = r#"<direction><direction-type><dynamics><other-dynamics>sfz</other-dynamics></dynamics></direction-type></direction>"#;
+        let od_sfz_ev = super::parse_direction(od_sfz);
+        assert_eq!(od_sfz_ev.v2_dynamic.as_deref(), Some("dyn-sfz"));
+        let od_custom = r#"<direction><direction-type><dynamics><other-dynamics>poco f</other-dynamics></dynamics></direction-type></direction>"#;
+        let od_custom_ev = super::parse_direction(od_custom);
+        assert_eq!(od_custom_ev.text_spans, vec![("<dir>".to_string(), "poco f".to_string())]);
+
+        // 9. Single-quoted <tie> and <slur>.
+        let sq_note = r#"<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><tie type='start'/><voice>1</voice><notations><slur type='start' number='2'/></notations></note>"#;
+        let nev = super::parse_note(sq_note);
+        assert!(nev.tie_start);
+        assert!(!nev.tie_stop);
+        assert!(nev.slur_start);
+        assert_eq!(
+            nev.full.as_deref().unwrap().numbered_slurs,
+            vec!["slur-2-open".to_string()]
+        );
     }
 }

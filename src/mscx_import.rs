@@ -309,12 +309,59 @@ fn attr_for(attrs: &mut Vec<MeasureAttr>, measure_1based: u32) -> &mut MeasureAt
     attrs.last_mut().expect("just pushed")
 }
 
+fn map_mscx_sym(name: &str) -> &'static str {
+    match name.trim() {
+        "metNoteWhole" => "whole",
+        "metNoteHalfUp" | "metNoteHalfDown" => "half",
+        "metNoteQuarterUp" | "metNoteQuarterDown" => "quarter",
+        "metNote8thUp" | "metNote8thDown" => "eighth",
+        "metNote16thUp" | "metNote16thDown" => "16th",
+        "metNote32ndUp" | "metNote32ndDown" => "32nd",
+        "metNote64thUp" | "metNote64thDown" => "64th",
+        "metAugmentationDot" => ".",
+        _ => "",
+    }
+}
+
 /// Strip simple HTML/rich-text tags inside MuseScore `<text>` elements
-/// (e.g. `<sym>metNoteQuarterUp</sym> = 120` -> `= 120` or `<i>Allegro</i>` -> `Allegro`).
+/// (e.g. `<sym>metNoteQuarterUp</sym> = 120` -> `quarter = 120`, `<i>Allegro</i>` -> `Allegro`).
 fn strip_inline_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut expanded = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(sym_start) = rest.find("<sym") {
+        let after_name = sym_start + 4;
+        let boundary = matches!(
+            rest.as_bytes().get(after_name).copied(),
+            Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')
+        );
+        if !boundary {
+            expanded.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            continue;
+        }
+        expanded.push_str(&rest[..sym_start]);
+        let Some(gt_rel) = rest[sym_start..].find('>') else {
+            rest = "";
+            break;
+        };
+        let open_end = sym_start + gt_rel + 1;
+        if rest[sym_start..open_end].ends_with("/>") {
+            rest = &rest[open_end..];
+            continue;
+        }
+        if let Some(close_rel) = rest[open_end..].find("</sym>") {
+            let sym_name = &rest[open_end..open_end + close_rel];
+            expanded.push_str(map_mscx_sym(sym_name));
+            rest = &rest[open_end + close_rel + "</sym>".len()..];
+        } else {
+            rest = &rest[open_end..];
+        }
+    }
+    expanded.push_str(rest);
+
+    let mut out = String::with_capacity(expanded.len());
     let mut in_tag = false;
-    for ch in s.chars() {
+    for ch in expanded.chars() {
         match ch {
             '<' => in_tag = true,
             '>' => in_tag = false,
@@ -353,21 +400,32 @@ fn parse_mscx_articulation(sub: &str) -> Option<&'static str> {
 }
 
 /// Format a MuseScore `<Harmony>` element (`<root>`, optional `<name>`, optional `<base>`)
-/// into a readable chord symbol such as `"C"`, `"Am7"`, or `"G/B"`.
+/// into a readable chord symbol such as `"C"`, `"Am7"`, `"G/B"`, or `"N.C."`.
 fn parse_harmony_symbol(inner: &str) -> Option<String> {
-    let root_tpc: i32 = child_text(inner, "root")?.parse().ok()?;
+    let root_opt = child_text(inner, "root").and_then(|s| s.parse::<i32>().ok());
+    let name_opt = child_text(inner, "name").filter(|n| !n.is_empty());
+    let root_tpc = match root_opt {
+        Some(t) if t >= 0 => t,
+        Some(_) => {
+            // MuseScore encodes no-root / N.C. harmonies with `<root>-1</root>`.
+            return name_opt.or_else(|| Some("N.C.".to_string()));
+        }
+        None => {
+            return name_opt;
+        }
+    };
     let (r_step, r_alter) = tpc_to_step_alter(root_tpc);
     let mut sym = format!("{r_step}{}", alter_str(r_alter));
-    if let Some(name) = child_text(inner, "name") {
-        if !name.is_empty() {
-            sym.push_str(&name);
-        }
+    if let Some(name) = name_opt {
+        sym.push_str(&name);
     }
     if let Some(base_tpc) = child_text(inner, "base").and_then(|s| s.parse::<i32>().ok()) {
-        let (b_step, b_alter) = tpc_to_step_alter(base_tpc);
-        sym.push('/');
-        sym.push(b_step);
-        sym.push_str(alter_str(b_alter));
+        if base_tpc >= 0 {
+            let (b_step, b_alter) = tpc_to_step_alter(base_tpc);
+            sym.push('/');
+            sym.push(b_step);
+            sym.push_str(alter_str(b_alter));
+        }
     }
     Some(sym)
 }
@@ -1224,5 +1282,35 @@ mod tests {
     #[test]
     fn import_mscx_rejects_non_mscx() {
         assert!(import_mscx("<score-partwise/>").is_err());
+    }
+
+    #[test]
+    fn mscx_harmony_root_minus_one_and_strip_inline_sym() {
+        assert_eq!(
+            parse_harmony_symbol("<root>-1</root><name>N.C.</name>").as_deref(),
+            Some("N.C.")
+        );
+        assert_eq!(
+            parse_harmony_symbol("<root>-1</root>").as_deref(),
+            Some("N.C.")
+        );
+        assert_eq!(
+            parse_harmony_symbol("<name>N.C.</name>").as_deref(),
+            Some("N.C.")
+        );
+        // Must NEVER convert -1 to "Fbb".
+        assert_ne!(
+            parse_harmony_symbol("<root>-1</root>").as_deref(),
+            Some("Fbb")
+        );
+        // strip_inline_tags maps metronome <sym> and strips unknown <sym> without leaking names.
+        assert_eq!(
+            strip_inline_tags("<sym>metNoteQuarterUp</sym><sym>metAugmentationDot</sym> = 60"),
+            "quarter. = 60"
+        );
+        assert_eq!(
+            strip_inline_tags("<i>Allegro</i> <sym>unknownGlyphName</sym>"),
+            "Allegro"
+        );
     }
 }
