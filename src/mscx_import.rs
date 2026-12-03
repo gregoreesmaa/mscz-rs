@@ -949,18 +949,41 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 .as_ref()
                                 .and_then(|ie| child_text(ie.inner, "transposeChromatic"))
                                 .and_then(|s| s.parse::<i32>().ok());
+                            let tr = match (tr_dia, tr_chr) {
+                                (Some(dia), Some(chr)) => Some((dia, chr)),
+                                (None, Some(chr)) => Some((0, chr)),
+                                (Some(dia), None) => Some((dia, 0)),
+                                // `<Instrument>` present without transpose tags indicates a
+                                // C-instrument return swap (`0, 0`).
+                                (None, None) if inst_el.is_some() => Some((0, 0)),
+                                (None, None) => None,
+                            };
                             let a = attr_for(&mut p_measure_attrs, m_idx);
-                            let mf = a
-                                .full
-                                .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
-                            mf.inst_change = true;
-                            if let Some(name) = inst_name {
-                                mf.inst_change_name = Some(name);
-                            }
-                            if let (Some(dia), Some(chr)) = (tr_dia, tr_chr) {
-                                mf.transpose = Some((dia, chr));
-                            } else if let Some(chr) = tr_chr {
-                                mf.transpose = Some((tr_dia.unwrap_or(0), chr));
+                            if cursor > 1e-6 {
+                                a.timed_events.push(TimedEvent {
+                                    onset_beats: cursor,
+                                    kind: "inst-change".to_string(),
+                                    value: inst_name
+                                        .unwrap_or_else(|| "inst-change".to_string()),
+                                });
+                                if let Some((dia, chr)) = tr {
+                                    a.timed_events.push(TimedEvent {
+                                        onset_beats: cursor,
+                                        kind: "transpose".to_string(),
+                                        value: format!("{dia}:{chr}"),
+                                    });
+                                }
+                            } else {
+                                let mf = a
+                                    .full
+                                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                                mf.inst_change = true;
+                                if let Some(name) = inst_name {
+                                    mf.inst_change_name = Some(name);
+                                }
+                                if let Some((dia, chr)) = tr {
+                                    mf.transpose = Some((dia, chr));
+                                }
                             }
                         }
                         "Rest" => {

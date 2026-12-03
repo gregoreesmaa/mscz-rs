@@ -108,20 +108,39 @@ fn clef_token(sign: char, line: u32, octave_change: Option<i32>) -> String {
 }
 
 fn is_header_tok(tok: &str) -> bool {
-    tok.starts_with("clef-") || tok.starts_with("key") || tok.starts_with("time-")
+    tok.starts_with("clef-")
+        || tok.starts_with("key")
+        || tok.starts_with("time-")
+        || matches!(
+            tok,
+            "<schema:full>"
+                | "<schema:v1>"
+                | "<schema:v2a>"
+                | "<group>"
+                | "<part>"
+                | "<part_name>"
+                | "<staff-def>"
+                | "<transpose>"
+        )
 }
 
-/// Stitch consecutive pages of `bekern+` into a single `<sys>`-joined stream.
+fn is_barline_tok(tok: &str) -> bool {
+    tok == "bar" || tok.starts_with("bar-")
+}
+
+/// Stitch consecutive pages of `bekern+` / `bekern-full` into a single `<sys>`-joined stream.
 ///
 /// Walks `pages` in order, strips `<bos>`/`<pad>` (stopping each page at
-/// `<eos>`), tracks active `clef-*`, `key*`, and `time-*` at the end of each
-/// page, and when Page `p` (for `p > 0`) omits `time-*` (or `clef-*`/`key*`)
-/// in its opening header — as is standard engraving on Page 2+ — injects the
-/// carried-over header token(s) into Page `p`'s opening header before joining
+/// `<eos>`), tracks active per-staff `clef-*`, `key*`, `<transpose>`, and
+/// score `time-*` across each page, and when Page `p` (for `p > 0`) omits
+/// `time-*` (or per-staff `clef-*`/`key*`/`<transpose>`) in its opening header
+/// — as is standard engraving on Page 2+ — injects the carried-over header
+/// token(s) in canonical position (never before `<schema:*>`) before joining
 /// non-empty pages with `<sys>`.
 pub fn stitch_pages_bekern(pages: &[&str]) -> String {
     let mut active_clefs: Vec<&str> = Vec::new();
-    let mut active_key: Option<&str> = None;
+    let mut active_keys: Vec<Option<&str>> = Vec::new();
+    let mut active_transposes: Vec<Option<(&str, &str)>> = Vec::new();
     let mut active_time: Option<&str> = None;
     let mut stitched_pages: Vec<Vec<&str>> = Vec::with_capacity(pages.len());
 
@@ -138,45 +157,287 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
             continue;
         }
 
-        // Count leading header tokens at the start of this page.
+        // Parse the opening header (supporting both `bekern+` and `bekern-full`).
         let mut hdr_end = 0usize;
+        let mut schema_end = 0usize;
         let mut page_clefs: Vec<&str> = Vec::new();
-        let mut has_key = false;
+        let mut page_keys: Vec<Option<&str>> = Vec::new();
+        let mut page_transposes: Vec<Option<(&str, &str)>> = Vec::new();
         let mut has_time = false;
         while hdr_end < toks.len() && is_header_tok(toks[hdr_end]) {
             let t = toks[hdr_end];
-            if t.starts_with("clef-") {
+            if matches!(t, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
+                hdr_end += 1;
+                if page_clefs.is_empty() {
+                    schema_end = hdr_end;
+                }
+            } else if t == "<group>" {
+                hdr_end += 1;
+                if toks
+                    .get(hdr_end)
+                    .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
+                {
+                    hdr_end += 1;
+                }
+            } else if t == "<part>" {
+                hdr_end += 1;
+            } else if t == "<part_name>" {
+                hdr_end += 1;
+                while hdr_end < toks.len() {
+                    let ptk = toks[hdr_end];
+                    if ptk == "</text_span>" {
+                        hdr_end += 1;
+                        break;
+                    }
+                    if matches!(
+                        ptk,
+                        "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>" | "<staff>"
+                    ) || ptk.starts_with("clef-")
+                        || is_barline_tok(ptk)
+                    {
+                        break;
+                    }
+                    hdr_end += 1;
+                }
+            } else if t == "<staff-def>" {
+                hdr_end += 1;
+                if toks.get(hdr_end).is_some_and(|s| {
+                    s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
+                }) {
+                    hdr_end += 1;
+                }
+            } else if t == "<transpose>" {
+                if let (Some(&dia), Some(&chr)) = (
+                    toks.get(hdr_end + 1).filter(|s| s.parse::<i32>().is_ok()),
+                    toks.get(hdr_end + 2).filter(|s| s.parse::<i32>().is_ok()),
+                ) {
+                    if let Some(slot) = page_transposes.last_mut() {
+                        *slot = Some((dia, chr));
+                    } else {
+                        page_transposes.push(Some((dia, chr)));
+                    }
+                    hdr_end += 3;
+                } else {
+                    hdr_end += 1;
+                }
+            } else if t.starts_with("clef-") {
                 page_clefs.push(t);
+                page_keys.push(None);
+                page_transposes.push(None);
+                hdr_end += 1;
             } else if t.starts_with("key") {
-                has_key = true;
+                if let Some(slot) = page_keys.last_mut() {
+                    *slot = Some(t);
+                } else {
+                    page_keys.push(Some(t));
+                }
+                hdr_end += 1;
             } else if t.starts_with("time-") {
                 has_time = true;
+                hdr_end += 1;
+            } else {
+                break;
             }
-            hdr_end += 1;
         }
 
-        let mut page_out: Vec<&str> = Vec::with_capacity(toks.len() + active_clefs.len() + 3);
+        let mut page_out: Vec<&str> =
+            Vec::with_capacity(toks.len() + active_clefs.len() * 5 + 4);
         if !stitched_pages.is_empty() {
-            // Preserve Page p's own opening header tokens and inject any
-            // omitted carried-over clef(s)/key/time from Page p-1 in canonical
-            // position at the end of the opening header (or before body).
             if page_clefs.is_empty() {
-                page_out.extend_from_slice(&active_clefs);
-            }
-            page_out.extend_from_slice(&toks[..hdr_end]);
-            if !has_key {
-                if let Some(k) = active_key {
-                    // Insert before any explicit time-* if present, else at end.
-                    if let Some(pos) = page_out.iter().position(|t| t.starts_with("time-")) {
-                        page_out.insert(pos, k);
-                    } else {
-                        page_out.push(k);
+                // Keep any leading `<schema:*>` token(s) first, then inject carried-over
+                // per-staff clefs/keys/transposes and time signature.
+                page_out.extend_from_slice(&toks[..schema_end]);
+                let had_explicit_key = page_keys.iter().any(Option::is_some);
+                let had_explicit_tr = page_transposes.iter().any(Option::is_some);
+                for st in 0..active_clefs.len() {
+                    page_out.push(active_clefs[st]);
+                    if !had_explicit_key {
+                        if let Some(k) = active_keys.get(st).copied().flatten() {
+                            page_out.push(k);
+                        }
+                    }
+                    if st == 0 && !has_time {
+                        if let Some(t) = active_time {
+                            page_out.push(t);
+                        }
+                    }
+                    if !had_explicit_tr {
+                        if let Some((dia, chr)) = active_transposes.get(st).copied().flatten() {
+                            page_out.push("<transpose>");
+                            page_out.push(dia);
+                            page_out.push(chr);
+                        }
                     }
                 }
-            }
-            if !has_time {
-                if let Some(t) = active_time {
-                    page_out.push(t);
+                if active_clefs.is_empty() {
+                    if !had_explicit_key {
+                        if let Some(k) = active_keys.first().copied().flatten() {
+                            page_out.push(k);
+                        }
+                    }
+                    if !has_time {
+                        if let Some(t) = active_time {
+                            page_out.push(t);
+                        }
+                    }
+                }
+                page_out.extend_from_slice(&toks[schema_end..hdr_end]);
+            } else {
+                // Page p has its own opening clef(s): walk `toks[..hdr_end]` and
+                // inject any omitted per-staff key, transpose, or score time-sig
+                // right after the corresponding staff's header items (never before `<schema:*>`).
+                let mut cur_st: Option<usize> = None;
+                let mut st_has_key = false;
+                let mut st_has_tr = false;
+                let mut time_injected = has_time;
+                fn flush_staff_missing<'a>(
+                    out: &mut Vec<&'a str>,
+                    st: usize,
+                    has_k: bool,
+                    has_tr: bool,
+                    time_done: &mut bool,
+                    active_keys: &[Option<&'a str>],
+                    active_time: Option<&'a str>,
+                    active_transposes: &[Option<(&'a str, &'a str)>],
+                ) {
+                    if !has_k {
+                        if let Some(k) = active_keys.get(st).copied().flatten() {
+                            out.push(k);
+                        }
+                    }
+                    if st == 0 && !*time_done {
+                        if let Some(t) = active_time {
+                            out.push(t);
+                        }
+                        *time_done = true;
+                    }
+                    if !has_tr {
+                        if let Some((dia, chr)) = active_transposes.get(st).copied().flatten() {
+                            out.push("<transpose>");
+                            out.push(dia);
+                            out.push(chr);
+                        }
+                    }
+                }
+                let mut hi = 0usize;
+                while hi < hdr_end {
+                    let t = toks[hi];
+                    if matches!(t, "<group>" | "<part>" | "<part_name>" | "<staff-def>")
+                        || t.starts_with("clef-")
+                    {
+                        if let Some(st) = cur_st {
+                            if t.starts_with("clef-") || matches!(t, "<group>" | "<part>" | "<staff-def>") {
+                                flush_staff_missing(
+                                    &mut page_out,
+                                    st,
+                                    st_has_key,
+                                    st_has_tr,
+                                    &mut time_injected,
+                                    &active_keys,
+                                    active_time,
+                                    &active_transposes,
+                                );
+                                cur_st = None;
+                            }
+                        }
+                    }
+                    if t == "<part_name>" {
+                        page_out.push(t);
+                        hi += 1;
+                        while hi < hdr_end {
+                            let ptk = toks[hi];
+                            if ptk == "</text_span>" {
+                                page_out.push(ptk);
+                                hi += 1;
+                                break;
+                            }
+                            if matches!(
+                                ptk,
+                                "<group>" | "<part>" | "<staff-def>" | "<transpose>"
+                            ) || ptk.starts_with("clef-")
+                            {
+                                break;
+                            }
+                            page_out.push(ptk);
+                            hi += 1;
+                        }
+                    } else if t == "<transpose>" {
+                        if let Some(st) = cur_st {
+                            if !st_has_key {
+                                if let Some(k) = active_keys.get(st).copied().flatten() {
+                                    page_out.push(k);
+                                }
+                                st_has_key = true;
+                            }
+                            if st == 0 && !time_injected {
+                                if let Some(tm) = active_time {
+                                    page_out.push(tm);
+                                }
+                                time_injected = true;
+                            }
+                        }
+                        st_has_tr = true;
+                        page_out.push(t);
+                        if hi + 2 < hdr_end
+                            && toks[hi + 1].parse::<i32>().is_ok()
+                            && toks[hi + 2].parse::<i32>().is_ok()
+                        {
+                            page_out.push(toks[hi + 1]);
+                            page_out.push(toks[hi + 2]);
+                            hi += 3;
+                        } else {
+                            hi += 1;
+                        }
+                    } else if t.starts_with("clef-") {
+                        let next_st = match cur_st {
+                            None => {
+                                // Count how many clefs we've emitted so far.
+                                page_out.iter().filter(|x| x.starts_with("clef-")).count()
+                            }
+                            Some(prev) => prev + 1,
+                        };
+                        cur_st = Some(next_st);
+                        st_has_key = false;
+                        st_has_tr = false;
+                        page_out.push(t);
+                        hi += 1;
+                    } else if t.starts_with("key") {
+                        st_has_key = true;
+                        page_out.push(t);
+                        hi += 1;
+                    } else if t.starts_with("time-") {
+                        if let Some(st) = cur_st {
+                            if !st_has_key {
+                                if let Some(k) = active_keys.get(st).copied().flatten() {
+                                    page_out.push(k);
+                                }
+                                st_has_key = true;
+                            }
+                        }
+                        time_injected = true;
+                        page_out.push(t);
+                        hi += 1;
+                    } else {
+                        page_out.push(t);
+                        hi += 1;
+                    }
+                }
+                if let Some(st) = cur_st {
+                    flush_staff_missing(
+                        &mut page_out,
+                        st,
+                        st_has_key,
+                        st_has_tr,
+                        &mut time_injected,
+                        &active_keys,
+                        active_time,
+                        &active_transposes,
+                    );
+                }
+                if !time_injected {
+                    if let Some(tm) = active_time {
+                        page_out.push(tm);
+                    }
                 }
             }
             page_out.extend_from_slice(&toks[hdr_end..]);
@@ -184,23 +445,136 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
             page_out.extend_from_slice(&toks);
         }
 
-        // Track active clefs/key/time across the page so mid-page changes
-        // carry forward to Page p+1.
-        if !page_clefs.is_empty() {
-            active_clefs = page_clefs;
-        }
-        for &tok in &page_out {
-            if tok.starts_with("clef-") && active_clefs.len() <= 1 {
-                if active_clefs.is_empty() {
-                    active_clefs.push(tok);
+        // Track active per-staff clefs/keys/transposes and score time across the
+        // entire page (including intra-page `<sys>` headers and body changes)
+        // so mid-page changes carry forward accurately to Page p+1.
+        let mut idx = 0usize;
+        let mut in_sys_header = true;
+        let mut hdr_clef_pos = 0usize;
+        let mut body_staff = 0usize;
+        while idx < page_out.len() {
+            let tok = page_out[idx];
+            if tok == "<sys>" {
+                in_sys_header = true;
+                hdr_clef_pos = 0;
+                body_staff = 0;
+                idx += 1;
+                continue;
+            }
+            if in_sys_header && is_header_tok(tok) {
+                if matches!(tok, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
+                    idx += 1;
+                } else if tok == "<group>" {
+                    idx += 1;
+                    if page_out
+                        .get(idx)
+                        .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
+                    {
+                        idx += 1;
+                    }
+                } else if tok == "<part>" {
+                    idx += 1;
+                } else if tok == "<part_name>" {
+                    idx += 1;
+                    while idx < page_out.len() {
+                        let ptk = page_out[idx];
+                        if ptk == "</text_span>" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(
+                            ptk,
+                            "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>"
+                        ) || ptk.starts_with("clef-")
+                            || is_barline_tok(ptk)
+                        {
+                            break;
+                        }
+                        idx += 1;
+                    }
+                } else if tok == "<staff-def>" {
+                    idx += 1;
+                    if page_out.get(idx).is_some_and(|s| {
+                        s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
+                    }) {
+                        idx += 1;
+                    }
+                } else if tok.starts_with("clef-") {
+                    if hdr_clef_pos < active_clefs.len() {
+                        active_clefs[hdr_clef_pos] = tok;
+                    } else {
+                        active_clefs.push(tok);
+                        active_keys.push(None);
+                        active_transposes.push(None);
+                    }
+                    hdr_clef_pos += 1;
+                    idx += 1;
+                } else if tok.starts_with("key") {
+                    let st = hdr_clef_pos.saturating_sub(1);
+                    if active_keys.len() <= st {
+                        active_keys.resize(st + 1, None);
+                    }
+                    active_keys[st] = Some(tok);
+                    idx += 1;
+                } else if tok.starts_with("time-") {
+                    active_time = Some(tok);
+                    idx += 1;
+                } else if tok == "<transpose>" {
+                    if let (Some(&dia), Some(&chr)) = (
+                        page_out.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
+                        page_out.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
+                    ) {
+                        let st = hdr_clef_pos.saturating_sub(1);
+                        if active_transposes.len() <= st {
+                            active_transposes.resize(st + 1, None);
+                        }
+                        active_transposes[st] = Some((dia, chr));
+                        idx += 3;
+                    } else {
+                        idx += 1;
+                    }
                 } else {
-                    active_clefs[0] = tok;
+                    in_sys_header = false;
+                }
+                continue;
+            }
+            in_sys_header = false;
+            if is_barline_tok(tok) {
+                body_staff = 0;
+            } else if tok == "<staff>" {
+                body_staff += 1;
+            } else if tok.starts_with("clef-") {
+                if body_staff >= active_clefs.len() {
+                    active_clefs.resize(body_staff + 1, "clef-G-2");
+                }
+                active_clefs[body_staff] = tok;
+                if active_keys.len() < active_clefs.len() {
+                    active_keys.resize(active_clefs.len(), None);
+                }
+                if active_transposes.len() < active_clefs.len() {
+                    active_transposes.resize(active_clefs.len(), None);
                 }
             } else if tok.starts_with("key") {
-                active_key = Some(tok);
+                if body_staff >= active_keys.len() {
+                    active_keys.resize(body_staff + 1, None);
+                }
+                active_keys[body_staff] = Some(tok);
             } else if tok.starts_with("time-") {
                 active_time = Some(tok);
+            } else if tok == "<transpose>" {
+                if let (Some(&dia), Some(&chr)) = (
+                    page_out.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
+                    page_out.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
+                ) {
+                    if body_staff >= active_transposes.len() {
+                        active_transposes.resize(body_staff + 1, None);
+                    }
+                    active_transposes[body_staff] = Some((dia, chr));
+                    idx += 3;
+                    continue;
+                }
             }
+            idx += 1;
         }
 
         stitched_pages.push(page_out);

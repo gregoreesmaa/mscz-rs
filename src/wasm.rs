@@ -191,7 +191,13 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
             // supporting multi-staff clef/key/transpose sequences and
             // `bekern-full` structural headers while still emitting genuine
             // mid-page clef/key/time/transpose changes.
-            let mut clef_pos = 0usize;
+            // When any staff >= 1 changes clef/key/transpose (or on a multi-staff
+            // system where staff 0 changes key/transpose), emit the full `n_staves`
+            // header run so `decode.rs` preserves exact `staff_slot` alignment
+            // instead of leaking staff k's change onto staff 0.
+            let mut sys_staves: Vec<(Option<&str>, Option<&str>, Option<(&str, &str)>)> =
+                Vec::new();
+            let mut sys_time: Option<&str> = None;
             while idx < sys.len() && is_header_start(sys[idx]) {
                 let tok = sys[idx];
                 if matches!(tok, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
@@ -231,59 +237,120 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                         idx += 1;
                     }
                 } else if tok == "<transpose>" {
-                    let staff_idx = clef_pos.saturating_sub(1);
                     if let (Some(&dia), Some(&chr)) = (
                         sys.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
                         sys.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
                     ) {
-                        while active_transposes.len() <= staff_idx {
-                            active_transposes.push(None);
-                        }
-                        let same = active_transposes[staff_idx] == Some((dia, chr));
-                        active_transposes[staff_idx] = Some((dia, chr));
-                        if !same {
-                            out.push(tok);
-                            out.push(dia);
-                            out.push(chr);
+                        if let Some(last) = sys_staves.last_mut() {
+                            last.2 = Some((dia, chr));
+                        } else {
+                            sys_staves.push((None, None, Some((dia, chr))));
                         }
                         idx += 3;
                     } else {
                         idx += 1;
                     }
                 } else if tok.starts_with("clef-") {
-                    let same = active_clefs.get(clef_pos).copied() == Some(tok);
-                    if clef_pos < active_clefs.len() {
-                        active_clefs[clef_pos] = tok;
-                    } else {
-                        active_clefs.push(tok);
-                        active_keys.push(None);
-                        active_transposes.push(None);
-                    }
-                    clef_pos += 1;
-                    if !same {
-                        out.push(tok);
-                    }
+                    sys_staves.push((Some(tok), None, None));
                     idx += 1;
                 } else if tok.starts_with("key") {
-                    let staff_idx = clef_pos.saturating_sub(1);
-                    while active_keys.len() <= staff_idx {
-                        active_keys.push(None);
-                    }
-                    let same = active_keys[staff_idx] == Some(tok);
-                    active_keys[staff_idx] = Some(tok);
-                    if !same {
-                        out.push(tok);
+                    if let Some(last) = sys_staves.last_mut() {
+                        last.1 = Some(tok);
+                    } else {
+                        sys_staves.push((None, Some(tok), None));
                     }
                     idx += 1;
                 } else if tok.starts_with("time-") {
-                    let same = active_time == Some(tok);
-                    active_time = Some(tok);
-                    if !same {
-                        out.push(tok);
-                    }
+                    sys_time = Some(tok);
                     idx += 1;
                 } else {
                     break;
+                }
+            }
+
+            let n_staves = active_clefs.len().max(sys_staves.len());
+            if active_clefs.len() < n_staves {
+                active_clefs.resize(n_staves, "clef-G-2");
+            }
+            if active_keys.len() < n_staves {
+                active_keys.resize(n_staves, None);
+            }
+            if active_transposes.len() < n_staves {
+                active_transposes.resize(n_staves, None);
+            }
+
+            let mut any_staff_ge1_changed = false;
+            let mut staff0_clef_changed = false;
+            let mut staff0_key_changed = false;
+            let mut staff0_tr_changed = false;
+
+            for (st, &(c_opt, k_opt, tr_opt)) in sys_staves.iter().enumerate() {
+                let c_chg = c_opt.is_some_and(|c| active_clefs[st] != c);
+                let k_chg = k_opt.is_some_and(|k| active_keys[st] != Some(k));
+                let tr_chg = tr_opt.is_some_and(|tr| active_transposes[st] != Some(tr));
+                if let Some(c) = c_opt {
+                    active_clefs[st] = c;
+                }
+                if let Some(k) = k_opt {
+                    active_keys[st] = Some(k);
+                }
+                if let Some(tr) = tr_opt {
+                    active_transposes[st] = Some(tr);
+                }
+                if st == 0 {
+                    staff0_clef_changed |= c_chg;
+                    staff0_key_changed |= k_chg;
+                    staff0_tr_changed |= tr_chg;
+                } else if c_chg || k_chg || tr_chg {
+                    any_staff_ge1_changed = true;
+                }
+            }
+            let time_changed = sys_time.is_some_and(|t| active_time != Some(t));
+            if let Some(t) = sys_time {
+                active_time = Some(t);
+            }
+
+            let emit_full_run =
+                n_staves >= 2 && (any_staff_ge1_changed || staff0_key_changed || staff0_tr_changed);
+            if emit_full_run {
+                for st in 0..n_staves {
+                    out.push(active_clefs[st]);
+                    if let Some(k) = active_keys[st] {
+                        out.push(k);
+                    }
+                    if st == 0 && time_changed {
+                        if let Some(t) = sys_time {
+                            out.push(t);
+                        }
+                    }
+                    if let Some((dia, chr)) = active_transposes[st] {
+                        out.push("<transpose>");
+                        out.push(dia);
+                        out.push(chr);
+                    }
+                }
+            } else {
+                if staff0_clef_changed {
+                    if let Some(c) = sys_staves.first().and_then(|s| s.0) {
+                        out.push(c);
+                    }
+                }
+                if staff0_key_changed {
+                    if let Some(k) = sys_staves.first().and_then(|s| s.1) {
+                        out.push(k);
+                    }
+                }
+                if time_changed {
+                    if let Some(t) = sys_time {
+                        out.push(t);
+                    }
+                }
+                if staff0_tr_changed {
+                    if let Some((dia, chr)) = sys_staves.first().and_then(|s| s.2) {
+                        out.push("<transpose>");
+                        out.push(dia);
+                        out.push(chr);
+                    }
                 }
             }
         }
@@ -297,19 +364,21 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
             } else if tok == "<staff>" {
                 body_staff += 1;
             } else if tok.starts_with("clef-") {
-                if body_staff < active_clefs.len() {
-                    active_clefs[body_staff] = tok;
-                } else if active_clefs.is_empty() {
-                    active_clefs.push(tok);
-                    active_keys.push(None);
-                    active_transposes.push(None);
+                if body_staff >= active_clefs.len() {
+                    active_clefs.resize(body_staff + 1, "clef-G-2");
+                }
+                active_clefs[body_staff] = tok;
+                if active_keys.len() < active_clefs.len() {
+                    active_keys.resize(active_clefs.len(), None);
+                }
+                if active_transposes.len() < active_clefs.len() {
+                    active_transposes.resize(active_clefs.len(), None);
                 }
             } else if tok.starts_with("key") {
-                if body_staff < active_keys.len() {
-                    active_keys[body_staff] = Some(tok);
-                } else if active_keys.is_empty() {
-                    active_keys.push(Some(tok));
+                if body_staff >= active_keys.len() {
+                    active_keys.resize(body_staff + 1, None);
                 }
+                active_keys[body_staff] = Some(tok);
             } else if tok.starts_with("time-") {
                 active_time = Some(tok);
             } else if tok == "<transpose>" {
@@ -317,9 +386,10 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                     sys.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
                     sys.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
                 ) {
-                    if body_staff < active_transposes.len() {
-                        active_transposes[body_staff] = Some((dia, chr));
+                    if body_staff >= active_transposes.len() {
+                        active_transposes.resize(body_staff + 1, None);
                     }
+                    active_transposes[body_staff] = Some((dia, chr));
                     out.push(tok);
                     out.push(dia);
                     out.push(chr);

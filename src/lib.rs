@@ -587,7 +587,9 @@ pub struct Score {
 
 impl Score {
     pub fn measure_ticks(&self) -> i64 {
-        self.beats as i64 * self.divisions as i64 * 4 / self.beat_type as i64
+        let num = self.beats as i128 * self.divisions as i128 * 4;
+        let den = self.beat_type.max(1) as i128;
+        (num / den).clamp(1, i64::MAX as i128) as i64
     }
 
     /// Per-measure `[start_ticks, end_ticks)` windows respecting any
@@ -610,7 +612,9 @@ impl Score {
                 beats = t.beats;
                 beat_type = t.beat_type;
             }
-            let nominal = (beats as i64 * self.divisions as i64 * 4 / beat_type.max(1) as i64).max(1);
+            let nominal_128 =
+                (beats as i128 * self.divisions as i128 * 4 / beat_type.max(1) as i128).max(1);
+            let nominal = nominal_128.min(i64::MAX as i128) as i64;
             let pickup_beats = measure_attr(self, m)
                 .and_then(|a| a.full.as_deref())
                 .filter(|f| f.pickup)
@@ -627,9 +631,14 @@ impl Score {
                 Some(pb) if pb > 1e-6 => ((pb * self.divisions as f64).round() as i64).clamp(1, nominal),
                 _ => nominal,
             };
-            windows.push((cur, cur + mlen));
-            cur += nominal;
-            m += 1;
+            let end_w = (cur as i128 + mlen as i128).min(i64::MAX as i128) as i64;
+            windows.push((cur, end_w));
+            let next_cur = cur as i128 + nominal as i128;
+            if next_cur >= end as i128 || next_cur > i64::MAX as i128 {
+                break;
+            }
+            cur = next_cur as i64;
+            m = m.saturating_add(1);
         }
         windows
     }
@@ -945,16 +954,50 @@ pub fn score_pitched_count(score: &Score) -> usize {
 /// Approximations (`LossTable`): microtone rounding, duration quantisation,
 /// overlap clamping/drops, inserted gap rests.
 pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
-    if input.divisions == 0 {
-        return Err("divisions must be positive".to_string());
+    const MAX_DIVISIONS: u32 = 16_384;
+    const MAX_TIME_BEATS: u32 = 256;
+    if input.divisions == 0 || input.divisions > MAX_DIVISIONS {
+        return Err(format!(
+            "divisions {} out of range (must be in 1..={MAX_DIVISIONS})",
+            input.divisions
+        ));
     }
     let beats = input.time.map(|t| t.beats).unwrap_or(4);
     let beat_type = input.time.map(|t| t.beat_type).unwrap_or(4);
-    if beats == 0 || beat_type == 0 {
-        return Err("time beats and beat_type must be positive".to_string());
+    if beats == 0 || beats > MAX_TIME_BEATS || beat_type == 0 {
+        return Err(format!(
+            "time beats {beats} / beat_type {beat_type} out of range (beats must be in 1..={MAX_TIME_BEATS})"
+        ));
     }
     if !matches!(beat_type, 1 | 2 | 4 | 8 | 16 | 32) {
         return Err(format!("unsupported beat_type {beat_type}"));
+    }
+    let validate_attr_time = |t: TimeSig| -> Result<(), String> {
+        if t.beats == 0 || t.beats > MAX_TIME_BEATS {
+            return Err(format!(
+                "measure_attrs time beats {} out of range (must be in 1..={MAX_TIME_BEATS})",
+                t.beats
+            ));
+        }
+        if !matches!(t.beat_type, 1 | 2 | 4 | 8 | 16 | 32) {
+            return Err(format!(
+                "measure_attrs unsupported beat_type {}",
+                t.beat_type
+            ));
+        }
+        Ok(())
+    };
+    for ma in &input.measure_attrs {
+        if let Some(t) = ma.time {
+            validate_attr_time(t)?;
+        }
+    }
+    for p in &input.parts {
+        for ma in &p.measure_attrs {
+            if let Some(t) = ma.time {
+                validate_attr_time(t)?;
+            }
+        }
     }
 
     type RawPart<'a> = (
@@ -2636,22 +2679,24 @@ fn write_timed_event_xml(
         "hairpin" => write_hairpin_direction_xml_offset(out, &ev.value, staff_num, offset_ticks),
         "hairpin-num" => {
             if let Some((num, kind)) = ev.value.split_once(':') {
-                let wedge = match kind {
-                    "cresc" => "crescendo",
-                    "dim" => "diminuendo",
-                    _ => "stop",
-                };
-                let _ = write!(
-                    out,
-                    "      <direction placement=\"below\"><direction-type><wedge type=\"{wedge}\" number=\"{num}\"/></direction-type>"
-                );
-                if let Some(off) = offset_ticks.filter(|&o| o != 0) {
-                    let _ = write!(out, "<offset>{off}</offset>");
+                if let Some(n) = num.trim().parse::<u32>().ok().filter(|&n| n >= 1) {
+                    let wedge = match kind {
+                        "cresc" => "crescendo",
+                        "dim" => "diminuendo",
+                        _ => "stop",
+                    };
+                    let _ = write!(
+                        out,
+                        "      <direction placement=\"below\"><direction-type><wedge type=\"{wedge}\" number=\"{n}\"/></direction-type>"
+                    );
+                    if let Some(off) = offset_ticks.filter(|&o| o != 0) {
+                        let _ = write!(out, "<offset>{off}</offset>");
+                    }
+                    if let Some(st) = staff_num {
+                        let _ = write!(out, "<staff>{st}</staff>");
+                    }
+                    out.push_str("</direction>\n");
                 }
-                if let Some(st) = staff_num {
-                    let _ = write!(out, "<staff>{st}</staff>");
-                }
-                out.push_str("</direction>\n");
             }
         }
         "ottava" => write_ottava_direction_xml(out, &ev.value, staff_num, offset_ticks),
@@ -2892,7 +2937,9 @@ fn write_left_barline_xml(out: &mut String, barline_left: Option<&str>, volta: O
         out.push_str("<bar-style>heavy-light</bar-style>");
     }
     if let Some(v) = volta {
-        let _ = write!(out, "<ending number=\"{v}\" type=\"start\"/>");
+        out.push_str("<ending number=\"");
+        write_escaped_xml(out, v);
+        out.push_str("\" type=\"start\"/>");
     }
     if barline_left == Some("repeat-left") {
         out.push_str("<repeat direction=\"forward\"/>");
@@ -2922,7 +2969,13 @@ fn write_right_barline_xml(
         _ => {}
     }
     if let Some((num, etype)) = closing_volta {
-        let _ = write!(out, "<ending number=\"{num}\" type=\"{etype}\"/>");
+        let safe_type = match etype {
+            "stop" | "discontinue" | "start" => etype,
+            _ => "stop",
+        };
+        out.push_str("<ending number=\"");
+        write_escaped_xml(out, num);
+        let _ = write!(out, "\" type=\"{safe_type}\"/>");
     }
     match style {
         Some("repeat-left") => out.push_str("<repeat direction=\"forward\"/>"),
@@ -4048,6 +4101,64 @@ fn resolve_mscx_tuplet(
 /// `<Spanner type="Slur">`, `<Spanner type="HairPin">`, `<Dynamic>`,
 /// `<Articulation>`, `<Fermata>`, `<Lyrics>`, and `<BarLine>` /
 /// `<startRepeat/>` / `<endRepeat>`.
+fn write_mscx_instrument_change_xml(
+    out: &mut String,
+    part_name: &str,
+    inst_change_name: Option<&str>,
+    transpose: Option<(i32, i32)>,
+) {
+    let spec_opt = inst_change_name.and_then(instrument::match_instrument);
+    let inst_name = inst_change_name
+        .or_else(|| spec_opt.map(|s| s.canonical_name))
+        .unwrap_or(part_name);
+    let tr = transpose
+        .map(|t| resolve_transpose_components(Some(t), None).unwrap_or((0, 0, None, 0, 0)))
+        .or_else(|| {
+            spec_opt.and_then(|s| {
+                resolve_transpose_components(
+                    Some((s.transpose.diatonic, s.transpose.chromatic)),
+                    (s.transpose.octave_change != 0).then_some(s.transpose.octave_change),
+                )
+            })
+        });
+    out.push_str("          <InstrumentChange>\n");
+    out.push_str("            <Instrument>\n");
+    out.push_str("              <longName>");
+    write_escaped_xml(out, inst_name);
+    out.push_str("</longName>\n");
+    if let Some(s) = spec_opt {
+        out.push_str("              <shortName>");
+        write_escaped_xml(out, s.short_name);
+        out.push_str("</shortName>\n");
+        out.push_str("              <instrumentId>");
+        write_escaped_xml(out, s.musicxml_sound);
+        out.push_str("</instrumentId>\n");
+    }
+    if let Some((_, _, _, total_dia, total_chr)) = tr {
+        let _ = writeln!(
+            out,
+            "              <transposeDiatonic>{total_dia}</transposeDiatonic>"
+        );
+        let _ = writeln!(
+            out,
+            "              <transposeChromatic>{total_chr}</transposeChromatic>"
+        );
+    }
+    let prog0 = spec_opt
+        .filter(|s| !s.is_unpitched)
+        .map(|s| s.midi_program.saturating_sub(1).min(127))
+        .unwrap_or(0);
+    out.push_str("              <Channel>\n");
+    let _ = writeln!(out, "                <program value=\"{prog0}\"/>");
+    out.push_str("                <synti>Fluid</synti>\n");
+    out.push_str("                </Channel>\n");
+    out.push_str("              </Instrument>\n");
+    out.push_str("            <text>To ");
+    write_escaped_xml(out, inst_name);
+    out.push_str("</text>\n");
+    out.push_str("            </InstrumentChange>\n");
+}
+
 pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     let note_count: usize = score
         .parts
@@ -4497,69 +4608,15 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             .and_then(|a| a.full.as_deref())
                             .or_else(|| attrs.and_then(|a| a.full.as_deref()));
                         if let Some(mf) = m_full {
-                            if mf.inst_change
-                                && (mf.inst_change_name.is_some() || mf.transpose.is_some())
+                            if mf.transpose.is_some()
+                                || (mf.inst_change && mf.inst_change_name.is_some())
                             {
-                                let spec_opt = mf
-                                    .inst_change_name
-                                    .as_deref()
-                                    .and_then(instrument::match_instrument);
-                                let inst_name = mf
-                                    .inst_change_name
-                                    .as_deref()
-                                    .or_else(|| spec_opt.map(|s| s.canonical_name))
-                                    .unwrap_or(&part.name);
-                                let tr = mf
-                                    .transpose
-                                    .map(|t| {
-                                        resolve_transpose_components(Some(t), None)
-                                            .unwrap_or((0, 0, None, 0, 0))
-                                    })
-                                    .or_else(|| {
-                                        spec_opt.and_then(|s| {
-                                            resolve_transpose_components(
-                                                Some((s.transpose.diatonic, s.transpose.chromatic)),
-                                                (s.transpose.octave_change != 0)
-                                                    .then_some(s.transpose.octave_change),
-                                            )
-                                        })
-                                    });
-                                out.push_str("          <InstrumentChange>\n");
-                                out.push_str("            <Instrument>\n");
-                                out.push_str("              <longName>");
-                                write_escaped_xml(&mut out, inst_name);
-                                out.push_str("</longName>\n");
-                                if let Some(s) = spec_opt {
-                                    out.push_str("              <shortName>");
-                                    write_escaped_xml(&mut out, s.short_name);
-                                    out.push_str("</shortName>\n");
-                                    out.push_str("              <instrumentId>");
-                                    write_escaped_xml(&mut out, s.musicxml_sound);
-                                    out.push_str("</instrumentId>\n");
-                                }
-                                if let Some((_, _, _, total_dia, total_chr)) = tr {
-                                    let _ = writeln!(
-                                        out,
-                                        "              <transposeDiatonic>{total_dia}</transposeDiatonic>"
-                                    );
-                                    let _ = writeln!(
-                                        out,
-                                        "              <transposeChromatic>{total_chr}</transposeChromatic>"
-                                    );
-                                }
-                                let prog0 = spec_opt
-                                    .filter(|s| !s.is_unpitched)
-                                    .map(|s| s.midi_program.saturating_sub(1).min(127))
-                                    .unwrap_or(0);
-                                out.push_str("              <Channel>\n");
-                                let _ = writeln!(out, "                <program value=\"{prog0}\"/>");
-                                out.push_str("                <synti>Fluid</synti>\n");
-                                out.push_str("                </Channel>\n");
-                                out.push_str("              </Instrument>\n");
-                                out.push_str("            <text>To ");
-                                write_escaped_xml(&mut out, inst_name);
-                                out.push_str("</text>\n");
-                                out.push_str("            </InstrumentChange>\n");
+                                write_mscx_instrument_change_xml(
+                                    &mut out,
+                                    &part.name,
+                                    mf.inst_change_name.as_deref(),
+                                    mf.transpose,
+                                );
                             }
                         }
                     }
@@ -4688,28 +4745,56 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     }
                 }
 
-                // Collect measure-scoped harmony symbols for voice 0, sorted by tick offset.
+                // Collect measure-scoped harmony symbols and mid-bar instrument/transpose
+                // changes for voice 0, sorted by tick offset.
                 let mut m_harms: Vec<(i64, &str)> = Vec::new();
+                let mut m_inst_changes: Vec<(i64, Option<&str>, Option<(i32, i32)>)> = Vec::new();
                 if vi == 0 {
-                    if let Some(a) = attrs {
-                        for te in &a.timed_events {
-                            if matches!(te.kind.as_str(), "harm" | "harmony") {
-                                let tick = (te.onset_beats * score.divisions as f64).round() as i64;
-                                m_harms.push((tick, te.value.as_str()));
+                    fn push_ic<'a>(
+                        list: &mut Vec<(i64, Option<&'a str>, Option<(i32, i32)>)>,
+                        tick: i64,
+                        name: Option<&'a str>,
+                        tr: Option<(i32, i32)>,
+                    ) {
+                        if let Some(existing) = list.iter_mut().find(|(t, _, _)| *t == tick) {
+                            if existing.1.is_none() && name.is_some() {
+                                existing.1 = name;
                             }
+                            if tr.is_some() {
+                                existing.2 = tr;
+                            }
+                        } else {
+                            list.push((tick, name, tr));
                         }
                     }
-                    if let Some(a) = p_attrs {
+                    for a in attrs.into_iter().chain(p_attrs.into_iter()) {
                         for te in &a.timed_events {
-                            if matches!(te.kind.as_str(), "harm" | "harmony") {
-                                let tick = (te.onset_beats * score.divisions as f64).round() as i64;
-                                m_harms.push((tick, te.value.as_str()));
+                            let tick = (te.onset_beats * score.divisions as f64).round() as i64;
+                            match te.kind.as_str() {
+                                "harm" | "harmony" => m_harms.push((tick, te.value.as_str())),
+                                "inst-change" => {
+                                    let nm = (!te.value.is_empty() && te.value != "inst-change")
+                                        .then_some(te.value.as_str());
+                                    push_ic(&mut m_inst_changes, tick, nm, None);
+                                }
+                                "transpose" => {
+                                    if let Some((d, c)) = te.value.split_once(':') {
+                                        if let (Ok(dia), Ok(chr)) =
+                                            (d.trim().parse::<i32>(), c.trim().parse::<i32>())
+                                        {
+                                            push_ic(&mut m_inst_changes, tick, None, Some((dia, chr)));
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
                     m_harms.sort_by_key(|&(off, _)| off);
+                    m_inst_changes.sort_by_key(|&(off, _, _)| off);
                 }
                 let mut hi = 0usize;
+                let mut ici = 0usize;
 
                 // Track open <Tuplet> state: (actual, normal, written_acc, target_written).
                 let mut open_tuplet: Option<(u32, u32, i64, i64)> = None;
@@ -4719,6 +4804,11 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         while hi < m_harms.len() && m_harms[hi].0 <= item.off_ticks {
                             write_mscx_harmony_xml(&mut out, m_harms[hi].1);
                             hi += 1;
+                        }
+                        while ici < m_inst_changes.len() && m_inst_changes[ici].0 <= item.off_ticks {
+                            let (_, nm, tr) = m_inst_changes[ici];
+                            write_mscx_instrument_change_xml(&mut out, &part.name, nm, tr);
+                            ici += 1;
                         }
                     }
                     let is_measure_rest =

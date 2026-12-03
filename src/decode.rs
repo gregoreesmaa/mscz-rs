@@ -519,6 +519,12 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
     current_seg
 }
 
+/// True when `t` is any barline token (`bar`, `bar-double`, `bar-light-heavy`,
+/// `bar-repeat-left`, `bar-repeat-right`, etc.).
+fn is_barline_token(t: &str) -> bool {
+    t == "bar" || t.starts_with("bar-")
+}
+
 /// Closing-barline short style for a `bar-*` variant token.
 fn barline_right_of(t: &str) -> Option<&'static str> {
     match t {
@@ -1240,6 +1246,10 @@ fn decode_inner(
     let mut seg_timed: Vec<(u32, Option<usize>, usize, TimedEvent)> = Vec::new();
     let mut seg_inst_changes: Vec<(u32, Option<usize>, usize)> = Vec::new();
     let mut seg_transposes: Vec<(u32, Option<usize>, usize, (i32, i32))> = Vec::new();
+    let mut active_transposes: Vec<Option<(i32, i32)>> = leading_part_ext
+        .iter()
+        .map(|e| e.as_deref().and_then(|ext| ext.transpose))
+        .collect();
     let mut bar_rest_count: usize = 0;
     let stream_has_explicit_staff = toks[i..]
         .iter()
@@ -1759,6 +1769,17 @@ fn decode_inner(
                 let target_seg = resolve_target_seg(&toks, i + 3, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
                 let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+                let tr_staff = if stream_has_explicit_staff {
+                    cur_staff_idx
+                } else if leading_clefs.len() <= 1 {
+                    0
+                } else {
+                    target_seg.min(leading_clefs.len().saturating_sub(1))
+                };
+                if active_transposes.len() <= tr_staff {
+                    active_transposes.resize(tr_staff + 1, None);
+                }
+                active_transposes[tr_staff] = Some((dia, chr));
                 if onset_beats > 1e-6 {
                     let te = TimedEvent {
                         onset_beats,
@@ -1887,7 +1908,16 @@ fn decode_inner(
                     || tk.starts_with("<sys_lyr:")
                     || matches!(
                         tk,
-                        "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                        "<harm>"
+                            | "<tempo>"
+                            | "<dir>"
+                            | "<reh>"
+                            | "<fb>"
+                            | "<part_name>"
+                            | "<part>"
+                            | "<staff-def>"
+                            | "<group>"
+                            | "<staff>"
                     )
                 {
                     break;
@@ -1947,9 +1977,19 @@ fn decode_inner(
                     || tk == "<sys_lyr>"
                     || tk == "<sys_lyr"
                     || tk.starts_with("<sys_lyr:")
+                    || is_barline_token(tk)
                     || matches!(
                         tk,
-                        "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                        "<harm>"
+                            | "<tempo>"
+                            | "<dir>"
+                            | "<reh>"
+                            | "<fb>"
+                            | "<part_name>"
+                            | "<part>"
+                            | "<staff-def>"
+                            | "<group>"
+                            | "<staff>"
                     )
                 {
                     break;
@@ -2031,7 +2071,16 @@ fn decode_inner(
                     || tk.starts_with("<sys_lyr:")
                     || matches!(
                         tk,
-                        "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                        "<harm>"
+                            | "<tempo>"
+                            | "<dir>"
+                            | "<reh>"
+                            | "<fb>"
+                            | "<part_name>"
+                            | "<part>"
+                            | "<staff-def>"
+                            | "<group>"
+                            | "<staff>"
                     )
                 {
                     break;
@@ -2232,12 +2281,12 @@ fn decode_inner(
                         }
                     }
                     if let Some((dia, chr)) = tr_tok {
-                        let initial_tr = leading_part_ext
-                            .get(staff_slot)
-                            .and_then(|e| e.as_deref())
-                            .and_then(|e| e.transpose);
-                        if initial_tr != Some((dia, chr)) {
+                        if active_transposes.len() <= staff_slot {
+                            active_transposes.resize(staff_slot + 1, None);
+                        }
+                        if active_transposes[staff_slot] != Some((dia, chr)) {
                             seg_transposes.push((measure, Some(staff_slot), staff_slot, (dia, chr)));
+                            active_transposes[staff_slot] = Some((dia, chr));
                         }
                     }
                 }
@@ -4040,12 +4089,16 @@ fn decode_inner(
             a.clef_line = Some(line);
             a.clef_octave_change = oct;
         }
-        for (m, _est, s_idx, fifths) in seg_keys {
-            let st = staff_of(m, s_idx);
+        for (m, explicit_st, s_idx, fifths) in seg_keys {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
             attr_for(&mut part_measure_attrs[st], m + 1).key_fifths = Some(fifths);
         }
-        for (m, _est, s_idx, onset_beats, d) in seg_dyns {
-            let st = staff_of(m, s_idx);
+        for (m, explicit_st, s_idx, onset_beats, d) in seg_dyns {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
             let a = attr_for(&mut part_measure_attrs[st], m + 1);
             a.push_dynamic(&d);
             a.timed_events.push(TimedEvent {
@@ -4054,8 +4107,10 @@ fn decode_inner(
                 value: d,
             });
         }
-        for (m, _est, s_idx, onset_beats, h) in seg_hairpins {
-            let st = staff_of(m, s_idx);
+        for (m, explicit_st, s_idx, onset_beats, h) in seg_hairpins {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
             let a = attr_for(&mut part_measure_attrs[st], m + 1);
             a.push_hairpin(&h);
             a.timed_events.push(TimedEvent {
@@ -4064,21 +4119,27 @@ fn decode_inner(
                 value: h,
             });
         }
-        for (m, _est, s_idx, te) in seg_timed {
-            let st = staff_of(m, s_idx);
+        for (m, explicit_st, s_idx, te) in seg_timed {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
             attr_for(&mut part_measure_attrs[st], m + 1)
                 .timed_events
                 .push(te);
         }
-        for (m, _est, s_idx) in seg_inst_changes {
-            let st = staff_of(m, s_idx);
+        for (m, explicit_st, s_idx) in seg_inst_changes {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
             attr_for(&mut part_measure_attrs[st], m + 1)
                 .full
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
                 .inst_change = true;
         }
-        for (m, _est, s_idx, tr) in seg_transposes {
-            let st = staff_of(m, s_idx);
+        for (m, explicit_st, s_idx, tr) in seg_transposes {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
             attr_for(&mut part_measure_attrs[st], m + 1)
                 .full
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))

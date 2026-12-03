@@ -4,7 +4,8 @@ use std::io::{Cursor, Write};
 
 use mscz::{
     has_errors, is_empty_score_input, pack_mscz_bytes, parse_score, read_mscz, to_musicxml,
-    validate_mscz, validate_musicxml, NoteInput, PartInput, ScoreInput, MAX_MSCZ_ENTRY_BYTES,
+    validate_mscz, validate_musicxml, FullMeasureExt, MeasureAttr, NoteInput, PartInput,
+    ScoreInput, TimeSig, TimedEvent, MAX_MSCZ_ENTRY_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -546,6 +547,237 @@ fn instrument_k_ref_ignores_unmatched_parts() {
     let summary = mscz::instrument::resolve_score_instruments(&mut score, &[]);
     assert_eq!(summary.reference_key_fifths, None);
     assert_eq!(summary.matched_parts, 1);
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn r2_wasm_sys2_staff1_change_emits_full_header_run_without_leaking_to_staff0() {
+    // System 2 changes staff 1's clef, key, and transpose while staff 0 is unchanged.
+    let raw = "<bos> <schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <staff> voice-1 whole D 4 bar <sys> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-F-4 key-1 <transpose> -2 -3 voice-1 whole E 5 <staff> voice-1 whole F 3 bar-light-heavy <eos>";
+    let stitched = mscz::wasm::stitch_uni_bekern(raw);
+    let score_in = mscz::decode::decode_bekern_unmerged(&stitched).unwrap();
+    assert_eq!(score_in.parts.len(), 2);
+    // Staff 0 must NOT receive staff 1's clef-F-4, key-1, or transpose (-2, -3).
+    let p0_m2 = score_in.parts[0].measure_attrs.iter().find(|a| a.measure == 2);
+    assert_ne!(p0_m2.and_then(|a| a.clef_sign), Some('F'), "staff 1 clef leaked onto staff 0: {stitched}");
+    assert_ne!(p0_m2.and_then(|a| a.key_fifths), Some(-1), "staff 1 key leaked onto staff 0: {stitched}");
+    assert_ne!(
+        p0_m2.and_then(|a| a.full.as_deref()).and_then(|f| f.transpose),
+        Some((-2, -3)),
+        "staff 1 transpose leaked onto staff 0: {stitched}"
+    );
+    // Staff 1 MUST receive clef-F-4, key-1, and transpose (-2, -3) on measure 2.
+    let p1_m2 = score_in.parts[1]
+        .measure_attrs
+        .iter()
+        .find(|a| a.measure == 2)
+        .expect("staff 1 measure 2 attrs missing");
+    assert_eq!(p1_m2.clef_sign, Some('F'));
+    assert_eq!(p1_m2.key_fifths, Some(-1));
+    assert_eq!(p1_m2.full.as_deref().and_then(|f| f.transpose), Some((-2, -3)));
+}
+
+#[test]
+fn r2_stitch_pages_bekern_full_preserves_schema_and_per_staff_headers() {
+    let p1 = "<bos> <schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <staff> voice-1 whole D 4 bar <eos>";
+    let p2 = "<bos> <schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole E 5 <staff> voice-1 whole F 4 bar-light-heavy <eos>";
+    let stitched = mscz::bekern::stitch_pages_bekern(&[p1, p2]);
+    let parts: Vec<&str> = stitched.split(" <sys> ").collect();
+    assert_eq!(parts.len(), 2, "stitched: {stitched}");
+    assert!(
+        parts[1].starts_with("<schema:full> "),
+        "Page 2 must start with <schema:full>, never injected scalar key: {}",
+        parts[1]
+    );
+    assert!(parts[1].contains("key+0 time-4-4"), "Page 2 should carry time-4-4 on staff 0: {}", parts[1]);
+    assert!(parts[1].contains("key+2 <transpose> -1 -2"), "Page 2 should keep staff 1 key+2 and transpose: {}", parts[1]);
+    let score_in = mscz::decode::decode_bekern_unmerged(&stitched).unwrap();
+    assert_eq!(score_in.parts.len(), 2);
+}
+
+#[test]
+fn r2_decode_active_transposes_and_part_name_stop_guard() {
+    // Clarinet switches Bb (-1,-2) -> A (-2,-3) in m2, then System 2 (m3) returns to Bb (-1,-2)
+    // and System 3 (m4) repeats courtesy Bb (-1,-2) which should NOT re-emit a change.
+    // Also includes an unclosed body `<part_name> Flute <staff>` to verify the body stop-token guard.
+    let bekern = "<schema:full> <part> clef-G-2 key+0 time-4-4 <part> <part_name> Clarinet </text_span> clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <part_name> Flute <staff> voice-1 whole D 4 bar voice-1 whole E 5 <staff> <inst-change> <transpose> -2 -3 voice-1 whole F 4 bar <sys> clef-G-2 key+0 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole G 5 <staff> voice-1 whole A 4 bar <sys> clef-G-2 key+0 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <staff> voice-1 whole B 4 bar-light-heavy";
+    let score_in = mscz::decode::decode_bekern_unmerged(bekern).unwrap();
+    assert_eq!(score_in.parts.len(), 2);
+    // Body <part_name> unclosed before <staff> must stop at <staff> and not swallow staff 1's notes.
+    assert_eq!(score_in.parts[0].name, "Flute");
+    assert_eq!(score_in.parts[1].name, "Clarinet");
+    assert_eq!(score_in.parts[1].notes.len(), 4);
+    // m2: switch to A (-2, -3)
+    assert_eq!(
+        score_in.parts[1]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .and_then(|a| a.full.as_deref())
+            .and_then(|f| f.transpose),
+        Some((-2, -3))
+    );
+    // m3: return to Bb (-1, -2) MUST be emitted (not suppressed by leading_part_ext == (-1, -2))
+    assert_eq!(
+        score_in.parts[1]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 3)
+            .and_then(|a| a.full.as_deref())
+            .and_then(|f| f.transpose),
+        Some((-1, -2))
+    );
+    // m4: courtesy repeat of Bb (-1, -2) should NOT emit a redundant transpose change
+    assert_eq!(
+        score_in.parts[1]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 4)
+            .and_then(|a| a.full.as_deref())
+            .and_then(|f| f.transpose),
+        None
+    );
+}
+
+#[test]
+fn r2_parse_score_caps_xml_escaping_and_mscx_instrument_change() {
+    // Cap divisions > 16384 and beats > 256 and invalid measure_attrs.time
+    let mut bad_div = ScoreInput {
+        divisions: 20_000,
+        notes: vec![NoteInput::note("C4", 0.0, 4.0)],
+        ..Default::default()
+    };
+    assert!(parse_score(&bad_div).is_err());
+    bad_div.divisions = 480;
+    bad_div.time = Some(TimeSig { beats: 300, beat_type: 4 });
+    assert!(parse_score(&bad_div).is_err());
+    bad_div.time = Some(TimeSig { beats: 4, beat_type: 4 });
+    bad_div.measure_attrs.push(MeasureAttr {
+        measure: 1,
+        time: Some(TimeSig { beats: 4, beat_type: 7 }),
+        ..Default::default()
+    });
+    assert!(parse_score(&bad_div).is_err());
+
+    // Validate/escape hairpin-num & volta <ending number="..."> + standalone beat-0 & mid-bar <InstrumentChange> in to_mscx
+    let score_in = ScoreInput {
+        divisions: 480,
+        time: Some(TimeSig { beats: 4, beat_type: 4 }),
+        parts: vec![PartInput {
+            name: "Clarinet".to_string(),
+            notes: vec![
+                NoteInput::note("C4", 0.0, 2.0),
+                NoteInput::note("D4", 2.0, 2.0),
+                NoteInput::note("E4", 4.0, 4.0),
+            ],
+            measure_attrs: vec![
+                MeasureAttr {
+                    measure: 1,
+                    volta: Some("1\"<x>".to_string()),
+                    timed_events: vec![
+                        TimedEvent {
+                            onset_beats: 0.0,
+                            kind: "hairpin-num".to_string(),
+                            value: "1\"evil:cresc".to_string(),
+                        },
+                        TimedEvent {
+                            onset_beats: 0.0,
+                            kind: "hairpin-num".to_string(),
+                            value: "2:cresc".to_string(),
+                        },
+                        TimedEvent {
+                            onset_beats: 2.0,
+                            kind: "inst-change".to_string(),
+                            value: "Bass Clarinet".to_string(),
+                        },
+                        TimedEvent {
+                            onset_beats: 2.0,
+                            kind: "transpose".to_string(),
+                            value: "-8:-14".to_string(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                MeasureAttr {
+                    measure: 2,
+                    full: Some(Box::new(FullMeasureExt {
+                        transpose: Some((0, 0)),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (score, mut losses) = parse_score(&score_in).unwrap();
+    let xml = mscz::to_musicxml(&score, &mut losses);
+    assert!(!xml.contains("1\"evil"), "invalid hairpin-num must be rejected: {xml}");
+    assert!(xml.contains("number=\"2\""), "valid hairpin-num must be emitted: {xml}");
+    assert!(xml.contains("number=\"1&quot;&lt;x&gt;\""), "volta number must be XML-escaped: {xml}");
+    assert!(!has_errors(&validate_musicxml(&xml)));
+
+    let mscx = mscz::to_mscx(&score, &mut losses);
+    assert!(mscx.contains("<InstrumentChange>"), "to_mscx must emit <InstrumentChange>: {mscx}");
+    assert!(mscx.contains("<transposeChromatic>-14</transposeChromatic>"), "mid-bar transpose missing: {mscx}");
+    assert!(mscx.contains("<transposeChromatic>0</transposeChromatic>"), "standalone beat-0 transpose missing: {mscx}");
+
+    // Round-trip mid-bar <InstrumentChange> and C-instrument return swap (no transpose tags) through mscx_import
+    let mscx_c_return = r#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.20">
+  <Score>
+    <Part id="1">
+      <Staff id="1"><StaffType group="pitched"><numOfLines>5</numOfLines></StaffType></Staff>
+      <trackName>Clarinet</trackName>
+      <Instrument>
+        <longName>Clarinet</longName>
+        <transposeDiatonic>-1</transposeDiatonic>
+        <transposeChromatic>-2</transposeChromatic>
+      </Instrument>
+    </Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <Chord><durationType>half</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>
+          <InstrumentChange>
+            <Instrument><longName>Piccolo</longName><transposeDiatonic>7</transposeDiatonic><transposeChromatic>12</transposeChromatic></Instrument>
+            <text>To Piccolo</text>
+          </InstrumentChange>
+          <Chord><durationType>half</durationType><Note><pitch>62</pitch><tpc>16</tpc></Note></Chord>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <InstrumentChange>
+            <Instrument><longName>Flute</longName></Instrument>
+            <text>To Flute</text>
+          </InstrumentChange>
+          <Chord><durationType>whole</durationType><Note><pitch>64</pitch><tpc>18</tpc></Note></Chord>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>"#;
+    let imported = mscz::mscx_import::import_mscx(mscx_c_return).unwrap();
+    let m1 = imported.parts[0].measure_attrs.iter().find(|a| a.measure == 1).expect("m1 attrs");
+    assert!(
+        m1.timed_events.iter().any(|te| te.kind == "inst-change" && (te.onset_beats - 2.0).abs() < 1e-6),
+        "mid-bar <InstrumentChange> must emit TimedEvent: {:?}",
+        m1.timed_events
+    );
+    assert!(
+        m1.timed_events.iter().any(|te| te.kind == "transpose" && te.value == "7:12" && (te.onset_beats - 2.0).abs() < 1e-6),
+        "mid-bar <InstrumentChange> transpose TimedEvent missing: {:?}",
+        m1.timed_events
+    );
+    let m2 = imported.parts[0].measure_attrs.iter().find(|a| a.measure == 2).expect("m2 attrs");
+    assert_eq!(
+        m2.full.as_deref().and_then(|f| f.transpose),
+        Some((0, 0)),
+        "C-instrument return swap without transpose tags must default mf.transpose = Some((0, 0))"
+    );
 }
 
 // ---------------------------------------------------------------------------
