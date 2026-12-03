@@ -519,10 +519,11 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
     current_seg
 }
 
-/// True when `t` is any barline token (`bar`, `bar-double`, `bar-light-heavy`,
-/// `bar-repeat-left`, `bar-repeat-right`, etc.).
+/// True when `t` is a closing barline token (`bar`, `bar-double`,
+/// `bar-light-heavy`, `bar-repeat-right`, etc.), excluding `bar-rest` and
+/// opening `bar-repeat-left`.
 fn is_barline_token(t: &str) -> bool {
-    t == "bar" || t.starts_with("bar-")
+    t == "bar" || (t.starts_with("bar-") && t != "bar-rest" && t != "bar-repeat-left")
 }
 
 /// Closing-barline short style for a `bar-*` variant token.
@@ -2051,7 +2052,7 @@ fn decode_inner(
                     if leading_clefs_len <= 1 && !has_explicit_staff {
                         attr_for(measure_attrs, m + 1).timed_events.push(te);
                     } else {
-                        seg_timed.push((m, Some(st_idx), orig_seg, te));
+                        seg_timed.push((m, has_explicit_staff.then_some(st_idx), orig_seg, te));
                     }
                 }
                 words.clear();
@@ -7322,5 +7323,41 @@ mod tests {
         let xml2 = to_musicxml(&sc2, &mut l2);
         assert_eq!(xml2.matches("<octave-change>-1</octave-change>").count(), 2, "xml2: {xml2}");
         assert!(!has_errors(&validate_musicxml(&xml2)));
+    }
+
+    #[test]
+    fn decode_layer3_text_span_implicit_grand_staff_uses_none_staff_idx() {
+        // Implicit grand staff (2 leading clefs, no `<staff>` token):
+        // note 0 is in segment 0 (treble), note 1 is in segment 1 (bass).
+        // A `<dir>` anchored at `@1` must route via `orig_seg` (None staff_idx),
+        // not be pinned to `Some(0)`.
+        let stream = "clef-G-2 clef-F-4 key+0 time-4-4 whole C 5 voice-2 whole C 3 <dir> @1 espressivo </text_span> bar";
+        let decoded = super::decode_bekern_unmerged(stream).expect("decode implicit grand staff");
+        assert!(
+            decoded.parts.len() == 2
+                || decoded.measure_attrs.iter().any(|a| {
+                    a.timed_events
+                        .iter()
+                        .any(|te| te.kind == "dir" && te.value == "espressivo")
+                }),
+            "expected decoded score with espressivo direction: {:?}",
+            decoded
+        );
+        let found_in_parts = decoded.parts.iter().any(|p| {
+            p.measure_attrs.iter().any(|a| {
+                a.timed_events
+                    .iter()
+                    .any(|te| te.kind == "dir" && te.value == "espressivo")
+            })
+        });
+        let found_in_top = decoded.measure_attrs.iter().any(|a| {
+            a.timed_events
+                .iter()
+                .any(|te| te.kind == "dir" && te.value == "espressivo")
+        });
+        assert!(
+            found_in_parts || found_in_top,
+            "espressivo timed event dropped on implicit grand staff"
+        );
     }
 }

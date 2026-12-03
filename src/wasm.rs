@@ -28,9 +28,14 @@ thread_local! {
     static LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+fn is_key_token(tok: &str) -> bool {
+    tok.strip_prefix("key")
+        .is_some_and(|r| r.parse::<i32>().is_ok())
+}
+
 fn is_header_start(tok: &str) -> bool {
     tok.starts_with("clef-")
-        || tok.starts_with("key")
+        || is_key_token(tok)
         || tok.starts_with("time-")
         || matches!(
             tok,
@@ -46,7 +51,29 @@ fn is_header_start(tok: &str) -> bool {
 }
 
 fn is_bar_token(tok: &str) -> bool {
-    tok == "bar" || tok.starts_with("bar-")
+    tok == "bar" || (tok.starts_with("bar-") && tok != "bar-rest" && tok != "bar-repeat-left")
+}
+
+fn is_text_span_start(tok: &str) -> bool {
+    tok == "<sys_lyr>"
+        || tok == "<sys_lyr"
+        || tok.starts_with("<sys_lyr:")
+        || matches!(
+            tok,
+            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+        )
+}
+
+fn is_text_span_stop(tok: &str) -> bool {
+    tok == "<sys>"
+        || tok == "<eos>"
+        || tok == "<staff>"
+        || tok == "<group>"
+        || tok == "<part>"
+        || tok == "<staff-def>"
+        || tok == "<transpose>"
+        || is_text_span_start(tok)
+        || is_bar_token(tok)
 }
 
 /// Stitch a UniOMR full-page `bekern+` token stream (which may contain `<sys>`
@@ -167,7 +194,7 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                     active_transposes.push(None);
                     out.push(tok);
                     idx += 1;
-                } else if tok.starts_with("key") {
+                } else if is_key_token(tok) {
                     if let Some(slot) = active_keys.last_mut() {
                         *slot = Some(tok);
                     } else {
@@ -253,7 +280,7 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                 } else if tok.starts_with("clef-") {
                     sys_staves.push((Some(tok), None, None));
                     idx += 1;
-                } else if tok.starts_with("key") {
+                } else if is_key_token(tok) {
                     if let Some(last) = sys_staves.last_mut() {
                         last.1 = Some(tok);
                     } else {
@@ -359,6 +386,24 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
         let mut body_staff = 0usize;
         while idx < sys.len() {
             let tok = sys[idx];
+            if is_text_span_start(tok) {
+                out.push(tok);
+                idx += 1;
+                while idx < sys.len() {
+                    let ptk = sys[idx];
+                    if ptk == "</text_span>" {
+                        out.push(ptk);
+                        idx += 1;
+                        break;
+                    }
+                    if is_text_span_stop(ptk) {
+                        break;
+                    }
+                    out.push(ptk);
+                    idx += 1;
+                }
+                continue;
+            }
             if is_bar_token(tok) {
                 body_staff = 0;
             } else if tok == "<staff>" {
@@ -374,7 +419,7 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                 if active_transposes.len() < active_clefs.len() {
                     active_transposes.resize(active_clefs.len(), None);
                 }
-            } else if tok.starts_with("key") {
+            } else if is_key_token(tok) {
                 if body_staff >= active_keys.len() {
                     active_keys.resize(body_staff + 1, None);
                 }
@@ -946,5 +991,55 @@ mod tests {
         assert_eq!(crate::read_mscz(&mscz_f).unwrap().mscx, contents.mscx);
         assert!(xml_f.contains("<work-title>Abstained</work-title>"));
         assert!(validate_bekern_syntax_str(bekern).is_ok());
+    }
+
+    #[test]
+    fn wasm_stitch_bar_rest_repeat_left_and_text_span_guards() {
+        // 1. bar-rest and bar-repeat-left are not closing barlines:
+        //    - system ending in bar-rest gets a `bar` inserted before next system
+        //    - bar-rest on staff 1 does not reset body_staff to 0
+        let raw_bar = "clef-G-2 key+0 time-4-4 clef-F-4 key+0 voice-1 whole C 5 <staff> bar-rest clef-G-2 <sys> clef-G-2 key+0 clef-G-2 key+0 voice-1 whole D 5 <staff> voice-1 whole E 4 bar-light-heavy";
+        let stitched_bar = stitch_uni_bekern(raw_bar);
+        assert!(
+            stitched_bar.contains("bar-rest clef-G-2 bar "),
+            "expected bar inserted after system not ending in closing barline: {stitched_bar}"
+        );
+        // Staff 1 changed to clef-G-2 in system 1, so system 2's courtesy clef-G-2 clef-G-2 is deduplicated.
+        assert_eq!(
+            stitched_bar.matches("clef-G-2").count(),
+            2,
+            "staff 1 clef change after bar-rest should be tracked on staff 1: {stitched_bar}"
+        );
+
+        let raw_rep = "clef-G-2 key+0 time-4-4 bar-repeat-left <sys> clef-G-2 key+0 whole C 4 bar-light-heavy";
+        let stitched_rep = stitch_uni_bekern(raw_rep);
+        assert!(
+            stitched_rep.contains("bar-repeat-left bar "),
+            "bar-repeat-left must not suppress inter-system bar: {stitched_rep}"
+        );
+
+        // 2. Layer-3 text spans with words like `keyboard`, `key+5`, `clef-F-4`, `time-3-4`
+        //    are emitted verbatim and do not corrupt active header tracking.
+        let raw_txt = "clef-G-2 key+0 time-4-4 whole C 4 <dir> key+5 clef-F-4 time-3-4 </text_span> <sys_lyr> @0 keyboard </text_span> bar <sys> clef-G-2 key+0 time-4-4 whole D 4 bar-light-heavy";
+        let stitched_txt = stitch_uni_bekern(raw_txt);
+        assert!(
+            stitched_txt.contains("<dir> key+5 clef-F-4 time-3-4 </text_span>"),
+            "text span must be emitted verbatim: {stitched_txt}"
+        );
+        assert!(
+            stitched_txt.contains("<sys_lyr> @0 keyboard </text_span>"),
+            "lyric span must be emitted verbatim: {stitched_txt}"
+        );
+        // System 2's courtesy header (clef-G-2 key+0 time-4-4) must still be deduplicated.
+        assert_eq!(
+            stitched_txt.matches("key+0").count(),
+            1,
+            "text span corrupted active_keys: {stitched_txt}"
+        );
+        assert_eq!(
+            stitched_txt.matches("time-4-4").count(),
+            1,
+            "text span corrupted active_time: {stitched_txt}"
+        );
     }
 }

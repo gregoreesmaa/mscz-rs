@@ -5076,6 +5076,11 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         write_mscx_harmony_xml(&mut out, m_harms[hi].1);
                         hi += 1;
                     }
+                    while ici < m_inst_changes.len() {
+                        let (_, nm, tr) = m_inst_changes[ici];
+                        write_mscx_instrument_change_xml(&mut out, &part.name, nm, tr);
+                        ici += 1;
+                    }
                     if let Some(stops) = hp_stop_end.get(&m) {
                         for &(dm, df) in stops {
                             out.push_str("          <Spanner type=\"HairPin\">\n");
@@ -6888,5 +6893,50 @@ mod tests {
         // 10. Validate MusicXML has zero errors.
         let issues = validate_musicxml(&xml);
         assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+    }
+
+    #[test]
+    fn mscx_flushes_trailing_instrument_change_after_last_item() {
+        let input = ScoreInput {
+            title: Some("Trailing Inst Change".to_string()),
+            divisions: 4,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            key_fifths: 0,
+            notes: vec![NoteInput {
+                pitch: Some("C4".to_string()),
+                onset: 0.0,
+                dur: 4.0,
+                voice: 1,
+                ..Default::default()
+            }],
+            measure_attrs: vec![MeasureAttr {
+                measure: 1,
+                timed_events: vec![
+                    TimedEvent {
+                        onset_beats: 3.0,
+                        kind: "inst-change".to_string(),
+                        value: "Piccolo".to_string(),
+                    },
+                    TimedEvent {
+                        onset_beats: 3.0,
+                        kind: "transpose".to_string(),
+                        value: "7:12".to_string(),
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (score, _) = parse_score(&input).expect("parse trailing inst-change score");
+        let mut losses = LossTable::default();
+        let mscx = to_mscx(&score, &mut losses);
+        assert!(
+            mscx.contains("<InstrumentChange>"),
+            "trailing <InstrumentChange> was dropped:\n{mscx}"
+        );
+        assert!(
+            mscx.contains("<transposeChromatic>12</transposeChromatic>"),
+            "trailing transpose on InstrumentChange was dropped:\n{mscx}"
+        );
     }
 }

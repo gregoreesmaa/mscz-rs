@@ -107,9 +107,14 @@ fn clef_token(sign: char, line: u32, octave_change: Option<i32>) -> String {
     }
 }
 
+fn is_key_tok(tok: &str) -> bool {
+    tok.strip_prefix("key")
+        .is_some_and(|r| r.parse::<i32>().is_ok())
+}
+
 fn is_header_tok(tok: &str) -> bool {
     tok.starts_with("clef-")
-        || tok.starts_with("key")
+        || is_key_tok(tok)
         || tok.starts_with("time-")
         || matches!(
             tok,
@@ -125,7 +130,29 @@ fn is_header_tok(tok: &str) -> bool {
 }
 
 fn is_barline_tok(tok: &str) -> bool {
-    tok == "bar" || tok.starts_with("bar-")
+    tok == "bar" || (tok.starts_with("bar-") && tok != "bar-rest" && tok != "bar-repeat-left")
+}
+
+fn is_text_span_start(tok: &str) -> bool {
+    tok == "<sys_lyr>"
+        || tok == "<sys_lyr"
+        || tok.starts_with("<sys_lyr:")
+        || matches!(
+            tok,
+            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+        )
+}
+
+fn is_text_span_stop(tok: &str) -> bool {
+    tok == "<sys>"
+        || tok == "<eos>"
+        || tok == "<staff>"
+        || tok == "<group>"
+        || tok == "<part>"
+        || tok == "<staff-def>"
+        || tok == "<transpose>"
+        || is_text_span_start(tok)
+        || is_barline_tok(tok)
 }
 
 /// Stitch consecutive pages of `bekern+` / `bekern-full` into a single `<sys>`-joined stream.
@@ -225,7 +252,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 page_keys.push(None);
                 page_transposes.push(None);
                 hdr_end += 1;
-            } else if t.starts_with("key") {
+            } else if is_key_tok(t) {
                 if let Some(slot) = page_keys.last_mut() {
                     *slot = Some(t);
                 } else {
@@ -401,7 +428,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         st_has_tr = false;
                         page_out.push(t);
                         hi += 1;
-                    } else if t.starts_with("key") {
+                    } else if is_key_tok(t) {
                         st_has_key = true;
                         page_out.push(t);
                         hi += 1;
@@ -509,7 +536,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                     }
                     hdr_clef_pos += 1;
                     idx += 1;
-                } else if tok.starts_with("key") {
+                } else if is_key_tok(tok) {
                     let st = hdr_clef_pos.saturating_sub(1);
                     if active_keys.len() <= st {
                         active_keys.resize(st + 1, None);
@@ -539,6 +566,21 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 continue;
             }
             in_sys_header = false;
+            if is_text_span_start(tok) {
+                idx += 1;
+                while idx < page_out.len() {
+                    let ptk = page_out[idx];
+                    if ptk == "</text_span>" {
+                        idx += 1;
+                        break;
+                    }
+                    if is_text_span_stop(ptk) {
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
             if is_barline_tok(tok) {
                 body_staff = 0;
             } else if tok == "<staff>" {
@@ -554,7 +596,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 if active_transposes.len() < active_clefs.len() {
                     active_transposes.resize(active_clefs.len(), None);
                 }
-            } else if tok.starts_with("key") {
+            } else if is_key_tok(tok) {
                 if body_staff >= active_keys.len() {
                     active_keys.resize(body_staff + 1, None);
                 }
@@ -4684,5 +4726,32 @@ mod tests {
         let tr_pos = joined.find("<transpose> -1 -2").expect("expected <transpose> -1 -2");
         assert!(inst_pos > staff_pos, "inst-change leaked to staff 1: {joined}");
         assert!(tr_pos > staff_pos, "transpose leaked to staff 1: {joined}");
+    }
+
+    #[test]
+    fn stitch_pages_ignores_bar_rest_repeat_left_and_text_span_headers() {
+        // Page 1 has bar-rest on staff 1 followed by clef-G-2, plus Layer-3 text spans
+        // containing `key+5`, `clef-F-4`, `time-3-4`, and `keyboard`.
+        let p1 = "clef-G-2 key+0 time-4-4 clef-F-4 key+0 voice-1 whole C 5 <staff> bar-rest clef-G-2 <dir> key+5 clef-F-4 time-3-4 </text_span> <sys_lyr> @0 keyboard </text_span> bar";
+        // Page 2 omits key and time; it must inherit key+0 (not key+5 / keyboard) and time-4-4 (not time-3-4),
+        // and staff 1 must carry clef-G-2 (not clef-F-4).
+        let p2 = "clef-G-2 clef-G-2 voice-1 whole D 5 <staff> voice-1 whole E 4 bar-light-heavy";
+        let stitched = super::stitch_pages_bekern(&[p1, p2]);
+        let parts: Vec<&str> = stitched.split("<sys>").collect();
+        assert_eq!(parts.len(), 2, "stitched: {stitched}");
+        let p2_out = parts[1].trim();
+        assert!(
+            p2_out.contains("time-4-4") && !p2_out.contains("time-3-4"),
+            "page 2 inherited corrupted time: {p2_out}"
+        );
+        assert!(
+            !p2_out.contains("key+5") && !p2_out.contains("keyboard"),
+            "page 2 inherited corrupted key: {p2_out}"
+        );
+        assert_eq!(
+            p2_out.matches("key+0").count(),
+            2,
+            "page 2 should inherit key+0 on both staves: {p2_out}"
+        );
     }
 }
