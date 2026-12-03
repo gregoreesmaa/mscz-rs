@@ -340,6 +340,215 @@ fn microtone_flat_spelling_preserved_in_parse_and_musicxml() {
 }
 
 // ---------------------------------------------------------------------------
+// 6. R1 hardening regressions (voice/tuplet bounds, XML escaping, grand-staff
+//    transpose, mixed-subdivision tuplet, mscx_import, instrument k_ref,
+//    post-sys <group>/<transpose>, staff-scoped skipped_* maps)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn voice_and_tuplet_bounds_prevent_oom_and_overflow() {
+    let huge_voice = "clef-G-2 key+0 time-4-4 voice-1000000000 quarter C 4 bar";
+    assert!(mscz::decode::decode_bekern_unmerged(huge_voice).is_err());
+    let (decoded, warnings) = mscz::decode::decode_bekern_unmerged_lenient(huge_voice).unwrap();
+    assert!(warnings.skipped_tokens >= 1);
+    let total_notes: usize = decoded.notes.len() + decoded.parts.iter().map(|p| p.notes.len()).sum::<usize>();
+    assert_eq!(total_notes, 1);
+
+    let over_cap_voice = "clef-G-2 key+0 time-4-4 voice-65 quarter C 4 bar";
+    assert!(mscz::decode::decode_bekern_unmerged(over_cap_voice).is_err());
+
+    for bad_tup in [
+        "clef-G-2 key+0 time-4-4 tuplet-start-999999999-1 quarter C 4 tuplet-stop bar",
+        "clef-G-2 key+0 time-4-4 tup-open-200:1 quarter C 4 tup-close bar",
+        "clef-G-2 key+0 time-4-4 tup-open 200 1 quarter C 4 tup-close bar",
+    ] {
+        assert!(
+            mscz::decode::decode_bekern_unmerged(bad_tup).is_err(),
+            "expected strict error for {bad_tup}"
+        );
+        let (_, w) = mscz::decode::decode_bekern_unmerged_lenient(bad_tup).unwrap();
+        assert!(w.skipped_tokens >= 1);
+    }
+}
+
+#[test]
+fn post_sys_multistaff_header_handles_group_and_transpose() {
+    let stream = "<schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <staff> voice-1 whole D 4 bar <sys> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole E 5 <staff> voice-1 whole F 4 bar";
+    let decoded = mscz::decode::decode_bekern_unmerged(stream).expect("post-sys group+transpose");
+    assert_eq!(decoded.parts.len(), 2);
+    assert_eq!(
+        decoded.parts[1]
+            .full
+            .as_deref()
+            .and_then(|f| f.transpose),
+        Some((-1, -2))
+    );
+    // Courtesy repeat of opening transpose on system 2 should not create a spurious mid-piece change.
+    assert!(
+        decoded.parts[1]
+            .measure_attrs
+            .iter()
+            .all(|a| a.full.as_deref().and_then(|f| f.transpose).is_none())
+    );
+}
+
+#[test]
+fn musicxml_escapes_dynamic_allowlist_and_note_metadata_and_grand_staff_transpose() {
+    let mut n = NoteInput::note("C4", 0.0, 4.0);
+    n.full = Some(Box::new(mscz::FullNoteExt {
+        stem: Some("up<x>".into()),
+        notehead: Some("diamond&1".into()),
+        beam: Some("begin\"1".into()),
+        lyrics: vec![(1, Some("single<y>".into()), "la&ti".into(), false)],
+        ..Default::default()
+    }));
+    let input = ScoreInput {
+        parts: vec![
+            PartInput {
+                name: "RH".into(),
+                clef_sign: Some('G'),
+                clef_line: Some(2),
+                full: Some(Box::new(mscz::FullPartExt {
+                    group_symbol: Some("brace<g>".into()),
+                    ..Default::default()
+                })),
+                measure_attrs: vec![
+                    mscz::MeasureAttr {
+                        measure: 1,
+                        dynamic: Some("fz<bad>&".into()),
+                        ..Default::default()
+                    },
+                    mscz::MeasureAttr {
+                        measure: 2,
+                        full: Some(Box::new(mscz::FullMeasureExt {
+                            transpose: Some((-1, -2)),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ],
+                notes: vec![n, NoteInput::note("D4", 4.0, 4.0)],
+                ..Default::default()
+            },
+            PartInput {
+                name: "LH".into(),
+                clef_sign: Some('F'),
+                clef_line: Some(4),
+                notes: vec![
+                    NoteInput::note("C3", 0.0, 4.0),
+                    NoteInput::note("G2", 4.0, 4.0),
+                ],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (score, mut losses) = parse_score(&input).unwrap();
+    let xml = to_musicxml(&score, &mut losses);
+    assert!(xml.contains("<other-dynamics>fz&lt;bad&gt;&amp;</other-dynamics>"));
+    assert!(xml.contains("<stem>up&lt;x&gt;</stem>"));
+    assert!(xml.contains("<notehead>diamond&amp;1</notehead>"));
+    assert!(xml.contains("<beam number=\"1\">begin&quot;1</beam>"));
+    assert!(xml.contains("<syllabic>single&lt;y&gt;</syllabic>"));
+    assert!(xml.contains("<group-symbol>brace&lt;g&gt;</group-symbol>"));
+    assert!(
+        xml.contains("<transpose><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose>"),
+        "grand-staff measure 2 must emit mid-piece transpose: {xml}"
+    );
+}
+
+#[test]
+fn mscx_mixed_subdivision_tuplet_uses_true_unit_base() {
+    // 3:2 eighth-triplet containing [quarter, 16th, 16th] = 3 eighths written -> 1 beat performed.
+    let mut n1 = NoteInput::note("C4", 0.0, 2.0 / 3.0);
+    n1.tuplet = Some((3, 2));
+    let mut n2 = NoteInput::note("D4", 2.0 / 3.0, 1.0 / 6.0);
+    n2.tuplet = Some((3, 2));
+    let mut n3 = NoteInput::note("E4", 5.0 / 6.0, 1.0 / 6.0);
+    n3.tuplet = Some((3, 2));
+    let n4 = NoteInput::note("F4", 1.0, 3.0);
+    let input = ScoreInput {
+        notes: vec![n1, n2, n3, n4],
+        ..Default::default()
+    };
+    let (score, mut losses) = parse_score(&input).unwrap();
+    let mscx = mscz::to_mscx(&score, &mut losses);
+    assert_eq!(mscx.matches("<Tuplet>").count(), 1, "expected 1 Tuplet:\n{mscx}");
+    assert_eq!(mscx.matches("<endTuplet/>").count(), 1);
+    assert!(mscx.contains("<baseNote>eighth</baseNote>"), "mscx:\n{mscx}");
+}
+
+#[test]
+fn mscx_import_clamps_dots_combines_nested_tuplets_and_parses_instrument_change() {
+    let mscx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.20">
+  <Score>
+    <Division>480</Division>
+    <Part id="1">
+      <Staff><StaffType group="pitched"><name>stdNormal</name></StaffType></Staff>
+      <Instrument><longName>Flute</longName></Instrument>
+    </Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <InstrumentChange>
+            <Instrument>
+              <longName>Clarinet in Bb</longName>
+              <transposeDiatonic>-1</transposeDiatonic>
+              <transposeChromatic>-2</transposeChromatic>
+            </Instrument>
+            <text>To Clarinet in Bb</text>
+          </InstrumentChange>
+          <Tuplet><normalNotes>2</normalNotes><actualNotes>3</actualNotes><baseNote>eighth</baseNote></Tuplet>
+          <Tuplet><normalNotes>2</normalNotes><actualNotes>3</actualNotes><baseNote>16th</baseNote></Tuplet>
+          <Chord><dots>99</dots><durationType>eighth</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>
+          <endTuplet/>
+          <endTuplet/>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>"#;
+    let imported = mscz::mscx_import::import_mscx(mscx).expect("import mscx");
+    let part = &imported.parts[0];
+    assert_eq!(part.notes.len(), 1);
+    assert!(part.notes[0].dur.is_finite() && part.notes[0].dur > 0.0);
+    assert_eq!(part.notes[0].tuplet, Some((9, 4)));
+    let mf = part.measure_attrs[0]
+        .full
+        .as_deref()
+        .expect("FullMeasureExt for InstrumentChange");
+    assert!(mf.inst_change);
+    assert_eq!(mf.inst_change_name.as_deref(), Some("Clarinet in Bb"));
+    assert_eq!(mf.transpose, Some((-1, -2)));
+}
+
+#[test]
+fn instrument_k_ref_ignores_unmatched_parts() {
+    let mut score = ScoreInput {
+        parts: vec![
+            PartInput {
+                name: "ZzzUnknownPart99".into(),
+                key_fifths: Some(3),
+                notes: vec![NoteInput::note("A4", 0.0, 4.0)],
+                ..Default::default()
+            },
+            PartInput {
+                name: "Clarinet in Bb".into(),
+                key_fifths: Some(2),
+                notes: vec![NoteInput::note("D4", 0.0, 4.0)],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let summary = mscz::instrument::resolve_score_instruments(&mut score, &[]);
+    assert_eq!(summary.reference_key_fifths, None);
+    assert_eq!(summary.matched_parts, 1);
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 

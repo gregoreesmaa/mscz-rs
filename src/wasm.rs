@@ -19,7 +19,8 @@ use std::slice;
 use crate::{
     decode,
     instrument::{apply_part_names, resolve_score_instruments},
-    is_empty_score_input, pack_mscz, parse_score, to_empty_musicxml, to_mscx, to_musicxml,
+    is_empty_score_input, pack_mscz, pack_mscz_for_title, parse_score, to_empty_mscx,
+    to_empty_musicxml, to_mscx, to_musicxml,
 };
 
 thread_local! {
@@ -27,8 +28,21 @@ thread_local! {
     static LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn is_header_token(tok: &str) -> bool {
-    tok.starts_with("clef-") || tok.starts_with("key") || tok.starts_with("time-")
+fn is_header_start(tok: &str) -> bool {
+    tok.starts_with("clef-")
+        || tok.starts_with("key")
+        || tok.starts_with("time-")
+        || matches!(
+            tok,
+            "<schema:full>"
+                | "<schema:v1>"
+                | "<schema:v2a>"
+                | "<group>"
+                | "<part>"
+                | "<part_name>"
+                | "<staff-def>"
+                | "<transpose>"
+        )
 }
 
 fn is_bar_token(tok: &str) -> bool {
@@ -41,8 +55,10 @@ fn is_bar_token(tok: &str) -> bool {
 ///
 /// - Drops `<bos>`, `<eos>`, `<pad>`.
 /// - Splits on `<sys>` into per-system chunks.
-/// - Deduplicates unchanged leading courtesy headers (`clef-*`, `key*`, `time-*`)
-///   on subsequent systems while preserving genuine mid-page changes.
+/// - Deduplicates unchanged leading courtesy headers (`clef-*`, per-staff `key*`,
+///   `time-*`, `<transpose>`) and structural headers (`<group>`, `<part>`,
+///   `<part_name> ... </text_span>`, `<staff-def>`) on subsequent systems while
+///   preserving genuine mid-page changes.
 /// - Inserts a `bar` separator between adjacent systems if the preceding system
 ///   did not end with a barline token.
 pub fn stitch_uni_bekern(raw: &str) -> String {
@@ -74,74 +90,242 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
 
     let mut out: Vec<&str> = Vec::new();
     let mut active_clefs: Vec<&str> = Vec::new();
-    let mut active_key: Option<&str> = None;
+    let mut active_keys: Vec<Option<&str>> = Vec::new();
+    let mut active_transposes: Vec<Option<(&str, &str)>> = Vec::new();
     let mut active_time: Option<&str> = None;
 
     for (sys_idx, sys) in systems.iter().enumerate() {
         let mut idx = 0usize;
         if sys_idx == 0 {
-            while idx < sys.len() && is_header_token(sys[idx]) {
+            while idx < sys.len() && is_header_start(sys[idx]) {
                 let tok = sys[idx];
-                if tok.starts_with("clef-") {
+                if matches!(tok, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
+                    out.push(tok);
+                    idx += 1;
+                } else if tok == "<group>" {
+                    out.push(tok);
+                    idx += 1;
+                    if let Some(&sym) = sys
+                        .get(idx)
+                        .filter(|&&s| matches!(s, "brace" | "bracket" | "barline"))
+                    {
+                        out.push(sym);
+                        idx += 1;
+                    }
+                } else if tok == "<part>" {
+                    out.push(tok);
+                    idx += 1;
+                } else if tok == "<part_name>" {
+                    out.push(tok);
+                    idx += 1;
+                    while idx < sys.len() {
+                        let ptk = sys[idx];
+                        if ptk == "</text_span>" {
+                            out.push(ptk);
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(
+                            ptk,
+                            "<group>" | "<part>" | "<staff-def>" | "<transpose>"
+                        ) || ptk.starts_with("clef-")
+                        {
+                            break;
+                        }
+                        out.push(ptk);
+                        idx += 1;
+                    }
+                } else if tok == "<staff-def>" {
+                    out.push(tok);
+                    idx += 1;
+                    if let Some(&ln) = sys.get(idx).filter(|s| {
+                        s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
+                    }) {
+                        out.push(ln);
+                        idx += 1;
+                    }
+                } else if tok == "<transpose>" {
+                    out.push(tok);
+                    if let (Some(&dia), Some(&chr)) = (
+                        sys.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
+                        sys.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
+                    ) {
+                        out.push(dia);
+                        out.push(chr);
+                        if let Some(slot) = active_transposes.last_mut() {
+                            *slot = Some((dia, chr));
+                        } else {
+                            active_transposes.push(Some((dia, chr)));
+                        }
+                        idx += 3;
+                    } else {
+                        idx += 1;
+                    }
+                } else if tok.starts_with("clef-") {
                     active_clefs.push(tok);
+                    active_keys.push(None);
+                    active_transposes.push(None);
+                    out.push(tok);
+                    idx += 1;
                 } else if tok.starts_with("key") {
-                    active_key = Some(tok);
+                    if let Some(slot) = active_keys.last_mut() {
+                        *slot = Some(tok);
+                    } else {
+                        active_keys.push(Some(tok));
+                    }
+                    out.push(tok);
+                    idx += 1;
                 } else if tok.starts_with("time-") {
                     active_time = Some(tok);
+                    out.push(tok);
+                    idx += 1;
+                } else {
+                    break;
                 }
-                out.push(tok);
-                idx += 1;
             }
         } else {
             if out.last().is_some_and(|t| !is_bar_token(t)) {
                 out.push("bar");
             }
             // Strip unchanged courtesy headers at the start of system 2+,
-            // supporting multi-staff clef sequences while still emitting
-            // genuine mid-page clef/key/time changes.
+            // supporting multi-staff clef/key/transpose sequences and
+            // `bekern-full` structural headers while still emitting genuine
+            // mid-page clef/key/time/transpose changes.
             let mut clef_pos = 0usize;
-            while idx < sys.len() && is_header_token(sys[idx]) {
+            while idx < sys.len() && is_header_start(sys[idx]) {
                 let tok = sys[idx];
-                let unchanged = if tok.starts_with("clef-") {
+                if matches!(tok, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
+                    idx += 1;
+                } else if tok == "<group>" {
+                    idx += 1;
+                    if sys
+                        .get(idx)
+                        .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
+                    {
+                        idx += 1;
+                    }
+                } else if tok == "<part>" {
+                    idx += 1;
+                } else if tok == "<part_name>" {
+                    idx += 1;
+                    while idx < sys.len() {
+                        let ptk = sys[idx];
+                        if ptk == "</text_span>" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(
+                            ptk,
+                            "<group>" | "<part>" | "<staff-def>" | "<transpose>"
+                        ) || ptk.starts_with("clef-")
+                        {
+                            break;
+                        }
+                        idx += 1;
+                    }
+                } else if tok == "<staff-def>" {
+                    idx += 1;
+                    if sys.get(idx).is_some_and(|s| {
+                        s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
+                    }) {
+                        idx += 1;
+                    }
+                } else if tok == "<transpose>" {
+                    let staff_idx = clef_pos.saturating_sub(1);
+                    if let (Some(&dia), Some(&chr)) = (
+                        sys.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
+                        sys.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
+                    ) {
+                        while active_transposes.len() <= staff_idx {
+                            active_transposes.push(None);
+                        }
+                        let same = active_transposes[staff_idx] == Some((dia, chr));
+                        active_transposes[staff_idx] = Some((dia, chr));
+                        if !same {
+                            out.push(tok);
+                            out.push(dia);
+                            out.push(chr);
+                        }
+                        idx += 3;
+                    } else {
+                        idx += 1;
+                    }
+                } else if tok.starts_with("clef-") {
                     let same = active_clefs.get(clef_pos).copied() == Some(tok);
                     if clef_pos < active_clefs.len() {
                         active_clefs[clef_pos] = tok;
                     } else {
                         active_clefs.push(tok);
+                        active_keys.push(None);
+                        active_transposes.push(None);
                     }
                     clef_pos += 1;
-                    same
+                    if !same {
+                        out.push(tok);
+                    }
+                    idx += 1;
                 } else if tok.starts_with("key") {
-                    let same = active_key == Some(tok);
-                    active_key = Some(tok);
-                    same
+                    let staff_idx = clef_pos.saturating_sub(1);
+                    while active_keys.len() <= staff_idx {
+                        active_keys.push(None);
+                    }
+                    let same = active_keys[staff_idx] == Some(tok);
+                    active_keys[staff_idx] = Some(tok);
+                    if !same {
+                        out.push(tok);
+                    }
+                    idx += 1;
                 } else if tok.starts_with("time-") {
                     let same = active_time == Some(tok);
                     active_time = Some(tok);
-                    same
+                    if !same {
+                        out.push(tok);
+                    }
+                    idx += 1;
                 } else {
-                    false
-                };
-                if !unchanged {
-                    out.push(tok);
+                    break;
                 }
-                idx += 1;
             }
         }
 
-        // Emit remaining tokens of this system, tracking mid-system header changes.
+        // Emit remaining tokens of this system, tracking per-staff mid-system header changes.
+        let mut body_staff = 0usize;
         while idx < sys.len() {
             let tok = sys[idx];
-            if tok.starts_with("clef-") && active_clefs.len() <= 1 {
-                if active_clefs.is_empty() {
+            if is_bar_token(tok) {
+                body_staff = 0;
+            } else if tok == "<staff>" {
+                body_staff += 1;
+            } else if tok.starts_with("clef-") {
+                if body_staff < active_clefs.len() {
+                    active_clefs[body_staff] = tok;
+                } else if active_clefs.is_empty() {
                     active_clefs.push(tok);
-                } else {
-                    active_clefs[0] = tok;
+                    active_keys.push(None);
+                    active_transposes.push(None);
                 }
             } else if tok.starts_with("key") {
-                active_key = Some(tok);
+                if body_staff < active_keys.len() {
+                    active_keys[body_staff] = Some(tok);
+                } else if active_keys.is_empty() {
+                    active_keys.push(Some(tok));
+                }
             } else if tok.starts_with("time-") {
                 active_time = Some(tok);
+            } else if tok == "<transpose>" {
+                if let (Some(&dia), Some(&chr)) = (
+                    sys.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
+                    sys.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
+                ) {
+                    if body_staff < active_transposes.len() {
+                        active_transposes[body_staff] = Some((dia, chr));
+                    }
+                    out.push(tok);
+                    out.push(dia);
+                    out.push(chr);
+                    idx += 3;
+                    continue;
+                }
             }
             out.push(tok);
             idx += 1;
@@ -166,6 +350,13 @@ pub fn compile_bekern_to_mscz_and_musicxml(
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
+    if is_empty_score_input(&decoded) {
+        let title_str = decoded.title.as_deref().unwrap_or("Untitled");
+        let mscx = to_empty_mscx(title_str);
+        let mscz = pack_mscz_for_title(title_str, &mscx)?;
+        let xml = to_empty_musicxml(title_str);
+        return Ok((mscz, xml));
+    }
     let (score, mut losses) = parse_score(&decoded)?;
     let mscx = to_mscx(&score, &mut losses);
     let mscz = pack_mscz(&score, &mscx)?;
@@ -181,6 +372,9 @@ pub fn validate_bekern_syntax_str(bekern_text: &str) -> Result<(), String> {
         return Err("empty bekern token stream".to_string());
     }
     let decoded = decode::decode_bekern_unmerged(&cleaned)?;
+    if is_empty_score_input(&decoded) {
+        return Ok(());
+    }
     let _ = parse_score(&decoded)?;
     Ok(())
 }
@@ -195,6 +389,11 @@ pub fn compile_bekern_to_mscz(bekern_text: &str, title: Option<&str>) -> Result<
     let mut decoded = decode::decode_bekern_unmerged(&cleaned)?;
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
+    }
+    if is_empty_score_input(&decoded) {
+        let title_str = decoded.title.as_deref().unwrap_or("Untitled");
+        let mscx = to_empty_mscx(title_str);
+        return pack_mscz_for_title(title_str, &mscx);
     }
     let (score, mut losses) = parse_score(&decoded)?;
     let mscx = to_mscx(&score, &mut losses);
@@ -228,6 +427,11 @@ pub fn compile_bekern_to_mscz_with_meta(
     if names_opt.is_some() || hint_opt.is_some() {
         let hints: Vec<&str> = hint_opt.into_iter().collect();
         let _ = resolve_score_instruments(&mut decoded, &hints);
+    }
+    if is_empty_score_input(&decoded) {
+        let title_str = decoded.title.as_deref().unwrap_or("Untitled");
+        let mscx = to_empty_mscx(title_str);
+        return pack_mscz_for_title(title_str, &mscx);
     }
     let (score, mut losses) = parse_score(&decoded)?;
     let mscx = to_mscx(&score, &mut losses);
@@ -642,5 +846,35 @@ mod tests {
         let contents_c = crate::read_mscz(&mscz_c).unwrap();
         assert!(contents_c.mscx.contains("<shortName>A. Sax.</shortName>"));
         assert!(!contents_c.mscx.contains("<transposeChromatic>"));
+    }
+
+    #[test]
+    fn wasm_stitch_uni_bekern_per_staff_keys_and_bekern_full_headers() {
+        let raw = "<bos> <schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <staff> voice-1 whole D 4 bar <sys> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole E 5 <staff> voice-1 whole F 4 bar-light-heavy <eos>";
+        let stitched = stitch_uni_bekern(raw);
+        // Courtesy structural headers, per-staff keys, and opening transpose on system 2 are deduplicated.
+        assert_eq!(stitched.matches("<group>").count(), 1, "stitched: {stitched}");
+        assert_eq!(stitched.matches("<part>").count(), 2, "stitched: {stitched}");
+        assert_eq!(stitched.matches("key+0").count(), 1, "stitched: {stitched}");
+        assert_eq!(stitched.matches("key+2").count(), 1, "stitched: {stitched}");
+        assert_eq!(stitched.matches("<transpose>").count(), 1, "stitched: {stitched}");
+        let (mscz, xml) = compile_bekern_to_mscz_and_musicxml(raw, Some("Full Multi")).unwrap();
+        assert!(!has_errors(&validate_mscz(&mscz)));
+        assert!(!has_errors(&validate_musicxml(&xml)));
+    }
+
+    #[test]
+    fn wasm_empty_zero_note_score_compiles_to_valid_mscz_and_musicxml() {
+        let bekern = "clef-G-2 key+0 time-4-4";
+        let mscz = compile_bekern_to_mscz(bekern, Some("Abstained")).unwrap();
+        let contents = crate::read_mscz(&mscz).unwrap();
+        assert!(contents.mscx.contains("<museScore"));
+        assert!(contents.mscx.contains("<metaTag name=\"workTitle\">Abstained</metaTag>"));
+        let mscz_meta = compile_bekern_to_mscz_with_meta(bekern, Some("Abstained"), None, None).unwrap();
+        assert_eq!(crate::read_mscz(&mscz_meta).unwrap().mscx, contents.mscx);
+        let (mscz_f, xml_f) = compile_bekern_to_mscz_and_musicxml(bekern, Some("Abstained")).unwrap();
+        assert_eq!(crate::read_mscz(&mscz_f).unwrap().mscx, contents.mscx);
+        assert!(xml_f.contains("<work-title>Abstained</work-title>"));
+        assert!(validate_bekern_syntax_str(bekern).is_ok());
     }
 }

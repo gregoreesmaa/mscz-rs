@@ -449,12 +449,15 @@ fn parse_clef_token(t: &str) -> Result<(char, u32, Option<i32>), String> {
 /// marker of the segment they attach to, while hand-authored or model-predicted
 /// streams may place them AFTER `voice-N`. Scanning past adjacent bound tokens for
 /// an immediately following `voice-N` handles both orders accurately.
+const MAX_VOICES: usize = 64;
+const MAX_TUPLET_RATIO: u32 = 128;
+
 fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> usize {
     let mut j = idx_after;
     while let Some(&tok) = toks.get(j) {
         if let Some(rest) = tok.strip_prefix("voice-") {
             if let Ok(n) = rest.parse::<usize>() {
-                if n >= 1 {
+                if (1..=MAX_VOICES).contains(&n) {
                     return n - 1;
                 }
             }
@@ -2094,17 +2097,27 @@ fn decode_inner(
         // `<sys> <part> <staff-def> clef-G-2 key-2 ...`):
         // distribute sequentially across staves `0, 1, ...` instead of
         // overwriting staff 0 with the last clef in the run.
-        if (t.starts_with("clef-") || t == "<part>" || t == "<staff-def>")
+        if (t.starts_with("clef-") || t == "<group>" || t == "<part>" || t == "<staff-def>")
             && (seen_event || measure > 0)
             && is_multistaff_stream
             && cur_staff_idx == 0
             && voices.iter().all(|&v| v <= 1e-6)
         {
             let mut scan = i;
-            let mut parsed_groups: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
+            let mut parsed_groups: Vec<(&str, Option<&str>, Option<&str>, Option<(i32, i32)>)> =
+                Vec::new();
             while let Some(&tok) = toks.get(scan) {
                 let mut g = scan;
-                if tok == "<part>" {
+                if tok == "<group>" {
+                    g += 1;
+                    if toks
+                        .get(g)
+                        .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
+                    {
+                        g += 1;
+                    }
+                }
+                if toks.get(g) == Some(&"<part>") {
                     g += 1;
                     if toks.get(g) == Some(&"<part_name>") {
                         g += 1;
@@ -2113,7 +2126,10 @@ fn decode_inner(
                             if ptk == "</text_span>" {
                                 break;
                             }
-                            if matches!(ptk, "<sys>" | "<eos>" | "<part>" | "<staff-def>") {
+                            if matches!(
+                                ptk,
+                                "<sys>" | "<eos>" | "<group>" | "<part>" | "<staff-def>"
+                            ) {
                                 g -= 1;
                                 break;
                             }
@@ -2145,7 +2161,21 @@ fn decode_inner(
                 } else {
                     None
                 };
-                parsed_groups.push((clef_tok, key_tok, time_tok));
+                let tr_tok = if toks.get(g) == Some(&"<transpose>") {
+                    if let (Some(dia), Some(chr)) = (
+                        toks.get(g + 1).and_then(|s| s.parse::<i32>().ok()),
+                        toks.get(g + 2).and_then(|s| s.parse::<i32>().ok()),
+                    ) {
+                        g += 3;
+                        Some((dia, chr))
+                    } else {
+                        g += 1;
+                        None
+                    }
+                } else {
+                    None
+                };
+                parsed_groups.push((clef_tok, key_tok, time_tok, tr_tok));
                 scan = g;
             }
             let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
@@ -2154,7 +2184,7 @@ fn decode_inner(
             {
                 let mut run_keys: Vec<(usize, i32)> = Vec::new();
                 let mut run_time: Option<TimeSig> = None;
-                for (staff_slot, (clef_tok, key_tok, time_tok)) in
+                for (staff_slot, (clef_tok, key_tok, time_tok, tr_tok)) in
                     parsed_groups.into_iter().enumerate()
                 {
                     match parse_clef_token(clef_tok) {
@@ -2201,6 +2231,15 @@ fn decode_inner(
                             }
                         }
                     }
+                    if let Some((dia, chr)) = tr_tok {
+                        let initial_tr = leading_part_ext
+                            .get(staff_slot)
+                            .and_then(|e| e.as_deref())
+                            .and_then(|e| e.transpose);
+                        if initial_tr != Some((dia, chr)) {
+                            seg_transposes.push((measure, Some(staff_slot), staff_slot, (dia, chr)));
+                        }
+                    }
                 }
                 if !run_keys.is_empty() {
                     let first_k = run_keys[0].1;
@@ -2227,6 +2266,16 @@ fn decode_inner(
                 i = scan;
                 continue;
             }
+        }
+        if t == "<group>" {
+            i += 1;
+            if toks
+                .get(i)
+                .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
+            {
+                i += 1;
+            }
+            continue;
         }
         if t == "<part>" {
             i += 1;
@@ -2638,7 +2687,7 @@ fn decode_inner(
         }
         if let Some(rest) = t.strip_prefix("voice-") {
             let n = match rest.parse::<usize>() {
-                Ok(n) if n > 0 => n,
+                Ok(n) if (1..=MAX_VOICES).contains(&n) => n,
                 _ if lenient => {
                     warnings.skipped_tokens += 1;
                     i += 1;
@@ -2664,7 +2713,10 @@ fn decode_inner(
             let a_opt = parts.next().and_then(|s| s.parse::<u32>().ok());
             let n_opt = parts.next().and_then(|s| s.parse::<u32>().ok());
             match (a_opt, n_opt) {
-                (Some(a), Some(n)) if a > 0 && n > 0 => {
+                (Some(a), Some(n))
+                    if (1..=MAX_TUPLET_RATIO).contains(&a)
+                        && (1..=MAX_TUPLET_RATIO).contains(&n) =>
+                {
                     pending_spans.push((a, n));
                 }
                 _ if lenient => {
@@ -2677,8 +2729,14 @@ fn decode_inner(
         }
         if let Some(rest) = t.strip_prefix("tup-open-") {
             let parsed = rest.split_once(':').and_then(|(a_s, n_s)| {
-                let a = a_s.parse::<u32>().ok().filter(|&v| v > 0)?;
-                let n = n_s.parse::<u32>().ok().filter(|&v| v > 0)?;
+                let a = a_s
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v))?;
+                let n = n_s
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v))?;
                 Some((a, n))
             });
             if let Some((a, n)) = parsed {
@@ -2692,20 +2750,16 @@ fn decode_inner(
             continue;
         }
         if t == "tup-open" {
-            let a = toks
-                .get(i + 1)
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|&v| v > 0);
-            let n = toks
-                .get(i + 2)
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|&v| v > 0);
+            let raw_a = toks.get(i + 1).and_then(|s| s.parse::<u32>().ok());
+            let raw_n = toks.get(i + 2).and_then(|s| s.parse::<u32>().ok());
+            let a = raw_a.filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v));
+            let n = raw_n.filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v));
             if let (Some(a), Some(n)) = (a, n) {
                 pending_spans.push((a, n));
                 i += 3;
             } else if lenient {
                 warnings.skipped_tokens += 1;
-                i += 1;
+                i += if raw_a.is_some() && raw_n.is_some() { 3 } else { 1 };
             } else {
                 return Err(format!("bad tup-open in measure {measure}: expected A N"));
             }

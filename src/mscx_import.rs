@@ -12,9 +12,35 @@
 //!   `<Spanner type="HairPin">`, `<Spanner type="Ottava">`, and `<Spanner type="Volta">`
 
 use crate::{
-    FullPartExt, MeasureAttr, NoteInput, PartInput, ScoreInput, TimeSig, TimedEvent,
-    SCORE_DIVISIONS,
+    FullMeasureExt, FullPartExt, MeasureAttr, NoteInput, PartInput, ScoreInput, TimeSig,
+    TimedEvent, SCORE_DIVISIONS,
 };
+
+fn combined_tuplet_ratio(stack: &[(u32, u32)]) -> Option<(u32, u32)> {
+    match stack {
+        [] => None,
+        &[only] => Some(only),
+        many => {
+            let mut actual: u64 = 1;
+            let mut normal: u64 = 1;
+            for &(a, n) in many {
+                actual = actual.saturating_mul(a as u64);
+                normal = normal.saturating_mul(n as u64);
+            }
+            let mut x = actual;
+            let mut y = normal;
+            while y != 0 {
+                let r = x % y;
+                x = y;
+                y = r;
+            }
+            let g = x.max(1);
+            let a = (actual / g).clamp(1, u32::MAX as u64) as u32;
+            let n = (normal / g).clamp(1, u32::MAX as u64) as u32;
+            Some((a, n))
+        }
+    }
+}
 
 /// Convert a MuseScore line-of-fifths Tonal Pitch Class (`C=14`, `G=15`,
 /// `F=13`, `F#=20`, `Bb=12`, ...) into `(step, alter)`.
@@ -896,12 +922,54 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                         "Fermata" => {
                             pending_fermata = true;
                         }
+                        "InstrumentChange" => {
+                            let inst_el = direct_children(vc.inner)
+                                .into_iter()
+                                .find(|c| c.name == "Instrument");
+                            let inst_name = inst_el
+                                .as_ref()
+                                .and_then(|ie| child_text(ie.inner, "longName"))
+                                .or_else(|| {
+                                    child_text(vc.inner, "text").map(|t| {
+                                        let stripped = strip_inline_tags(&t);
+                                        stripped
+                                            .strip_prefix("To ")
+                                            .or_else(|| stripped.strip_prefix("to "))
+                                            .unwrap_or(&stripped)
+                                            .trim()
+                                            .to_string()
+                                    })
+                                })
+                                .filter(|s| !s.is_empty());
+                            let tr_dia = inst_el
+                                .as_ref()
+                                .and_then(|ie| child_text(ie.inner, "transposeDiatonic"))
+                                .and_then(|s| s.parse::<i32>().ok());
+                            let tr_chr = inst_el
+                                .as_ref()
+                                .and_then(|ie| child_text(ie.inner, "transposeChromatic"))
+                                .and_then(|s| s.parse::<i32>().ok());
+                            let a = attr_for(&mut p_measure_attrs, m_idx);
+                            let mf = a
+                                .full
+                                .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                            mf.inst_change = true;
+                            if let Some(name) = inst_name {
+                                mf.inst_change_name = Some(name);
+                            }
+                            if let (Some(dia), Some(chr)) = (tr_dia, tr_chr) {
+                                mf.transpose = Some((dia, chr));
+                            } else if let Some(chr) = tr_chr {
+                                mf.transpose = Some((tr_dia.unwrap_or(0), chr));
+                            }
+                        }
                         "Rest" => {
                             let dtype = child_text(vc.inner, "durationType")
                                 .unwrap_or_else(|| "quarter".to_string());
                             let dots: u32 = child_text(vc.inner, "dots")
                                 .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
+                                .unwrap_or(0)
+                                .min(4);
                             let written = if dtype == "measure" {
                                 child_text(vc.inner, "duration")
                                     .and_then(|s| parse_fraction_beats(&s))
@@ -913,7 +981,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                             let scale = tuplet_stack
                                 .iter()
                                 .fold(1.0, |acc, &(a, n)| acc * n as f64 / a as f64);
-                            let cur_tup = tuplet_stack.last().copied();
+                            let cur_tup = combined_tuplet_ratio(&tuplet_stack);
                             let dur = written * scale;
                             let mut arts = Vec::new();
                             if pending_fermata {
@@ -950,7 +1018,8 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 .unwrap_or_else(|| "quarter".to_string());
                             let dots: u32 = child_text(vc.inner, "dots")
                                 .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
+                                .unwrap_or(0)
+                                .min(4);
                             let base = duration_type_beats(&dtype).unwrap_or(1.0);
                             let written = base * (2.0 - 2f64.powi(-(dots as i32)));
                             let is_grace = chord_children.iter().any(|c| {
@@ -1015,7 +1084,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                             let cur_tup = if is_grace {
                                 None
                             } else {
-                                tuplet_stack.last().copied()
+                                combined_tuplet_ratio(&tuplet_stack)
                             };
                             let performed = if is_grace { written } else { written * scale };
                             let onset = bar_start + cursor;

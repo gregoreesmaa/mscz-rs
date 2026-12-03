@@ -1394,7 +1394,6 @@ pub fn resolve_score_instruments(score: &mut ScoreInput, page_hints: &[&str]) ->
                 Some(s) if !s.is_unpitched && s.transpose.expected_key_delta_fifths() == 0 => {
                     Some(k)
                 }
-                None => Some(k),
                 _ => None,
             })
             .collect();

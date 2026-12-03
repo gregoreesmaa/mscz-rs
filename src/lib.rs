@@ -1805,8 +1805,9 @@ fn seg_tuplet_info(seg: &Segment, divisions: u32) -> Option<(u32, u32, i64)> {
     }
     if let Some((actual, normal)) = seg.note.tuplet {
         if actual > 0 && normal > 0 {
-            let written_est =
-                (seg.dur_ticks * actual as i64 + normal as i64 / 2) / normal as i64;
+            let written_est = ((seg.dur_ticks as i128 * actual as i128 + normal as i128 / 2)
+                / normal as i128)
+                .clamp(0, i64::MAX as i128) as i64;
             let (_, _, base_ticks) = quantize_duration(written_est, divisions);
             return Some((actual, normal, base_ticks));
         }
@@ -1830,7 +1831,7 @@ fn compute_tuplet_edges(segs: &[Segment], divisions: u32) -> Vec<(bool, bool)> {
                 }
             }
             if let Some((_, _, accum, min_base, count, last_idx)) = active.as_mut() {
-                *accum += seg.dur_ticks;
+                *accum = accum.saturating_add(seg.dur_ticks);
                 *min_base = (*min_base).min(base_ticks);
                 *count += 1;
                 *last_idx = i;
@@ -1839,7 +1840,7 @@ fn compute_tuplet_edges(segs: &[Segment], divisions: u32) -> Vec<(bool, bool)> {
                 active = Some((a, n, seg.dur_ticks, base_ticks, 1, i));
             }
             if let Some((_, pn, accum, min_base, count, _)) = active {
-                if count >= 2 && accum >= pn as i64 * min_base {
+                if count >= 2 && (accum as i128) >= (pn as i128) * (min_base as i128) {
                     let (_, dots, shown) = quantize_duration(accum, divisions);
                     if dots == 0 && shown == accum {
                         edges[i].1 = true;
@@ -1926,16 +1927,22 @@ fn push_note_xml(
             write_note_accidental_xml(out, seg);
         }
         if let Some(stem) = full.and_then(|f| f.stem.as_deref()) {
-            let _ = writeln!(out, "        <stem>{stem}</stem>");
+            out.push_str("        <stem>");
+            write_escaped_xml(out, stem);
+            out.push_str("</stem>\n");
         }
         if let Some(nh) = full.and_then(|f| f.notehead.as_deref()) {
-            let _ = writeln!(out, "        <notehead>{nh}</notehead>");
+            out.push_str("        <notehead>");
+            write_escaped_xml(out, nh);
+            out.push_str("</notehead>\n");
         }
         if let Some(st) = effective_staff {
             let _ = writeln!(out, "        <staff>{st}</staff>");
         }
         if let Some(bm) = full.and_then(|f| f.beam.as_deref()) {
-            let _ = writeln!(out, "        <beam number=\"1\">{bm}</beam>");
+            out.push_str("        <beam number=\"1\">");
+            write_escaped_xml(out, bm);
+            out.push_str("</beam>\n");
         }
         write_notations_xml(out, seg, tremolo_2n_open, (false, false));
         out.push_str("      </note>\n");
@@ -1947,8 +1954,9 @@ fn push_note_xml(
     // fall back to the tick-based `tuplet_duration` guesser, then nearest dyadic.
     let tuplet_mod = if let Some((actual, normal)) = seg.note.tuplet {
         if actual > 0 && normal > 0 {
-            let written_est =
-                (seg.dur_ticks * actual as i64 + normal as i64 / 2) / normal as i64;
+            let written_est = ((seg.dur_ticks as i128 * actual as i128 + normal as i128 / 2)
+                / normal as i128)
+                .clamp(0, i64::MAX as i128) as i64;
             let (name, dots, base_ticks) = quantize_duration(written_est, divisions);
             Some((name, dots, base_ticks, actual, normal))
         } else {
@@ -2012,16 +2020,22 @@ fn push_note_xml(
         );
     }
     if let Some(stem) = full.and_then(|f| f.stem.as_deref()) {
-        let _ = writeln!(out, "        <stem>{stem}</stem>");
+        out.push_str("        <stem>");
+        write_escaped_xml(out, stem);
+        out.push_str("</stem>\n");
     }
     if let Some(nh) = full.and_then(|f| f.notehead.as_deref()) {
-        let _ = writeln!(out, "        <notehead>{nh}</notehead>");
+        out.push_str("        <notehead>");
+        write_escaped_xml(out, nh);
+        out.push_str("</notehead>\n");
     }
     if let Some(st) = effective_staff {
         let _ = writeln!(out, "        <staff>{st}</staff>");
     }
     if let Some(bm) = full.and_then(|f| f.beam.as_deref()) {
-        let _ = writeln!(out, "        <beam number=\"1\">{bm}</beam>");
+        out.push_str("        <beam number=\"1\">");
+        write_escaped_xml(out, bm);
+        out.push_str("</beam>\n");
     }
     if !seg.note.rest {
         write_notations_xml(out, seg, tremolo_2n_open, tuplet_edge);
@@ -2029,7 +2043,9 @@ fn push_note_xml(
             for (verse, syl, text, ext) in &f.lyrics {
                 let _ = write!(out, "        <lyric number=\"{verse}\">");
                 if let Some(s) = syl {
-                    let _ = write!(out, "<syllabic>{s}</syllabic>");
+                    out.push_str("<syllabic>");
+                    write_escaped_xml(out, s);
+                    out.push_str("</syllabic>");
                 }
                 out.push_str("<text>");
                 write_escaped_xml(out, text);
@@ -2132,15 +2148,52 @@ fn write_dyn_direction_xml(out: &mut String, dynamic: &str, staff_num: Option<u3
     write_dyn_direction_xml_offset(out, dynamic, staff_num, None);
 }
 
+fn is_standard_musicxml_dynamic(dynamic: &str) -> bool {
+    matches!(
+        dynamic,
+        "p" | "pp"
+            | "ppp"
+            | "pppp"
+            | "ppppp"
+            | "pppppp"
+            | "f"
+            | "ff"
+            | "fff"
+            | "ffff"
+            | "fffff"
+            | "ffffff"
+            | "mp"
+            | "mf"
+            | "sf"
+            | "sfp"
+            | "sfpp"
+            | "fp"
+            | "rf"
+            | "rfz"
+            | "sfz"
+            | "sffz"
+            | "fz"
+            | "n"
+            | "pf"
+            | "sfzp"
+    )
+}
+
 fn write_dyn_direction_xml_offset(
     out: &mut String,
     dynamic: &str,
     staff_num: Option<u32>,
     offset_ticks: Option<i64>,
 ) {
-    out.push_str("      <direction placement=\"below\"><direction-type><dynamics><");
-    out.push_str(dynamic);
-    out.push_str("/></dynamics></direction-type>");
+    if is_standard_musicxml_dynamic(dynamic) {
+        out.push_str("      <direction placement=\"below\"><direction-type><dynamics><");
+        out.push_str(dynamic);
+        out.push_str("/></dynamics></direction-type>");
+    } else {
+        out.push_str("      <direction placement=\"below\"><direction-type><dynamics><other-dynamics>");
+        write_escaped_xml(out, dynamic);
+        out.push_str("</other-dynamics></dynamics></direction-type>");
+    }
     if let Some(off) = offset_ticks {
         if off != 0 {
             let _ = write!(out, "<offset>{off}</offset>");
@@ -3086,10 +3139,12 @@ pub fn to_musicxml_version(
             }
             group_num += 1;
             group_open = true;
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "    <part-group type=\"start\" number=\"{group_num}\"><group-symbol>{sym}</group-symbol></part-group>"
+                "    <part-group type=\"start\" number=\"{group_num}\"><group-symbol>"
             );
+            write_escaped_xml(&mut out, sym);
+            out.push_str("</group-symbol></part-group>\n");
         }
         let pid = format!("P{}", i + 1);
         write_score_part_xml(&mut out, &pid, &part.name, part.full.as_deref());
@@ -3103,10 +3158,12 @@ pub fn to_musicxml_version(
             }
             group_num += 1;
             group_open = true;
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "    <part-group type=\"start\" number=\"{group_num}\"><group-symbol>{sym}</group-symbol></part-group>"
+                "    <part-group type=\"start\" number=\"{group_num}\"><group-symbol>"
             );
+            write_escaped_xml(&mut out, sym);
+            out.push_str("</group-symbol></part-group>\n");
         }
         let hi_name = &hi_part.name;
         let gs_name = if hi_name.starts_with("Staff ") {
@@ -3547,6 +3604,9 @@ pub fn to_musicxml_version(
                 let time_change = s_attrs.and_then(|a| a.time);
                 let cur_mrep = m_full.and_then(|f| f.measure_repeat);
                 let stop_mrep = measure_repeat_open && cur_mrep.is_none();
+                let mid_transpose = m_full.and_then(|f| f.transpose).map(|t| {
+                    resolve_transpose_components(Some(t), None).unwrap_or((0, 0, None, 0, 0))
+                });
                 let has_mstyle = m_full.is_some_and(|f| f.multirest.is_some())
                     || cur_mrep.is_some()
                     || stop_mrep;
@@ -3554,6 +3614,7 @@ pub fn to_musicxml_version(
                     || p2_clef.is_some()
                     || key_change.is_some()
                     || time_change.is_some()
+                    || mid_transpose.is_some()
                     || has_mstyle
                 {
                     out.push_str("      <attributes>\n");
@@ -3584,6 +3645,9 @@ pub fn to_musicxml_version(
                             a.clef_octave_change,
                             Some(2),
                         );
+                    }
+                    if let Some((dia, chr, oct, _, _)) = mid_transpose {
+                        write_transpose_xml(&mut out, dia, chr, oct);
                     }
                     if stop_mrep {
                         out.push_str("        <measure-style><measure-repeat type=\"stop\"/></measure-style>\n");
@@ -3965,8 +4029,9 @@ fn resolve_mscx_tuplet(
 ) -> Option<(&'static str, u8, i64, u32, u32)> {
     if let Some((actual, normal)) = item.members.iter().find_map(|s| s.note.tuplet) {
         if actual > 0 && normal > 0 {
-            let written_est =
-                (item.dur_ticks * actual as i64 + normal as i64 / 2) / normal as i64;
+            let written_est = ((item.dur_ticks as i128 * actual as i128 + normal as i128 / 2)
+                / normal as i128)
+                .clamp(0, i64::MAX as i128) as i64;
             let (name, dots, base_ticks) = quantize_duration(written_est, divisions);
             return Some((name, dots, base_ticks, actual, normal));
         }
@@ -4674,9 +4739,15 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         if open_tuplet.is_none() {
                             // Look ahead across consecutive same-ratio items to pick the
                             // undotted baseNote and total written span `actual * unit_base`.
+                            // For mixed-subdivision tuplets (e.g. `[quarter, 16th, 16th]`
+                            // in a 3:2 eighth-triplet), derive `unit_base = acc / actual`
+                            // once `acc` divides evenly into an exact undotted duration,
+                            // rather than shrinking `unit_base` to the smallest member.
                             let (mut unit_name, mut unit_base) =
                                 undotted_base_note(t_base, t_dots, score.divisions);
-                            let mut acc = 0i64;
+                            let mut acc = 0i128;
+                            let mut count = 0usize;
+                            let mut matched_span: Option<(&'static str, i64)> = None;
                             for next_item in &items[ii..] {
                                 if next_item.grace {
                                     continue;
@@ -4694,12 +4765,31 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                     unit_base = ub;
                                     unit_name = un;
                                 }
-                                acc += nb;
-                                if acc >= actual as i64 * unit_base {
-                                    break;
+                                acc += nb as i128;
+                                count += 1;
+                                if count >= 2 && acc % (actual as i128) == 0 {
+                                    let cand_unit = (acc / actual as i128) as i64;
+                                    let (cn, cd, cv) =
+                                        quantize_duration(cand_unit, score.divisions);
+                                    if cd == 0 && cv == cand_unit {
+                                        matched_span = Some((cn, cand_unit));
+                                        break;
+                                    }
                                 }
                             }
-                            let target_written = actual as i64 * unit_base;
+                            if let Some((cn, cu)) = matched_span {
+                                unit_name = cn;
+                                unit_base = cu;
+                            } else if count == 1 && acc % (actual as i128) == 0 {
+                                let cand_unit = (acc / actual as i128) as i64;
+                                let (cn, cd, cv) = quantize_duration(cand_unit, score.divisions);
+                                if cd == 0 && cv == cand_unit {
+                                    unit_name = cn;
+                                    unit_base = cand_unit;
+                                }
+                            }
+                            let target_written = ((actual as i128) * (unit_base as i128))
+                                .min(i64::MAX as i128) as i64;
                             out.push_str("          <Tuplet>\n");
                             let _ = writeln!(out, "            <normalNotes>{normal}</normalNotes>");
                             let _ = writeln!(out, "            <actualNotes>{actual}</actualNotes>");
@@ -5090,10 +5180,9 @@ pub fn ser_for_inputs(
     Ok((report, ref_syms, hyp_syms))
 }
 
-/// Pack rendered `.mscx` into `.mscz` bytes (deflated zip with
-/// `META-INF/container.xml`, `<stem>.mscx`, and `score_style.mss`).
-pub fn pack_mscz(score: &Score, mscx: &str) -> Result<Vec<u8>, String> {
-    let stem = score_stem(&score.title);
+/// Pack rendered `.mscx` into `.mscz` bytes using an explicit title stem.
+pub fn pack_mscz_for_title(title: &str, mscx: &str) -> Result<Vec<u8>, String> {
+    let stem = score_stem(title);
     let mscx_name = format!("{stem}.mscx");
     let mut buf = Cursor::new(Vec::with_capacity(mscx.len() / 4 + 512));
     {
@@ -5118,6 +5207,12 @@ pub fn pack_mscz(score: &Score, mscx: &str) -> Result<Vec<u8>, String> {
         zip.finish().map_err(|e| format!("zip finish: {e}"))?;
     }
     Ok(buf.into_inner())
+}
+
+/// Pack rendered `.mscx` into `.mscz` bytes (deflated zip with
+/// `META-INF/container.xml`, `<stem>.mscx`, and `score_style.mss`).
+pub fn pack_mscz(score: &Score, mscx: &str) -> Result<Vec<u8>, String> {
+    pack_mscz_for_title(&score.title, mscx)
 }
 
 /// Render a [`Score`] to `.mscx` and pack it directly into `.mscz` bytes in

@@ -529,20 +529,21 @@ fn to_bekern_inner(
     // Carrier marks attached to skipped grace rests or bar-overflow
     // spacing rests are preserved per measure so dynamics, hairpins,
     // mid-stream headers, and barlines are never silently dropped.
-    let mut skipped_clef: std::collections::HashMap<u32, (char, u32, Option<i32>)> =
+    let mut skipped_clef: std::collections::HashMap<(u32, u32), (char, u32, Option<i32>)> =
         std::collections::HashMap::new();
-    let mut skipped_key: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
-    let mut skipped_time: std::collections::HashMap<u32, (u32, u32)> =
+    let mut skipped_key: std::collections::HashMap<(u32, u32), i32> =
         std::collections::HashMap::new();
-    let mut skipped_dyn: std::collections::HashMap<u32, Vec<String>> =
+    let mut skipped_time: std::collections::HashMap<(u32, u32), (u32, u32)> =
         std::collections::HashMap::new();
-    let mut skipped_hairpin: std::collections::HashMap<u32, Vec<String>> =
+    let mut skipped_dyn: std::collections::HashMap<(u32, u32), Vec<String>> =
+        std::collections::HashMap::new();
+    let mut skipped_hairpin: std::collections::HashMap<(u32, u32), Vec<String>> =
         std::collections::HashMap::new();
     let mut skipped_bleft: std::collections::HashMap<u32, String> =
         std::collections::HashMap::new();
     let mut skipped_bright: std::collections::HashMap<u32, String> =
         std::collections::HashMap::new();
-    let mut skipped_ottava: std::collections::HashMap<u32, String> =
+    let mut skipped_ottava: std::collections::HashMap<(u32, u32), String> =
         std::collections::HashMap::new();
     let mut skipped_volta: std::collections::HashMap<u32, String> =
         std::collections::HashMap::new();
@@ -550,58 +551,60 @@ fn to_bekern_inner(
     let mut skipped_multirest: std::collections::HashMap<u32, u32> =
         std::collections::HashMap::new();
     let mut skipped_mrep: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut skipped_inst_change: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut skipped_transpose: std::collections::HashMap<u32, (i32, i32)> =
+    let mut skipped_inst_change: std::collections::HashSet<(u32, u32)> =
+        std::collections::HashSet::new();
+    let mut skipped_transpose: std::collections::HashMap<(u32, u32), (i32, i32)> =
         std::collections::HashMap::new();
     let mut skipped_nav: std::collections::HashMap<u32, Vec<String>> =
         std::collections::HashMap::new();
-    let mut skipped_num_hp: std::collections::HashMap<u32, Vec<String>> =
+    let mut skipped_num_hp: std::collections::HashMap<(u32, u32), Vec<String>> =
         std::collections::HashMap::new();
-    let mut skipped_ott15: std::collections::HashMap<u32, Vec<String>> =
+    let mut skipped_ott15: std::collections::HashMap<(u32, u32), Vec<String>> =
         std::collections::HashMap::new();
-    let mut skipped_pedals: std::collections::HashMap<u32, Vec<String>> =
+    let mut skipped_pedals: std::collections::HashMap<(u32, u32), Vec<String>> =
         std::collections::HashMap::new();
-    let mut skipped_text_spans: std::collections::HashMap<u32, Vec<(String, String)>> =
+    let mut skipped_text_spans: std::collections::HashMap<(u32, u32), Vec<(String, String)>> =
         std::collections::HashMap::new();
     let mut stash_skipped = |e: &BekernNote| {
+        let ms = (e.measure, e.staff);
         if let Some(c) = e.clef_change {
-            skipped_clef.insert(e.measure, c);
+            skipped_clef.insert(ms, c);
         }
         if let Some(k) = e.key_change {
-            skipped_key.insert(e.measure, k);
+            skipped_key.insert(ms, k);
         }
         if let Some(t) = e.time_change {
-            skipped_time.insert(e.measure, t);
+            skipped_time.insert(ms, t);
         }
         if v2 {
             if !e.extra_dynamics.is_empty() {
                 skipped_dyn
-                    .entry(e.measure)
+                    .entry(ms)
                     .or_default()
                     .extend(e.extra_dynamics.iter().cloned());
             }
             if let Some(d) = e.v2_dynamic.as_ref().or(e.dynamic.as_ref()) {
-                skipped_dyn.entry(e.measure).or_default().push(d.clone());
+                skipped_dyn.entry(ms).or_default().push(d.clone());
             }
         } else if let Some(d) = &e.dynamic {
-            skipped_dyn.entry(e.measure).or_default().push(d.clone());
+            skipped_dyn.entry(ms).or_default().push(d.clone());
         }
         if !(full && e.full.as_deref().is_some_and(|f| !f.numbered_hairpins.is_empty())) {
             if v2 && !e.extra_hairpins.is_empty() {
                 skipped_hairpin
-                    .entry(e.measure)
+                    .entry(ms)
                     .or_default()
                     .extend(e.extra_hairpins.iter().cloned());
             }
             if let Some(h) = &e.hairpin {
                 skipped_hairpin
-                    .entry(e.measure)
+                    .entry(ms)
                     .or_default()
                     .push(h.clone());
             }
         }
         if let Some(o) = &e.ottava {
-            skipped_ottava.insert(e.measure, o.clone());
+            skipped_ottava.insert(ms, o.clone());
         }
         if let Some(b) = &e.barline_left {
             skipped_bleft.insert(e.measure, b.clone());
@@ -624,10 +627,10 @@ fn to_bekern_inner(
                     skipped_mrep.insert(e.measure, mrep);
                 }
                 if ef.inst_change.is_some() {
-                    skipped_inst_change.insert(e.measure);
+                    skipped_inst_change.insert(ms);
                 }
                 if let Some(tr) = ef.transpose_change {
-                    skipped_transpose.insert(e.measure, tr);
+                    skipped_transpose.insert(ms, tr);
                 }
                 if !ef.navigation.is_empty() {
                     skipped_nav
@@ -637,25 +640,25 @@ fn to_bekern_inner(
                 }
                 if !ef.numbered_hairpins.is_empty() {
                     skipped_num_hp
-                        .entry(e.measure)
+                        .entry(ms)
                         .or_default()
                         .extend(ef.numbered_hairpins.iter().cloned());
                 }
                 if !ef.ottava_15.is_empty() {
                     skipped_ott15
-                        .entry(e.measure)
+                        .entry(ms)
                         .or_default()
                         .extend(ef.ottava_15.iter().cloned());
                 }
                 if !ef.pedals.is_empty() {
                     skipped_pedals
-                        .entry(e.measure)
+                        .entry(ms)
                         .or_default()
                         .extend(ef.pedals.iter().cloned());
                 }
                 if !ef.text_spans.is_empty() {
                     skipped_text_spans
-                        .entry(e.measure)
+                        .entry(ms)
                         .or_default()
                         .extend(ef.text_spans.iter().cloned());
                 }
@@ -923,12 +926,13 @@ fn to_bekern_inner(
         } else {
             None
         };
+        let ms = (e.measure, e.staff);
         if full {
             // Emit `<inst-change>` paired with mid-piece / mid-bar `<transpose>`
             // AFTER any `<staff>` transition so multi-staff doubling swaps attach
             // to the owning staff at the exact beat position.
             let mut emitted_inst_change = false;
-            if skipped_inst_change.remove(&e.measure) {
+            if skipped_inst_change.remove(&ms) {
                 out.push("<inst-change>".to_string());
                 emitted_inst_change = true;
             }
@@ -943,7 +947,7 @@ fn to_bekern_inner(
                 .and_then(|h| h.full.as_deref())
                 .and_then(|hf| hf.transpose);
             let mut emitted_transpose = false;
-            if let Some((dia, chr)) = skipped_transpose.remove(&e.measure) {
+            if let Some((dia, chr)) = skipped_transpose.remove(&ms) {
                 if !(is_beat_zero_start && open_tr == Some((dia, chr))) {
                     out.push("<transpose>".to_string());
                     out.push(dia.to_string());
@@ -963,7 +967,7 @@ fn to_bekern_inner(
         }
         if is_beat_zero_start {
             // Beat-0 attributes/directions before `voice-N` (canonical legacy order).
-            if let Some((sign, line, oct)) = skipped_clef.remove(&e.measure) {
+            if let Some((sign, line, oct)) = skipped_clef.remove(&ms) {
                 if !open_head
                     .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
                 {
@@ -977,7 +981,7 @@ fn to_bekern_inner(
                     out.push(clef_token(sign, line, oct));
                 }
             }
-            if let Some(k) = skipped_key.remove(&e.measure) {
+            if let Some(k) = skipped_key.remove(&ms) {
                 if !open_head.is_some_and(|h| h.key_fifths == k) {
                     out.push(key_token(k));
                 }
@@ -987,7 +991,7 @@ fn to_bekern_inner(
                     out.push(key_token(k));
                 }
             }
-            if let Some((b, t)) = skipped_time.remove(&e.measure) {
+            if let Some((b, t)) = skipped_time.remove(&ms) {
                 if !open_head.is_some_and(|h| (h.beats, h.beat_type) == (b, t)) {
                     out.push(format!("time-{b}-{t}"));
                 }
@@ -997,7 +1001,7 @@ fn to_bekern_inner(
                     out.push(format!("time-{b}-{t}"));
                 }
             }
-            if let Some(ds) = skipped_dyn.remove(&e.measure) {
+            if let Some(ds) = skipped_dyn.remove(&ms) {
                 out.extend(ds);
             }
             if v2 {
@@ -1008,11 +1012,11 @@ fn to_bekern_inner(
             } else if let Some(d) = &e.dynamic {
                 out.push(d.clone());
             }
-            if let Some(hs) = skipped_hairpin.remove(&e.measure) {
+            if let Some(hs) = skipped_hairpin.remove(&ms) {
                 out.extend(hs);
             }
             if full {
-                if let Some(nh) = skipped_num_hp.remove(&e.measure) {
+                if let Some(nh) = skipped_num_hp.remove(&ms) {
                     out.extend(nh);
                 }
                 if let Some(ef) = e.full.as_deref().filter(|f| !f.numbered_hairpins.is_empty()) {
@@ -1032,7 +1036,7 @@ fn to_bekern_inner(
                 }
             }
             if v2 {
-                if let Some(o) = skipped_ottava.remove(&e.measure) {
+                if let Some(o) = skipped_ottava.remove(&ms) {
                     out.push(o);
                 }
                 if let Some(o) = &e.ottava {
@@ -1040,10 +1044,10 @@ fn to_bekern_inner(
                 }
             }
             if full {
-                if let Some(o15) = skipped_ott15.remove(&e.measure) {
+                if let Some(o15) = skipped_ott15.remove(&ms) {
                     out.extend(o15);
                 }
-                if let Some(peds) = skipped_pedals.remove(&e.measure) {
+                if let Some(peds) = skipped_pedals.remove(&ms) {
                     out.extend(peds);
                 }
                 if let Some(ef) = e.full.as_deref() {
@@ -1065,7 +1069,7 @@ fn to_bekern_inner(
         // Whole-bar rest: emit any remaining state if not already emitted at beat 0.
         if e.measure_rest {
             if !is_beat_zero_start {
-                if let Some((sign, line, oct)) = skipped_clef.remove(&e.measure) {
+                if let Some((sign, line, oct)) = skipped_clef.remove(&ms) {
                     if !open_head
                         .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
                     {
@@ -1079,7 +1083,7 @@ fn to_bekern_inner(
                         out.push(clef_token(sign, line, oct));
                     }
                 }
-                if let Some(k) = skipped_key.remove(&e.measure) {
+                if let Some(k) = skipped_key.remove(&ms) {
                     if !open_head.is_some_and(|h| h.key_fifths == k) {
                         out.push(key_token(k));
                     }
@@ -1089,7 +1093,7 @@ fn to_bekern_inner(
                         out.push(key_token(k));
                     }
                 }
-                if let Some((b, t)) = skipped_time.remove(&e.measure) {
+                if let Some((b, t)) = skipped_time.remove(&ms) {
                     if !open_head.is_some_and(|h| (h.beats, h.beat_type) == (b, t)) {
                         out.push(format!("time-{b}-{t}"));
                     }
@@ -1099,7 +1103,7 @@ fn to_bekern_inner(
                         out.push(format!("time-{b}-{t}"));
                     }
                 }
-                if let Some(ds) = skipped_dyn.remove(&e.measure) {
+                if let Some(ds) = skipped_dyn.remove(&ms) {
                     out.extend(ds);
                 }
                 if v2 {
@@ -1110,11 +1114,11 @@ fn to_bekern_inner(
                 } else if let Some(d) = &e.dynamic {
                     out.push(d.clone());
                 }
-                if let Some(hs) = skipped_hairpin.remove(&e.measure) {
+                if let Some(hs) = skipped_hairpin.remove(&ms) {
                     out.extend(hs);
                 }
                 if full {
-                    if let Some(nh) = skipped_num_hp.remove(&e.measure) {
+                    if let Some(nh) = skipped_num_hp.remove(&ms) {
                         out.extend(nh);
                     }
                     if let Some(ef) = e.full.as_deref().filter(|f| !f.numbered_hairpins.is_empty()) {
@@ -1134,7 +1138,7 @@ fn to_bekern_inner(
                     }
                 }
                 if v2 {
-                    if let Some(o) = skipped_ottava.remove(&e.measure) {
+                    if let Some(o) = skipped_ottava.remove(&ms) {
                         out.push(o);
                     }
                     if let Some(o) = &e.ottava {
@@ -1142,10 +1146,10 @@ fn to_bekern_inner(
                     }
                 }
                 if full {
-                    if let Some(o15) = skipped_ott15.remove(&e.measure) {
+                    if let Some(o15) = skipped_ott15.remove(&ms) {
                         out.extend(o15);
                     }
-                    if let Some(peds) = skipped_pedals.remove(&e.measure) {
+                    if let Some(peds) = skipped_pedals.remove(&ms) {
                         out.extend(peds);
                     }
                     if let Some(ef) = e.full.as_deref() {
@@ -1155,7 +1159,7 @@ fn to_bekern_inner(
                 }
             }
             if full {
-                if let Some(sts) = skipped_text_spans.remove(&e.measure) {
+                if let Some(sts) = skipped_text_spans.remove(&ms) {
                     for (tag, text) in sts {
                         sys_text_spans.push((tag, sys_note_idx, text));
                     }
@@ -1366,7 +1370,7 @@ fn to_bekern_inner(
         // dynamics, hairpins, ottava): emitted AFTER gap-fill so every mid-bar
         // mark lands at this event's exact active voice cursor onset.
         if !is_beat_zero_start {
-            if let Some((sign, line, oct)) = skipped_clef.remove(&e.measure) {
+            if let Some((sign, line, oct)) = skipped_clef.remove(&ms) {
                 if !open_head
                     .is_some_and(|h| (h.clef_sign, h.clef_line, h.clef_octave_change) == (sign, line, oct))
                 {
@@ -1380,7 +1384,7 @@ fn to_bekern_inner(
                     out.push(clef_token(sign, line, oct));
                 }
             }
-            if let Some(k) = skipped_key.remove(&e.measure) {
+            if let Some(k) = skipped_key.remove(&ms) {
                 if !open_head.is_some_and(|h| h.key_fifths == k) {
                     out.push(key_token(k));
                 }
@@ -1390,7 +1394,7 @@ fn to_bekern_inner(
                     out.push(key_token(k));
                 }
             }
-            if let Some((b, t)) = skipped_time.remove(&e.measure) {
+            if let Some((b, t)) = skipped_time.remove(&ms) {
                 if !open_head.is_some_and(|h| (h.beats, h.beat_type) == (b, t)) {
                     out.push(format!("time-{b}-{t}"));
                 }
@@ -1400,7 +1404,7 @@ fn to_bekern_inner(
                     out.push(format!("time-{b}-{t}"));
                 }
             }
-            if let Some(ds) = skipped_dyn.remove(&e.measure) {
+            if let Some(ds) = skipped_dyn.remove(&ms) {
                 out.extend(ds);
             }
             if v2 {
@@ -1411,11 +1415,11 @@ fn to_bekern_inner(
             } else if let Some(d) = &e.dynamic {
                 out.push(d.clone());
             }
-            if let Some(hs) = skipped_hairpin.remove(&e.measure) {
+            if let Some(hs) = skipped_hairpin.remove(&ms) {
                 out.extend(hs);
             }
             if full {
-                if let Some(nh) = skipped_num_hp.remove(&e.measure) {
+                if let Some(nh) = skipped_num_hp.remove(&ms) {
                     out.extend(nh);
                 }
                 if let Some(ef) = e.full.as_deref().filter(|f| !f.numbered_hairpins.is_empty()) {
@@ -1435,7 +1439,7 @@ fn to_bekern_inner(
                 }
             }
             if v2 {
-                if let Some(o) = skipped_ottava.remove(&e.measure) {
+                if let Some(o) = skipped_ottava.remove(&ms) {
                     out.push(o);
                 }
                 if let Some(o) = &e.ottava {
@@ -1443,10 +1447,10 @@ fn to_bekern_inner(
                 }
             }
             if full {
-                if let Some(o15) = skipped_ott15.remove(&e.measure) {
+                if let Some(o15) = skipped_ott15.remove(&ms) {
                     out.extend(o15);
                 }
-                if let Some(peds) = skipped_pedals.remove(&e.measure) {
+                if let Some(peds) = skipped_pedals.remove(&ms) {
                     out.extend(peds);
                 }
                 if let Some(ef) = e.full.as_deref() {
@@ -1695,7 +1699,7 @@ fn to_bekern_inner(
             }
         }
         if full {
-            if let Some(sts) = skipped_text_spans.remove(&e.measure) {
+            if let Some(sts) = skipped_text_spans.remove(&ms) {
                 for (tag, text) in sts {
                     sys_text_spans.push((tag, sys_note_idx, text));
                 }
@@ -4254,5 +4258,57 @@ mod tests {
         assert_eq!(toks.iter().filter(|t| t.starts_with("clef-")).count(), 1);
         assert_eq!(toks.iter().filter(|t| t.starts_with("key")).count(), 1);
         assert_eq!(toks.iter().filter(|t| t.starts_with("time-")).count(), 1);
+    }
+
+    #[test]
+    fn skipped_staff_scoped_maps_do_not_leak_across_staves() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Flute</part-name></score-part>
+    <score-part id="P2"><part-name>Clarinet</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let headers = super::super::musicxml_import::staff_headers(xml).unwrap();
+        let mut events = super::super::musicxml_import::bekern_events(xml).unwrap();
+        let mut grace_rest = events[1].clone();
+        grace_rest.grace = true;
+        grace_rest.pitch = None;
+        grace_rest.measure_rest = false;
+        grace_rest.full = Some(Box::new(super::super::musicxml_import::FullBekernNoteExt {
+            inst_change: Some("Clarinet in Bb".into()),
+            transpose_change: Some((-1, -2)),
+            ..Default::default()
+        }));
+        events.insert(1, grace_rest);
+        let (toks, _) = super::to_bekern_full(&events, &headers).unwrap();
+        let joined = toks.join(" ");
+        let staff_pos = joined.find("<staff>").expect("expected <staff>");
+        let inst_pos = joined.find("<inst-change>").expect("expected <inst-change>");
+        let tr_pos = joined.find("<transpose> -1 -2").expect("expected <transpose> -1 -2");
+        assert!(inst_pos > staff_pos, "inst-change leaked to staff 1: {joined}");
+        assert!(tr_pos > staff_pos, "transpose leaked to staff 1: {joined}");
     }
 }

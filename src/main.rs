@@ -466,14 +466,13 @@ fn apply_instrument_options(
     concert_pitch_hint: Option<&str>,
     infer_instruments: bool,
 ) {
-    if let Some(names) = part_names {
+    let names_opt = part_names.map(str::trim).filter(|s| !s.is_empty());
+    let hint_opt = concert_pitch_hint.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(names) = names_opt {
         apply_part_names(score, names);
     }
-    if part_names.is_some() || concert_pitch_hint.is_some() || infer_instruments {
-        let hints: Vec<&str> = concert_pitch_hint
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .collect();
+    if names_opt.is_some() || hint_opt.is_some() || infer_instruments {
+        let hints: Vec<&str> = hint_opt.into_iter().collect();
         let _ = resolve_score_instruments(score, &hints);
     }
 }
