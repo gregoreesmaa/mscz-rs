@@ -1414,6 +1414,8 @@ fn decode_inner(
     // Zero-based system note index -> index in `tagged_notes` for Layer 3 `@i` anchors.
     // `None` entries preserve 1:1 indexing across grace notes / swallowed tie links.
     let mut emitted_note_indices: Vec<Option<usize>> = Vec::new();
+    // First 0-based measure index of the current system (reset on `<sys>`).
+    let mut sys_start_measure: u32 = 0;
     // Whether any note or rest has been placed: mid-stream headers
     // before the first event are effectively leading headers.
     let mut seen_event = false;
@@ -1627,6 +1629,7 @@ fn decode_inner(
             open_slurs.push(0);
             grace_run = false;
             emitted_note_indices.clear();
+            sys_start_measure = measure;
             i += 1;
             continue;
         }
@@ -2126,11 +2129,12 @@ fn decode_inner(
                               seg_timed: &mut Vec<(u32, Option<usize>, usize, TimedEvent)>,
                               leading_clefs_len: usize,
                               has_explicit_staff: bool,
+                              sys_start_measure: u32,
                               anchor: Option<usize>,
                               words: &mut Vec<&str>| {
                 let text = words.join(" ");
                 if !text.is_empty() {
-                    let (m, st_idx, orig_seg, onset_in_meas) = anchor
+                    let (mut m, mut st_idx, mut orig_seg, mut onset_in_meas) = anchor
                         .and_then(|aidx| emitted_note_indices.get(aidx).copied().flatten())
                         .and_then(|tn_idx| tagged_notes.get(tn_idx))
                         .map(|(m, st, s, n)| {
@@ -2138,7 +2142,28 @@ fn decode_inner(
                             let local_onset = (n.onset - m_start).max(0.0);
                             (*m, *st, *s, local_onset)
                         })
-                        .unwrap_or((0, 0, 0, 0.0));
+                        .unwrap_or((sys_start_measure, 0, 0, 0.0));
+                    // System-level markings (`<tempo>`, `<reh>`) always attach to the top
+                    // staff (`st_idx = 0`, `orig_seg = 0`) of the measure. When the top part
+                    // begins with `bar-rest` (or rests), `bekern-full` anchors its `@0` (or
+                    // mid-system `@k`) to `sys_note_idx`, which resolves to the first
+                    // subsequent pitched note — often on a lower staff (`P2_s1`) or a later
+                    // beat/measure. Re-anchor back to staff 0 (and to `(sys_start_measure, 0.0)`
+                    // when `@0` landed on a lower staff or later measure while staff 0 rested
+                    // at the start of the system).
+                    if matches!(kind, "tempo" | "reh") {
+                        if anchor == Some(0) && (st_idx > 0 || m > sys_start_measure) {
+                            let staff0_rested_at_sys_start = tagged_notes.iter().any(|(tm, tst, _, tn)| {
+                                *tm == sys_start_measure && *tst == 0 && tn.rest
+                            });
+                            if staff0_rested_at_sys_start {
+                                m = sys_start_measure;
+                                onset_in_meas = 0.0;
+                            }
+                        }
+                        st_idx = 0;
+                        orig_seg = 0;
+                    }
                     let te = TimedEvent {
                         onset_beats: onset_in_meas,
                         kind: kind.to_string(),
@@ -2191,6 +2216,7 @@ fn decode_inner(
                             &mut seg_timed,
                             leading_clefs.len(),
                             stream_has_explicit_staff,
+                            sys_start_measure,
                             cur_anchor,
                             &mut cur_words,
                         );
@@ -2212,6 +2238,7 @@ fn decode_inner(
                 &mut seg_timed,
                 leading_clefs.len(),
                 stream_has_explicit_staff,
+                sys_start_measure,
                 cur_anchor,
                 &mut cur_words,
             );
@@ -7639,5 +7666,109 @@ mod tests {
             found_in_parts || found_in_top,
             "espressivo timed event dropped on implicit grand staff"
         );
+    }
+
+    #[test]
+    fn decode_resting_part1_tempo_attaches_to_part1_not_part2() {
+        // Multi-part score (e.g. Weber Concertino): P1 starts with `bar-rest` in m.1 while
+        // P2 has notes. `bekern-full` anchors P1's opening `<tempo>` to `@0`, which maps to
+        // P2's first pitched note in `emitted_note_indices`. `<tempo>` must stay on P1 at
+        // m.1 onset 0.0, whereas a P2-local `<dir> @0 dolce` stays on P2.
+        // Also verify system 2 (`<sys>`): P1 has `bar-rest` in m.2 while P2 rests on beat 0
+        // and enters on beat 1 -> `<tempo> @0 Allegro` must attach to P1 at m.2 onset 0.0.
+        let stream = "\
+            <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 bar-rest <staff> voice-1 quarter C 3 quarter D 3 quarter E 3 quarter F 3 bar \
+            <tempo> @0 Adagio ma non troppo </text_span> \
+            <dir> @0 dolce </text_span> \
+            <sys> \
+            voice-1 bar-rest <staff> voice-1 rest quarter quarter G 3 half A 3 bar \
+            <tempo> @0 Allegro </text_span>";
+        let decoded = super::decode_bekern_unmerged(stream).expect("decode resting-P1 tempo");
+        assert_eq!(decoded.parts.len(), 2, "expected 2 parts");
+
+        let p1_m1 = decoded.parts[0]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 1)
+            .expect("P1 m1 attrs");
+        assert!(
+            p1_m1.timed_events.iter().any(|te| {
+                te.kind == "tempo"
+                    && te.value == "Adagio ma non troppo"
+                    && (te.onset_beats - 0.0).abs() < 1e-6
+            }),
+            "P1 m1 missing Adagio tempo: {:?}",
+            p1_m1.timed_events
+        );
+        assert!(
+            !p1_m1.timed_events.iter().any(|te| te.kind == "dir" && te.value == "dolce"),
+            "P2's dolce direction must not be hijacked onto resting P1: {:?}",
+            p1_m1.timed_events
+        );
+
+        let p2_m1_has_tempo = decoded.parts[1]
+            .measure_attrs
+            .iter()
+            .filter(|a| a.measure == 1)
+            .any(|a| a.timed_events.iter().any(|te| te.kind == "tempo"));
+        assert!(
+            !p2_m1_has_tempo,
+            "P1's opening tempo must NOT attach to P2: {:?}",
+            decoded.parts[1].measure_attrs
+        );
+        let p2_m1_has_dolce = decoded.parts[1]
+            .measure_attrs
+            .iter()
+            .filter(|a| a.measure == 1)
+            .any(|a| {
+                a.timed_events
+                    .iter()
+                    .any(|te| te.kind == "dir" && te.value == "dolce")
+            });
+        assert!(
+            p2_m1_has_dolce,
+            "P2 m1 should retain its dolce direction: {:?}",
+            decoded.parts[1].measure_attrs
+        );
+
+        // System 2 (measure 2): Allegro must land on P1 m.2 at beat 0.0 (not P2 beat 1.0).
+        let p1_m2 = decoded.parts[0]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("P1 m2 attrs");
+        assert!(
+            p1_m2.timed_events.iter().any(|te| {
+                te.kind == "tempo" && te.value == "Allegro" && (te.onset_beats - 0.0).abs() < 1e-6
+            }),
+            "P1 m2 missing Allegro tempo at beat 0.0: {:?}",
+            p1_m2.timed_events
+        );
+        let p2_m2_has_tempo = decoded.parts[1]
+            .measure_attrs
+            .iter()
+            .filter(|a| a.measure == 2)
+            .any(|a| a.timed_events.iter().any(|te| te.kind == "tempo"));
+        assert!(
+            !p2_m2_has_tempo,
+            "P1's system-2 tempo must NOT attach to P2: {:?}",
+            decoded.parts[1].measure_attrs
+        );
+
+        // End-to-end MusicXML check: tempo appears in <part id="P1">, not <part id="P2">.
+        let (sc, mut losses) = crate::parse_score(&decoded).expect("parse_score");
+        let xml = crate::to_musicxml(&sc, &mut losses);
+        let p1_start = xml.find("<part id=\"P1\">").expect("P1 in xml");
+        let p2_start = xml.find("<part id=\"P2\">").expect("P2 in xml");
+        let p1_xml = &xml[p1_start..p2_start];
+        let p2_xml = &xml[p2_start..];
+        assert!(p1_xml.contains("Adagio ma non troppo"), "P1 xml missing Adagio: {p1_xml}");
+        assert!(p1_xml.contains("Allegro"), "P1 xml missing Allegro: {p1_xml}");
+        assert!(!p2_xml.contains("Adagio ma non troppo"), "P2 xml must not contain Adagio: {p2_xml}");
+        assert!(!p2_xml.contains("Allegro"), "P2 xml must not contain Allegro: {p2_xml}");
+        assert!(p2_xml.contains("dolce"), "P2 xml missing dolce: {p2_xml}");
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml)));
     }
 }
