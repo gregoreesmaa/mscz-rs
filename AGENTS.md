@@ -43,7 +43,7 @@ cargo check --target wasm32-unknown-unknown --no-default-features
 
 1. **Zero-GPL permissive stack & pure-Rust WASM safety:**
    - Crate license is `MIT OR Apache-2.0`. Never add GPL, LGPL, or AGPL dependencies, C/C++ FFI, or external binary invocations (no MuseScore binary, Qt, or Ghostscript).
-   - Keep `zip = { version = "2", default-features = false, features = ["deflate"] }` so `.mscz` archives build deterministically in pure Rust on `wasm32-unknown-unknown`.
+   - Keep `zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }` paired with `flate2 = { version = "1", default-features = false, features = ["rust_backend"] }` so `.mscz` archives build deterministically in pure Rust on `wasm32-unknown-unknown`.
    - Keep the library core free of `std::fs` / disk I/O; operate on `&str` / `&[u8]` / `Cursor<Vec<u8>>`. Filesystem I/O belongs in `src/main.rs` (or explicit CLI/file wrappers).
 2. **`480`-tick integer grid, line-of-fifths `tpc`, and GCD-reduced MS4 `<location>` spanners:**
    - All timings resolve immediately in `parse_score` to integer ticks on `SCORE_DIVISIONS = 480` (`round(beats * divisions)`). Measure windows (`Score::measure_windows`) must honor mid-stream `MeasureAttr::time` changes, and every voice must sum to the exact measure tick length.
@@ -55,7 +55,7 @@ cargo check --target wasm32-unknown-unknown --no-default-features
    - For grace notes and grace chords, emit `<grace/>` **before** `<chord/>`, with no `<duration>` element (zero-width events; layout never advances the cursor).
    - `validate_musicxml` must remain UTF-8-safe (never slice XML strings on arbitrary byte offsets mid-codepoint) while checking XML declaration, `<score-partwise>`, entity escaping, and per-measure tick sums across `<backup>`, `<forward>`, `<chord/>`, and `<grace/>`.
 4. **Feature-gate discipline:**
-   - `default = ["cli", "bekern", "lattice"]`, `cli = ["dep:clap", "bekern", "lattice"]`, `bekern = []`, `lattice = []`.
+   - `default = ["cli", "bekern", "lattice"]`, `cli = ["dep:clap", "dep:serde_json", "bekern", "lattice"]`, `bekern = []`, `lattice = ["dep:serde_json"]`, `wasm = ["bekern"]`.
    - Core library (`--no-default-features`) must always compile cleanly and pass all core tests on both native targets and `wasm32-unknown-unknown` without `clap`, `bekern`, `decode`, or `lattice`.
    - Keep `[[bin]] name = "mscz"` gated behind `required-features = ["cli"]` and `04_bekern_ml_roundtrip` behind `required-features = ["bekern"]`.
 5. **Explicit `LossTable` discipline:**
