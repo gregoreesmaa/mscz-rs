@@ -1094,6 +1094,7 @@ fn decode_inner(
                     staff_lines: pending_staff_lines.take(),
                     group_symbol: pending_group_sym.take(),
                     transpose: None,
+                    ..Default::default()
                 }))
             } else {
                 None
@@ -1652,6 +1653,21 @@ fn decode_inner(
                 .full
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
                 .inst_change = true;
+            i += 1;
+            continue;
+        }
+        if t == "<transpose>" {
+            if let (Some(dia), Some(chr)) = (
+                toks.get(i + 1).and_then(|s| s.parse::<i32>().ok()),
+                toks.get(i + 2).and_then(|s| s.parse::<i32>().ok()),
+            ) {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                    .transpose = Some((dia, chr));
+                i += 3;
+                continue;
+            }
             i += 1;
             continue;
         }

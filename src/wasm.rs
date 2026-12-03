@@ -17,7 +17,9 @@ use std::cell::RefCell;
 use std::slice;
 
 use crate::{
-    decode, is_empty_score_input, pack_mscz, parse_score, to_empty_musicxml, to_mscx, to_musicxml,
+    decode,
+    instrument::{apply_part_names, resolve_score_instruments},
+    is_empty_score_input, pack_mscz, parse_score, to_empty_musicxml, to_mscx, to_musicxml,
 };
 
 thread_local! {
@@ -199,6 +201,39 @@ pub fn compile_bekern_to_mscz(bekern_text: &str, title: Option<&str>) -> Result<
     pack_mscz(&score, &mscx)
 }
 
+/// Compile a `bekern+` token string into `.mscz` bytes with optional part names
+/// (comma-separated) and optional concert-pitch header hint.
+///
+/// Opt-in instrument registry & concert-pitch guard resolution runs only when
+/// `part_names` or `concert_pitch_hint` is non-empty.
+pub fn compile_bekern_to_mscz_with_meta(
+    bekern_text: &str,
+    title: Option<&str>,
+    part_names: Option<&str>,
+    concert_pitch_hint: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let cleaned = stitch_uni_bekern(bekern_text);
+    if cleaned.is_empty() {
+        return Err("empty bekern token stream".to_string());
+    }
+    let mut decoded = decode::decode_bekern_unmerged(&cleaned)?;
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        decoded.title = Some(t.to_string());
+    }
+    let names_opt = part_names.map(str::trim).filter(|s| !s.is_empty());
+    let hint_opt = concert_pitch_hint.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(names) = names_opt {
+        apply_part_names(&mut decoded, names);
+    }
+    if names_opt.is_some() || hint_opt.is_some() {
+        let hints: Vec<&str> = hint_opt.into_iter().collect();
+        let _ = resolve_score_instruments(&mut decoded, &hints);
+    }
+    let (score, mut losses) = parse_score(&decoded)?;
+    let mscx = to_mscx(&score, &mut losses);
+    pack_mscz(&score, &mscx)
+}
+
 /// Compile a `bekern+` token string (single-system or `<sys>`-delimited
 /// full-page stream) directly into a MusicXML 3.1 document string.
 pub fn compile_bekern_to_musicxml(
@@ -290,6 +325,48 @@ pub unsafe extern "C" fn bekern_to_mscz(
         Err(e) => return set_error(e),
     };
     match compile_bekern_to_mscz(bekern, title) {
+        Ok(bytes) => set_result(bytes),
+        Err(e) => set_error(e),
+    }
+}
+
+/// Convert UTF-8 `bekern+` text with optional `title`, comma-separated `part_names`,
+/// and `concert_pitch_hint` into `.mscz` bytes.
+/// Returns the output byte length on success, or `0` on error.
+///
+/// # Safety
+/// Input pointers must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_to_mscz_with_meta(
+    bekern_ptr: *const u8,
+    bekern_len: usize,
+    title_ptr: *const u8,
+    title_len: usize,
+    part_names_ptr: *const u8,
+    part_names_len: usize,
+    hint_ptr: *const u8,
+    hint_len: usize,
+) -> usize {
+    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+        Ok(s) => s,
+        Err(e) => return set_error(e),
+    };
+    let title = match read_utf8_arg(title_ptr, title_len) {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return set_error(e),
+    };
+    let part_names = match read_utf8_arg(part_names_ptr, part_names_len) {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return set_error(e),
+    };
+    let hint = match read_utf8_arg(hint_ptr, hint_len) {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return set_error(e),
+    };
+    match compile_bekern_to_mscz_with_meta(bekern, title, part_names, hint) {
         Ok(bytes) => set_result(bytes),
         Err(e) => set_error(e),
     }
@@ -537,5 +614,33 @@ mod tests {
             std::str::from_utf8(s).unwrap().to_string()
         };
         assert!(msg.contains("unexpected token"), "got: {msg}");
+    }
+
+    #[test]
+    fn wasm_bekern_to_mscz_with_meta_resolves_transposition_and_concert_hint() {
+        let bekern = "clef-G-2 key+1 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar-light-heavy";
+        let mscz_tr = compile_bekern_to_mscz_with_meta(
+            bekern,
+            Some("Alto Solo"),
+            Some("Alto Sax 1"),
+            None,
+        )
+        .unwrap();
+        let contents_tr = crate::read_mscz(&mscz_tr).unwrap();
+        assert!(contents_tr.mscx.contains("<shortName>A. Sax.</shortName>"));
+        assert!(contents_tr.mscx.contains("<transposeDiatonic>-5</transposeDiatonic>"));
+        assert!(contents_tr.mscx.contains("<transposeChromatic>-9</transposeChromatic>"));
+        assert!(contents_tr.mscx.contains("<program value=\"65\"/>"));
+
+        let mscz_c = compile_bekern_to_mscz_with_meta(
+            bekern,
+            Some("Alto Concert"),
+            Some("Alto Sax 1"),
+            Some("Concert Pitch"),
+        )
+        .unwrap();
+        let contents_c = crate::read_mscz(&mscz_c).unwrap();
+        assert!(contents_c.mscx.contains("<shortName>A. Sax.</shortName>"));
+        assert!(!contents_c.mscx.contains("<transposeChromatic>"));
     }
 }

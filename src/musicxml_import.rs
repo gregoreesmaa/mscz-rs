@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{NoteInput, PartInput, ScoreInput, TimeSig, SCORE_DIVISIONS};
+use crate::{FullPartExt, NoteInput, PartInput, ScoreInput, TimeSig, SCORE_DIVISIONS};
 
 /// One page of a paginated import: 1-based page number plus its note list.
 #[derive(Debug, Clone)]
@@ -60,15 +60,36 @@ pub fn score_inputs_by_page(xml: &str) -> Result<Vec<PageScore>, String> {
             let parts = doc
                 .parts
                 .iter()
-                .map(|p| PartInput {
-                    name: p.name.clone(),
-                    notes: p
-                        .notes
-                        .iter()
-                        .filter(|n| n.page == page)
-                        .map(|n| n.note.clone())
-                        .collect(),
-                    ..Default::default()
+                .map(|p| {
+                    let full = if p.short_name.is_some()
+                        || p.instrument_sound.is_some()
+                        || p.midi_program.is_some()
+                        || p.transpose.is_some()
+                        || p.transpose_octave.is_some()
+                    {
+                        Some(Box::new(FullPartExt {
+                            short_name: p.short_name.clone(),
+                            instrument_sound: p.instrument_sound.clone(),
+                            midi_program: p.midi_program,
+                            transpose: p.transpose,
+                            transpose_octave: p.transpose_octave,
+                            ..Default::default()
+                        }))
+                    } else {
+                        None
+                    };
+                    PartInput {
+                        name: p.name.clone(),
+                        notes: p
+                            .notes
+                            .iter()
+                            .filter(|n| n.page == page)
+                            .map(|n| n.note.clone())
+                            .collect(),
+                        key_fifths: p.key_fifths,
+                        full,
+                        ..Default::default()
+                    }
                 })
                 .collect();
             PageScore {
@@ -104,6 +125,12 @@ struct DocPart {
     name: String,
     divisions: u32,
     notes: Vec<RawNote>,
+    key_fifths: Option<i32>,
+    short_name: Option<String>,
+    instrument_sound: Option<String>,
+    midi_program: Option<u8>,
+    transpose: Option<(i32, i32)>,
+    transpose_octave: Option<i32>,
 }
 
 struct Doc {
@@ -252,14 +279,20 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
     if !xml.contains("<score-partwise") {
         return Err("not a score-partwise document".to_string());
     }
-    // Part names from the part list.
-    let mut names: HashMap<String, String> = HashMap::new();
+    // Part metadata from the part list: (name, short_name, instrument_sound, midi_program).
+    let mut part_meta: HashMap<
+        String,
+        (String, Option<String>, Option<String>, Option<u8>),
+    > = HashMap::new();
     for sp in elements(xml, "score-part") {
         if let Some(id) = attr_value(sp, "id") {
-            names.insert(
-                id,
-                tag_text(sp, "part-name").unwrap_or_else(|| "Part".to_string()),
-            );
+            let name = tag_text(sp, "part-name").unwrap_or_else(|| "Part".to_string());
+            let short_name = tag_text(sp, "part-abbreviation").filter(|s| !s.is_empty());
+            let instrument_sound = tag_text(sp, "instrument-sound").filter(|s| !s.is_empty());
+            let midi_program = tag_text(sp, "midi-program")
+                .and_then(|v| v.parse::<u8>().ok())
+                .filter(|&p| (1..=128).contains(&p));
+            part_meta.insert(id, (name, short_name, instrument_sound, midi_program));
         }
     }
     let title = tag_text(xml, "movement-title").or_else(|| tag_text(xml, "work-title"));
@@ -277,11 +310,20 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
     let mut first_header = true;
     for part in elements(xml, "part") {
         let id = attr_value(part, "id").unwrap_or_default();
-        let name = names.remove(&id).unwrap_or_else(|| "Part".to_string());
+        let (name, short_name, instrument_sound, midi_program) =
+            part_meta
+                .remove(&id)
+                .unwrap_or_else(|| ("Part".to_string(), None, None, None));
         let mut dp = DocPart {
             name,
             divisions: 480,
             notes: Vec::new(),
+            key_fifths: None,
+            short_name,
+            instrument_sound,
+            midi_program,
+            transpose: None,
+            transpose_octave: None,
         };
         let mut page: u32 = 1;
         let mut cursor: i64 = 0; // part-level absolute ticks
@@ -341,6 +383,19 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                             }
                             if let Some(k) = a.key_fifths {
                                 doc.key_fifths = k;
+                            }
+                        }
+                        if dp.key_fifths.is_none() {
+                            if let Some(k) = a.key_fifths {
+                                dp.key_fifths = Some(k);
+                            }
+                        }
+                        if dp.transpose.is_none() && dp.transpose_octave.is_none() {
+                            if let Some((dia, chr, oct)) = a.transpose_raw {
+                                if dia != 0 || chr != 0 {
+                                    dp.transpose = Some((dia, chr));
+                                }
+                                dp.transpose_octave = oct.filter(|&o| o != 0);
                             }
                         }
                     }
@@ -571,8 +626,10 @@ struct AttrEv {
     clefs: Vec<(u32, char, u32, Option<i32>)>,
     /// Staff lines count (`<staff-details><staff-lines>N</staff-lines></staff-details>`).
     staff_lines: Option<u32>,
-    /// Transposition `(diatonic, chromatic)` from `<transpose>`.
+    /// Total transposition `(diatonic + 7*oct, chromatic + 12*oct)` from `<transpose>`.
     transpose: Option<(i32, i32)>,
+    /// Raw MusicXML `<transpose>` components `(diatonic, chromatic, octave_change)`.
+    transpose_raw: Option<(i32, i32, Option<i32>)>,
     /// Multi-measure rest count (`<measure-style><multiple-rest>N</multiple-rest>`).
     multirest: Option<u32>,
     /// Measure repeat count (`<measure-style><measure-repeat type="start">N</measure-repeat>`).
@@ -2344,14 +2401,20 @@ fn parse_attributes(s: &str) -> AttrEv {
         }
     }
     let staff_lines = tag_text(s, "staff-lines").and_then(|v| v.parse::<u32>().ok());
-    let transpose = block_inclusive(s, "transpose").and_then(|tb| {
+    let transpose_raw = block_inclusive(s, "transpose").and_then(|tb| {
         let dia = tag_text(tb, "diatonic").and_then(|v| v.parse::<i32>().ok());
         let chr = tag_text(tb, "chromatic").and_then(|v| v.parse::<i32>().ok());
-        match (dia, chr) {
-            (Some(d), Some(c)) => Some((d, c)),
-            (None, Some(c)) => Some((0, c)),
+        let oct = tag_text(tb, "octave-change").and_then(|v| v.parse::<i32>().ok());
+        match (dia, chr, oct) {
+            (Some(d), Some(c), o) => Some((d, c, o)),
+            (None, Some(c), o) => Some((0, c, o)),
+            (None, None, Some(o)) if o != 0 => Some((0, 0, Some(o))),
             _ => None,
         }
+    });
+    let transpose = transpose_raw.map(|(d, c, o)| {
+        let oct = o.unwrap_or(0);
+        (d + 7 * oct, c + 12 * oct)
     });
     let multirest = tag_text(s, "multiple-rest")
         .and_then(|v| v.parse::<u32>().ok())
@@ -2373,6 +2436,7 @@ fn parse_attributes(s: &str) -> AttrEv {
         clefs,
         staff_lines,
         transpose,
+        transpose_raw,
         multirest,
         measure_repeat,
     }

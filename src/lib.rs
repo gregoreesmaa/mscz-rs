@@ -61,6 +61,7 @@ pub mod bekern;
 pub mod builder;
 #[cfg(feature = "bekern")]
 pub mod decode;
+pub mod instrument;
 #[cfg(feature = "lattice")]
 pub mod lattice;
 pub mod mscx_import;
@@ -174,9 +175,21 @@ pub struct FullPartExt {
     /// Staff-group symbol (`"brace"`, `"bracket"`, `"barline"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_symbol: Option<String>,
-    /// Transposition `(diatonic, chromatic)`.
+    /// Transposition `(diatonic, chromatic)` (written-to-sounding).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transpose: Option<(i32, i32)>,
+    /// Abbreviated part name (`<part-abbreviation>` / `<shortName>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_name: Option<String>,
+    /// MusicXML `<instrument-sound>` / MuseScore `<instrumentId>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_sound: Option<String>,
+    /// 1-based General MIDI program number (`1..=128`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_program: Option<u8>,
+    /// MusicXML `<octave-change>` inside `<transpose>` (e.g. `-1` for Tenor Sax / Contrabass, `+1` for Piccolo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transpose_octave: Option<i32>,
 }
 
 /// Optional `bekern-full` (Layer 0) measure-level extensions.
@@ -195,6 +208,12 @@ pub struct FullMeasureExt {
     pub measure_repeat: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inst_change: bool,
+    /// Target instrument name for mid-piece instrument change / doubling (e.g. `"Flute"`, `"English Horn"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inst_change_name: Option<String>,
+    /// Mid-piece transposition change `(diatonic, chromatic)` (written-to-sounding; total or within-octave).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transpose: Option<(i32, i32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub navigation: Vec<String>,
 }
@@ -2912,6 +2931,88 @@ pub fn to_empty_mscx(title: &str) -> String {
     out
 }
 
+/// Resolve `(xml_diatonic, xml_chromatic, xml_octave_change, total_diatonic, total_chromatic)`
+/// from a `(transpose, transpose_octave)` pair, handling both split `(dia, chr) + oct` and
+/// combined total `(total_dia, total_chr)` forms (e.g. `bekern-full` `<transpose> -8 -14`).
+pub(crate) fn resolve_transpose_components(
+    transpose: Option<(i32, i32)>,
+    transpose_octave: Option<i32>,
+) -> Option<(i32, i32, Option<i32>, i32, i32)> {
+    match (transpose, transpose_octave) {
+        (Some((dia, chr)), Some(oct)) => {
+            let total_dia = dia + 7 * oct;
+            let total_chr = chr + 12 * oct;
+            if total_dia == 0 && total_chr == 0 {
+                return None;
+            }
+            Some((dia, chr, (oct != 0).then_some(oct), total_dia, total_chr))
+        }
+        (Some((dia, chr)), None) => {
+            if dia == 0 && chr == 0 {
+                return None;
+            }
+            if chr.abs() >= 12 {
+                let oct = chr / 12;
+                let rem_chr = chr - 12 * oct;
+                let rem_dia = dia - 7 * oct;
+                Some((rem_dia, rem_chr, Some(oct), dia, chr))
+            } else {
+                Some((dia, chr, None, dia, chr))
+            }
+        }
+        (None, Some(oct)) if oct != 0 => Some((0, 0, Some(oct), 7 * oct, 12 * oct)),
+        _ => None,
+    }
+}
+
+fn effective_part_transpose(pf: &FullPartExt) -> Option<(i32, i32, Option<i32>, i32, i32)> {
+    resolve_transpose_components(pf.transpose, pf.transpose_octave)
+}
+
+fn write_transpose_xml(out: &mut String, dia: i32, chr: i32, oct: Option<i32>) {
+    let _ = write!(
+        out,
+        "        <transpose><diatonic>{dia}</diatonic><chromatic>{chr}</chromatic>"
+    );
+    if let Some(o) = oct.filter(|&o| o != 0) {
+        let _ = write!(out, "<octave-change>{o}</octave-change>");
+    }
+    out.push_str("</transpose>\n");
+}
+
+fn write_score_part_xml(out: &mut String, part_id: &str, name: &str, full: Option<&FullPartExt>) {
+    let _ = write!(out, "    <score-part id=\"{part_id}\"><part-name>");
+    write_escaped_xml(out, name);
+    out.push_str("</part-name>");
+    if let Some(pf) = full {
+        if let Some(short) = pf.short_name.as_deref().filter(|s| !s.is_empty()) {
+            out.push_str("<part-abbreviation>");
+            write_escaped_xml(out, short);
+            out.push_str("</part-abbreviation>");
+        }
+        if pf.instrument_sound.is_some() || pf.midi_program.is_some() {
+            let inst_id = format!("{part_id}-I1");
+            let _ = write!(out, "<score-instrument id=\"{inst_id}\"><instrument-name>");
+            write_escaped_xml(out, name);
+            out.push_str("</instrument-name>");
+            if let Some(sound) = pf.instrument_sound.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("<instrument-sound>");
+                write_escaped_xml(out, sound);
+                out.push_str("</instrument-sound>");
+            }
+            out.push_str("</score-instrument>");
+            if let Some(prog) = pf.midi_program {
+                let p = prog.clamp(1, 128);
+                let _ = write!(
+                    out,
+                    "<midi-instrument id=\"{inst_id}\"><midi-program>{p}</midi-program></midi-instrument>"
+                );
+            }
+        }
+    }
+    out.push_str("</score-part>\n");
+}
+
 /// Render the score as MusicXML partwise at the requested [`MusicXmlVersion`]
 /// (`3.1` or `4.0`).
 pub fn to_musicxml_version(
@@ -2966,9 +3067,8 @@ pub fn to_musicxml_version(
                 "    <part-group type=\"start\" number=\"{group_num}\"><group-symbol>{sym}</group-symbol></part-group>"
             );
         }
-        let _ = write!(out, "    <score-part id=\"P{}\"><part-name>", i + 1);
-        write_escaped_xml(&mut out, &part.name);
-        out.push_str("</part-name></score-part>\n");
+        let pid = format!("P{}", i + 1);
+        write_score_part_xml(&mut out, &pid, &part.name, part.full.as_deref());
     }
     if grand_staff {
         let p_id = single_count + 1;
@@ -2990,9 +3090,8 @@ pub fn to_musicxml_version(
         } else {
             hi_name.as_str()
         };
-        let _ = write!(out, "    <score-part id=\"P{p_id}\"><part-name>");
-        write_escaped_xml(&mut out, gs_name);
-        out.push_str("</part-name></score-part>\n");
+        let pid = format!("P{p_id}");
+        write_score_part_xml(&mut out, &pid, gs_name, hi_part.full.as_deref());
     }
     if group_open {
         let _ = writeln!(out, "    <part-group type=\"stop\" number=\"{group_num}\"/>");
@@ -3061,11 +3160,8 @@ pub fn to_musicxml_version(
                             "        <staff-details><staff-lines>{lines}</staff-lines></staff-details>"
                         );
                     }
-                    if let Some((dia, chr)) = pf.transpose {
-                        let _ = writeln!(
-                            out,
-                            "        <transpose><diatonic>{dia}</diatonic><chromatic>{chr}</chromatic></transpose>"
-                        );
+                    if let Some((dia, chr, oct, _, _)) = effective_part_transpose(pf) {
+                        write_transpose_xml(&mut out, dia, chr, oct);
                     }
                 }
                 if let Some(mf) = m_full {
@@ -3105,10 +3201,17 @@ pub fn to_musicxml_version(
                     .or_else(|| s_attrs.and_then(|a| a.time));
                 let cur_mrep = m_full.and_then(|f| f.measure_repeat);
                 let stop_mrep = measure_repeat_open && cur_mrep.is_none();
+                let mid_transpose = m_full
+                    .and_then(|f| f.transpose)
+                    .and_then(|t| resolve_transpose_components(Some(t), None));
                 let has_mstyle = m_full.is_some_and(|f| f.multirest.is_some())
                     || cur_mrep.is_some()
                     || stop_mrep;
-                if clef_src.is_some() || key_change.is_some() || time_change.is_some() || has_mstyle
+                if clef_src.is_some()
+                    || key_change.is_some()
+                    || time_change.is_some()
+                    || mid_transpose.is_some()
+                    || has_mstyle
                 {
                     out.push_str("      <attributes>\n");
                     if let Some(k) = key_change {
@@ -3129,6 +3232,9 @@ pub fn to_musicxml_version(
                             a.clef_octave_change,
                             None,
                         );
+                    }
+                    if let Some((dia, chr, oct, _, _)) = mid_transpose {
+                        write_transpose_xml(&mut out, dia, chr, oct);
                     }
                     if stop_mrep {
                         out.push_str("        <measure-style><measure-repeat type=\"stop\"/></measure-style>\n");
@@ -3380,16 +3486,13 @@ pub fn to_musicxml_version(
                         "        <staff-details number=\"2\"><staff-lines>{lines}</staff-lines></staff-details>"
                     );
                 }
-                if let Some((dia, chr)) = part_hi
+                if let Some((dia, chr, oct, _, _)) = part_hi
                     .full
                     .as_deref()
-                    .and_then(|f| f.transpose)
-                    .or_else(|| part_lo.full.as_deref().and_then(|f| f.transpose))
+                    .and_then(effective_part_transpose)
+                    .or_else(|| part_lo.full.as_deref().and_then(effective_part_transpose))
                 {
-                    let _ = writeln!(
-                        out,
-                        "        <transpose><diatonic>{dia}</diatonic><chromatic>{chr}</chromatic></transpose>"
-                    );
+                    write_transpose_xml(&mut out, dia, chr, oct);
                 }
                 if let Some(mf) = m_full {
                     if let Some(mr) = mf.multirest {
@@ -3894,11 +3997,43 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
         out.push_str("        <longName>");
         write_escaped_xml(&mut out, &part.name);
         out.push_str("</longName>\n");
+        if let Some(short) = part
+            .full
+            .as_deref()
+            .and_then(|f| f.short_name.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str("        <shortName>");
+            write_escaped_xml(&mut out, short);
+            out.push_str("</shortName>\n");
+        }
         out.push_str("        <trackName>");
         write_escaped_xml(&mut out, &part.name);
         out.push_str("</trackName>\n");
+        if let Some(sound) = part
+            .full
+            .as_deref()
+            .and_then(|f| f.instrument_sound.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str("        <instrumentId>");
+            write_escaped_xml(&mut out, sound);
+            out.push_str("</instrumentId>\n");
+        }
+        if let Some((_, _, _, total_dia, total_chr)) =
+            part.full.as_deref().and_then(effective_part_transpose)
+        {
+            let _ = writeln!(out, "        <transposeDiatonic>{total_dia}</transposeDiatonic>");
+            let _ = writeln!(out, "        <transposeChromatic>{total_chr}</transposeChromatic>");
+        }
+        let midi_prog_0 = part
+            .full
+            .as_deref()
+            .and_then(|f| f.midi_program)
+            .map(|p| p.saturating_sub(1).min(127))
+            .unwrap_or(0);
         out.push_str("        <Channel>\n");
-        out.push_str("          <program value=\"0\"/>\n");
+        let _ = writeln!(out, "          <program value=\"{midi_prog_0}\"/>");
         out.push_str("          <synti>Fluid</synti>\n");
         out.push_str("          </Channel>\n");
         out.push_str("        </Instrument>\n");
@@ -4268,6 +4403,72 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             let _ = writeln!(out, "            <sigN>{}</sigN>", cur_sig.0);
                             let _ = writeln!(out, "            <sigD>{}</sigD>", cur_sig.1);
                             out.push_str("            </TimeSig>\n");
+                        }
+                        let m_full = p_attrs
+                            .and_then(|a| a.full.as_deref())
+                            .or_else(|| attrs.and_then(|a| a.full.as_deref()));
+                        if let Some(mf) = m_full {
+                            if mf.inst_change
+                                && (mf.inst_change_name.is_some() || mf.transpose.is_some())
+                            {
+                                let spec_opt = mf
+                                    .inst_change_name
+                                    .as_deref()
+                                    .and_then(instrument::match_instrument);
+                                let inst_name = mf
+                                    .inst_change_name
+                                    .as_deref()
+                                    .or_else(|| spec_opt.map(|s| s.canonical_name))
+                                    .unwrap_or(&part.name);
+                                let tr = mf
+                                    .transpose
+                                    .and_then(|t| resolve_transpose_components(Some(t), None))
+                                    .or_else(|| {
+                                        spec_opt.and_then(|s| {
+                                            resolve_transpose_components(
+                                                Some((s.transpose.diatonic, s.transpose.chromatic)),
+                                                (s.transpose.octave_change != 0)
+                                                    .then_some(s.transpose.octave_change),
+                                            )
+                                        })
+                                    });
+                                out.push_str("          <InstrumentChange>\n");
+                                out.push_str("            <Instrument>\n");
+                                out.push_str("              <longName>");
+                                write_escaped_xml(&mut out, inst_name);
+                                out.push_str("</longName>\n");
+                                if let Some(s) = spec_opt {
+                                    out.push_str("              <shortName>");
+                                    write_escaped_xml(&mut out, s.short_name);
+                                    out.push_str("</shortName>\n");
+                                    out.push_str("              <instrumentId>");
+                                    write_escaped_xml(&mut out, s.musicxml_sound);
+                                    out.push_str("</instrumentId>\n");
+                                }
+                                if let Some((_, _, _, total_dia, total_chr)) = tr {
+                                    let _ = writeln!(
+                                        out,
+                                        "              <transposeDiatonic>{total_dia}</transposeDiatonic>"
+                                    );
+                                    let _ = writeln!(
+                                        out,
+                                        "              <transposeChromatic>{total_chr}</transposeChromatic>"
+                                    );
+                                }
+                                let prog0 = spec_opt
+                                    .filter(|s| !s.is_unpitched)
+                                    .map(|s| s.midi_program.saturating_sub(1).min(127))
+                                    .unwrap_or(0);
+                                out.push_str("              <Channel>\n");
+                                let _ = writeln!(out, "                <program value=\"{prog0}\"/>");
+                                out.push_str("                <synti>Fluid</synti>\n");
+                                out.push_str("                </Channel>\n");
+                                out.push_str("              </Instrument>\n");
+                                out.push_str("            <text>To ");
+                                write_escaped_xml(&mut out, inst_name);
+                                out.push_str("</text>\n");
+                                out.push_str("            </InstrumentChange>\n");
+                            }
                         }
                     }
 

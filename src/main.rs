@@ -12,7 +12,9 @@ use mscz::{
         decode_bekern, decode_bekern_lenient, decode_bekern_unmerged,
         decode_bekern_unmerged_lenient,
     },
-    example_input, has_errors, is_empty_score_input,
+    example_input, has_errors,
+    instrument::{apply_part_names, resolve_score_instruments},
+    is_empty_score_input,
     lattice::{rank_measures, read_lattice},
     musicxml_import::{
         bekern_events, page_breaks, score_input_from_musicxml, score_inputs_by_page,
@@ -205,6 +207,16 @@ struct BekernDecodeArgs {
     /// closers, fall back malformed headers, and skip unknown tokens.
     #[arg(long, default_value_t = false)]
     lenient: bool,
+    /// Optional comma-separated part/instrument names applied in part order
+    /// (enables opt-in instrument metadata & concert-pitch guard resolution).
+    #[arg(long)]
+    part_names: Option<String>,
+    /// Optional page/header hint for the concert-pitch guard (e.g. "Concert Pitch", "Score in C").
+    #[arg(long)]
+    concert_pitch_hint: Option<String>,
+    /// Explicitly run opt-in instrument registry & concert-pitch resolution on existing part names.
+    #[arg(long, default_value_t = false)]
+    infer_instruments: bool,
 }
 
 #[derive(Args, Debug)]
@@ -227,6 +239,16 @@ struct Bekern2MusicxmlArgs {
     /// closers, fall back malformed headers, and skip unknown tokens.
     #[arg(long, default_value_t = false)]
     lenient: bool,
+    /// Optional comma-separated part/instrument names applied in part order
+    /// (enables opt-in instrument metadata & concert-pitch guard resolution).
+    #[arg(long)]
+    part_names: Option<String>,
+    /// Optional page/header hint for the concert-pitch guard (e.g. "Concert Pitch", "Score in C").
+    #[arg(long)]
+    concert_pitch_hint: Option<String>,
+    /// Explicitly run opt-in instrument registry & concert-pitch resolution on existing part names.
+    #[arg(long, default_value_t = false)]
+    infer_instruments: bool,
 }
 
 #[derive(Args, Debug)]
@@ -438,12 +460,30 @@ fn bekern_default_stem(input: &Path) -> String {
     stem.strip_suffix("-bekern").unwrap_or(&stem).to_string()
 }
 
+fn apply_instrument_options(
+    score: &mut ScoreInput,
+    part_names: Option<&str>,
+    concert_pitch_hint: Option<&str>,
+    infer_instruments: bool,
+) {
+    if let Some(names) = part_names {
+        apply_part_names(score, names);
+    }
+    if part_names.is_some() || concert_pitch_hint.is_some() || infer_instruments {
+        let hints: Vec<&str> = concert_pitch_hint
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let _ = resolve_score_instruments(score, &hints);
+    }
+}
+
 fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
     let text =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
     // Link-faithful decode: the strict-xml oracle compares tie
     // segments, so every tie link must render as its own note.
-    let input = if a.lenient {
+    let mut input = if a.lenient {
         let (decoded, warnings) = decode_bekern_unmerged_lenient(&text)
             .map_err(|e| format!("{}: {e}", a.input.display()))?;
         if !warnings.is_empty() {
@@ -460,6 +500,12 @@ fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
     } else {
         decode_bekern_unmerged(&text).map_err(|e| format!("{}: {e}", a.input.display()))?
     };
+    apply_instrument_options(
+        &mut input,
+        a.part_names.as_deref(),
+        a.concert_pitch_hint.as_deref(),
+        a.infer_instruments,
+    );
     let stem = a
         .stem
         .clone()
@@ -737,7 +783,7 @@ fn cmd_split(a: &SplitArgs) -> Result<(), Err> {
 fn cmd_bekern_decode(a: &BekernDecodeArgs) -> Result<(), Err> {
     let text =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
-    let score = if a.lenient {
+    let mut score = if a.lenient {
         let (decoded, warnings) =
             decode_bekern_lenient(&text).map_err(|e| format!("{}: {e}", a.input.display()))?;
         if !warnings.is_empty() {
@@ -754,6 +800,12 @@ fn cmd_bekern_decode(a: &BekernDecodeArgs) -> Result<(), Err> {
     } else {
         decode_bekern(&text).map_err(|e| format!("{}: {e}", a.input.display()))?
     };
+    apply_instrument_options(
+        &mut score,
+        a.part_names.as_deref(),
+        a.concert_pitch_hint.as_deref(),
+        a.infer_instruments,
+    );
     let n: usize = score.parts.iter().map(|p| p.notes.len()).sum();
     write_file(&a.out, serde_json::to_string_pretty(&score)?.as_bytes())?;
     println!(
@@ -826,6 +878,9 @@ mod cli_tests {
             stem,
             lattice_in: None,
             lenient: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
         })
         .expect("bekern2musicxml succeeds");
         (dir, out)
@@ -937,6 +992,9 @@ mod cli_tests {
             stem: Some("page".to_string()),
             lattice_in: None,
             lenient: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
         })
         .expect("bekern2musicxml succeeds");
 
@@ -974,6 +1032,9 @@ mod cli_tests {
             stem: None,
             lattice_in: None,
             lenient: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
         })
         .expect_err("truncated stream must fail");
         assert!(
@@ -1007,6 +1068,9 @@ mod cli_tests {
             stem: Some("page".to_string()),
             lattice_in: Some(lat),
             lenient: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
         })
         .expect("bekern2musicxml with lattice succeeds");
         let text = fs::read_to_string(out.join("page_lattice.json")).expect("sidecar written");
@@ -1040,6 +1104,9 @@ mod cli_tests {
             stem: Some("page".to_string()),
             lattice_in: Some(lat),
             lenient: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
         })
         .expect_err("bad lattice must fail");
         assert!(
@@ -1064,6 +1131,9 @@ mod cli_tests {
             stem: Some("blank".to_string()),
             lattice_in: None,
             lenient: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
         })
         .expect("bekern2musicxml abstains cleanly on zero-note all-bar-rest page");
         let xml = fs::read_to_string(out.join("blank.musicxml")).expect("read musicxml");
@@ -1088,6 +1158,9 @@ mod cli_tests {
             stem: Some("noisy".to_string()),
             lattice_in: None,
             lenient: true,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
         })
         .expect("lenient bekern2musicxml succeeds on noisy stream");
         let xml = fs::read_to_string(out.join("noisy.musicxml")).expect("read musicxml");

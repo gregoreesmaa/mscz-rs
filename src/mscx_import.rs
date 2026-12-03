@@ -11,7 +11,10 @@
 //! - `<Dynamic>`, `<Lyrics>`, `<Harmony>`, `<Tempo>`,
 //!   `<Spanner type="HairPin">`, `<Spanner type="Ottava">`, and `<Spanner type="Volta">`
 
-use crate::{MeasureAttr, NoteInput, PartInput, ScoreInput, TimeSig, TimedEvent, SCORE_DIVISIONS};
+use crate::{
+    FullPartExt, MeasureAttr, NoteInput, PartInput, ScoreInput, TimeSig, TimedEvent,
+    SCORE_DIVISIONS,
+};
 
 /// Convert a MuseScore line-of-fifths Tonal Pitch Class (`C=14`, `G=15`,
 /// `F=13`, `F#=20`, `Bb=12`, ...) into `(step, alter)`.
@@ -463,6 +466,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
     let mut title: Option<String> = None;
     let mut composer: Option<String> = None;
     let mut staff_names: Vec<String> = Vec::new();
+    let mut staff_full_exts: Vec<Option<Box<FullPartExt>>> = Vec::new();
     let mut content_staves: Vec<XmlChild<'_>> = Vec::new();
 
     for ch in &score_children {
@@ -480,15 +484,14 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
             }
             "Part" => {
                 let p_children = direct_children(ch.inner);
+                let inst_elem = p_children.iter().find(|c| c.name == "Instrument");
                 let track_name = p_children
                     .iter()
                     .find(|c| c.name == "trackName")
                     .map(|c| unescape_xml(c.inner.trim()))
                     .filter(|s| !s.is_empty())
                     .or_else(|| {
-                        p_children
-                            .iter()
-                            .find(|c| c.name == "Instrument")
+                        inst_elem
                             .and_then(|inst| {
                                 child_text(inst.inner, "longName")
                                     .or_else(|| child_text(inst.inner, "trackName"))
@@ -496,6 +499,47 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or_else(|| format!("Part {}", staff_names.len() + 1));
+                let full_ext = inst_elem.and_then(|inst| {
+                    let short_name = child_text(inst.inner, "shortName").filter(|s| !s.is_empty());
+                    let instrument_sound =
+                        child_text(inst.inner, "instrumentId").filter(|s| !s.is_empty());
+                    let dia = child_text(inst.inner, "transposeDiatonic")
+                        .and_then(|s| s.parse::<i32>().ok());
+                    let chr = child_text(inst.inner, "transposeChromatic")
+                        .and_then(|s| s.parse::<i32>().ok());
+                    let transpose = match (dia, chr) {
+                        (Some(d), Some(c)) if d != 0 || c != 0 => Some((d, c)),
+                        (None, Some(c)) if c != 0 => Some((0, c)),
+                        _ => None,
+                    };
+                    let midi_program = direct_children(inst.inner)
+                        .into_iter()
+                        .find(|c| c.name == "Channel")
+                        .and_then(|ch_el| {
+                            direct_children(ch_el.inner)
+                                .into_iter()
+                                .find(|c| c.name == "program")
+                                .and_then(|p| attr_value(p.attrs, "value"))
+                                .and_then(|v| v.parse::<u8>().ok())
+                        })
+                        .filter(|&p| p > 0)
+                        .map(|p| p.saturating_add(1).min(128));
+                    if short_name.is_some()
+                        || instrument_sound.is_some()
+                        || transpose.is_some()
+                        || midi_program.is_some()
+                    {
+                        Some(Box::new(FullPartExt {
+                            short_name,
+                            instrument_sound,
+                            midi_program,
+                            transpose,
+                            ..Default::default()
+                        }))
+                    } else {
+                        None
+                    }
+                });
                 let n_staves = p_children
                     .iter()
                     .filter(|c| c.name == "Staff")
@@ -503,6 +547,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                     .max(1);
                 for _ in 0..n_staves {
                     staff_names.push(track_name.clone());
+                    staff_full_exts.push(full_ext.clone());
                 }
             }
             "Staff" => {
@@ -1045,6 +1090,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
             Some((s, l, o)) => (Some(s), Some(l), o),
             None => (None, None, None),
         };
+        let part_full = staff_full_exts.get(st_idx).cloned().flatten();
         parts.push(PartInput {
             name: part_name,
             notes,
@@ -1053,7 +1099,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
             clef_octave_change,
             key_fifths: part_key,
             measure_attrs: p_measure_attrs,
-            full: None,
+            full: part_full,
         });
     }
 
