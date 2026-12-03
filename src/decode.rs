@@ -460,6 +460,25 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
             }
             break;
         }
+        if tok == "<transpose>" {
+            j += 1;
+            if toks.get(j).and_then(|s| s.parse::<i32>().ok()).is_some()
+                && toks.get(j + 1).and_then(|s| s.parse::<i32>().ok()).is_some()
+            {
+                j += 2;
+            }
+            continue;
+        }
+        if tok == "<part_name>" {
+            j += 1;
+            while let Some(&tk) = toks.get(j) {
+                j += 1;
+                if tk == "</text_span>" {
+                    break;
+                }
+            }
+            continue;
+        }
         if tok.starts_with("clef-")
             || tok.starts_with("key")
             || tok.starts_with("time-")
@@ -1010,8 +1029,11 @@ fn decode_inner(
     let mut leading_clefs: Vec<(char, u32, Option<i32>)> = Vec::new();
     let mut leading_keys: Vec<Option<i32>> = Vec::new();
     let mut leading_part_ext: Vec<Option<Box<FullPartExt>>> = Vec::new();
+    let mut leading_part_names: Vec<Option<String>> = Vec::new();
     let mut leading_clef_oct: Option<(char, u32, i32)> = None;
     let mut cur_part_idx: u32 = 0;
+    let mut cur_part_name: Option<String> = None;
+    let mut cur_part_first_staff: usize = 0;
     let mut seen_part_tok = false;
     let mut pending_group_sym: Option<String> = None;
     let mut pending_staff_lines: Option<u32> = None;
@@ -1042,7 +1064,54 @@ fn decode_inner(
                 cur_part_idx += 1;
             }
             seen_part_tok = true;
+            cur_part_name = None;
+            cur_part_first_staff = leading_clefs.len();
             i += 1;
+            continue;
+        }
+        if t == "<part_name>" {
+            i += 1;
+            let mut words: Vec<&str> = Vec::new();
+            let mut closed = false;
+            while i < toks.len() {
+                let tk = toks[i];
+                if tk == "</text_span>" {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                if matches!(
+                    tk,
+                    "<sys>"
+                        | "<eos>"
+                        | "<part>"
+                        | "<staff-def>"
+                        | "<group>"
+                        | "<part_name>"
+                        | "<sys_lyr>"
+                        | "<harm>"
+                        | "<tempo>"
+                        | "<dir>"
+                        | "<reh>"
+                        | "<fb>"
+                ) {
+                    break;
+                }
+                words.push(tk);
+                i += 1;
+            }
+            if !closed && lenient {
+                warnings.unclosed_spans += 1;
+            }
+            let pname = words.join(" ");
+            if !pname.is_empty() {
+                cur_part_name = Some(pname.clone());
+                for slot in leading_part_names.iter_mut().skip(cur_part_first_staff) {
+                    if slot.is_none() {
+                        *slot = Some(pname.clone());
+                    }
+                }
+            }
             continue;
         }
         if t == "<staff-def>" {
@@ -1100,6 +1169,7 @@ fn decode_inner(
                 None
             };
             leading_part_ext.push(pext);
+            leading_part_names.push(cur_part_name.clone());
             if let Some(o) = oct {
                 if leading_clef_oct.is_none() {
                     leading_clef_oct = Some((sign, line, o));
@@ -1165,6 +1235,8 @@ fn decode_inner(
     let mut seg_dyns: Vec<(u32, Option<usize>, usize, f64, String)> = Vec::new();
     let mut seg_hairpins: Vec<(u32, Option<usize>, usize, f64, String)> = Vec::new();
     let mut seg_timed: Vec<(u32, Option<usize>, usize, TimedEvent)> = Vec::new();
+    let mut seg_inst_changes: Vec<(u32, Option<usize>, usize)> = Vec::new();
+    let mut seg_transposes: Vec<(u32, Option<usize>, usize, (i32, i32))> = Vec::new();
     let mut bar_rest_count: usize = 0;
     let stream_has_explicit_staff = toks[i..]
         .iter()
@@ -1649,10 +1721,30 @@ fn decode_inner(
             continue;
         }
         if t == "<inst-change>" {
-            attr_for(&mut measure_attrs, measure + 1)
-                .full
-                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
-                .inst_change = true;
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+            if onset_beats > 1e-6 {
+                let te = TimedEvent {
+                    onset_beats,
+                    kind: "inst-change".to_string(),
+                    value: "inst-change".to_string(),
+                };
+                if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                    attr_for(&mut measure_attrs, measure + 1)
+                        .timed_events
+                        .push(te);
+                } else {
+                    seg_timed.push((measure, explicit_st, target_seg, te));
+                }
+            } else if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                    .inst_change = true;
+            } else {
+                seg_inst_changes.push((measure, explicit_st, target_seg));
+            }
             i += 1;
             continue;
         }
@@ -1661,10 +1753,30 @@ fn decode_inner(
                 toks.get(i + 1).and_then(|s| s.parse::<i32>().ok()),
                 toks.get(i + 2).and_then(|s| s.parse::<i32>().ok()),
             ) {
-                attr_for(&mut measure_attrs, measure + 1)
-                    .full
-                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
-                    .transpose = Some((dia, chr));
+                let target_seg = resolve_target_seg(&toks, i + 3, seg);
+                let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+                let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+                if onset_beats > 1e-6 {
+                    let te = TimedEvent {
+                        onset_beats,
+                        kind: "transpose".to_string(),
+                        value: format!("{dia}:{chr}"),
+                    };
+                    if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                        attr_for(&mut measure_attrs, measure + 1)
+                            .timed_events
+                            .push(te);
+                    } else {
+                        seg_timed.push((measure, explicit_st, target_seg, te));
+                    }
+                } else if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                    attr_for(&mut measure_attrs, measure + 1)
+                        .full
+                        .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                        .transpose = Some((dia, chr));
+                } else {
+                    seg_transposes.push((measure, explicit_st, target_seg, (dia, chr)));
+                }
                 i += 3;
                 continue;
             }
@@ -1770,7 +1882,10 @@ fn decode_inner(
                     || tk == "<sys_lyr>"
                     || tk == "<sys_lyr"
                     || tk.starts_with("<sys_lyr:")
-                    || matches!(tk, "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>")
+                    || matches!(
+                        tk,
+                        "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                    )
                 {
                     break;
                 }
@@ -1811,6 +1926,46 @@ fn decode_inner(
                 cur_ext,
                 &mut cur_words,
             );
+            continue;
+        }
+        if t == "<part_name>" {
+            i += 1;
+            let mut words: Vec<&str> = Vec::new();
+            let mut closed = false;
+            while i < toks.len() {
+                let tk = toks[i];
+                if tk == "</text_span>" {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                if tk == "<sys>"
+                    || tk == "<eos>"
+                    || tk == "<sys_lyr>"
+                    || tk == "<sys_lyr"
+                    || tk.starts_with("<sys_lyr:")
+                    || matches!(
+                        tk,
+                        "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                    )
+                {
+                    break;
+                }
+                words.push(tk);
+                i += 1;
+            }
+            if !closed && lenient {
+                warnings.unclosed_spans += 1;
+            }
+            let pname = words.join(" ");
+            if !pname.is_empty() {
+                if leading_part_names.len() <= cur_staff_idx {
+                    leading_part_names.resize(cur_staff_idx + 1, None);
+                }
+                if leading_part_names[cur_staff_idx].is_none() {
+                    leading_part_names[cur_staff_idx] = Some(pname);
+                }
+            }
             continue;
         }
         if matches!(t, "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>") {
@@ -1871,7 +2026,10 @@ fn decode_inner(
                     || tk == "<sys_lyr>"
                     || tk == "<sys_lyr"
                     || tk.starts_with("<sys_lyr:")
-                    || matches!(tk, "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>")
+                    || matches!(
+                        tk,
+                        "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                    )
                 {
                     break;
                 }
@@ -1948,6 +2106,19 @@ fn decode_inner(
                 let mut g = scan;
                 if tok == "<part>" {
                     g += 1;
+                    if toks.get(g) == Some(&"<part_name>") {
+                        g += 1;
+                        while let Some(&ptk) = toks.get(g) {
+                            g += 1;
+                            if ptk == "</text_span>" {
+                                break;
+                            }
+                            if matches!(ptk, "<sys>" | "<eos>" | "<part>" | "<staff-def>") {
+                                g -= 1;
+                                break;
+                            }
+                        }
+                    }
                 }
                 if toks.get(g) == Some(&"<staff-def>") {
                     g += 1;
@@ -2092,6 +2263,7 @@ fn decode_inner(
                 leading_clefs.push((sign, line, oct));
                 leading_keys.push(None);
                 leading_part_ext.push(None);
+                leading_part_names.push(None);
                 if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
                     if let Some(o) = oct {
                         let a = attr_for(&mut measure_attrs, 1);
@@ -3062,7 +3234,11 @@ fn decode_inner(
             None => (None, None, None),
         };
         vec![PartInput {
-            name: "decoded".to_string(),
+            name: leading_part_names
+                .first()
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| "decoded".to_string()),
             notes: tagged_notes.into_iter().map(|(_, _, _, n)| n).collect(),
             clef_sign,
             clef_line,
@@ -3685,6 +3861,20 @@ fn decode_inner(
                 .timed_events
                 .push(te);
         }
+        for (m, explicit_st, s_idx) in seg_inst_changes {
+            let st = map_staff_seg(m, explicit_st, s_idx);
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .inst_change = true;
+        }
+        for (m, explicit_st, s_idx, tr) in seg_transposes {
+            let st = map_staff_seg(m, explicit_st, s_idx);
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .transpose = Some(tr);
+        }
         for attrs in &mut part_measure_attrs {
             attrs.sort_by_key(|a| a.measure);
         }
@@ -3701,7 +3891,11 @@ fn decode_inner(
             .zip(part_measure_attrs)
             .enumerate()
             .map(|(idx, ((&(s, l, o), notes), p_attrs))| PartInput {
-                name: format!("Staff {}", idx + 1),
+                name: leading_part_names
+                    .get(idx)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| format!("Staff {}", idx + 1)),
                 notes,
                 clef_sign: Some(s),
                 clef_line: Some(l),
@@ -3822,6 +4016,20 @@ fn decode_inner(
                 .timed_events
                 .push(te);
         }
+        for (m, _est, s_idx) in seg_inst_changes {
+            let st = staff_of(m, s_idx);
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .inst_change = true;
+        }
+        for (m, _est, s_idx, tr) in seg_transposes {
+            let st = staff_of(m, s_idx);
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .transpose = Some(tr);
+        }
         for attrs in &mut part_measure_attrs {
             attrs.sort_by_key(|a| a.measure);
         }
@@ -3840,7 +4048,11 @@ fn decode_inner(
             .zip(part_measure_attrs)
             .enumerate()
             .map(|(idx, ((&(s, l, o), notes), p_attrs))| PartInput {
-                name: format!("Staff {}", idx + 1),
+                name: leading_part_names
+                    .get(idx)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| format!("Staff {}", idx + 1)),
                 notes,
                 clef_sign: Some(s),
                 clef_line: Some(l),
@@ -6766,5 +6978,234 @@ mod tests {
         let (sc_o, _) = parse_score(&dec_o).expect("parse over_empty");
         let xml_o = to_musicxml(&sc_o, &mut Default::default());
         assert!(validate_musicxml(&xml_o).is_empty());
+    }
+
+    #[test]
+    fn part_name_token_roundtrips_single_and_multipart_headers() {
+        use super::decode_bekern_unmerged;
+        use crate::{
+            bekern::to_bekern_full,
+            has_errors,
+            musicxml_import::{bekern_events, staff_headers},
+            parse_score, to_musicxml, validate_musicxml,
+        };
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Flute</part-name></score-part>
+    <score-part id="P2"><part-name>Clarinet in Bb</part-name></score-part>
+    <score-part id="P3"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><key><fifths>2</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <transpose><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose>
+      </attributes>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice></note>
+    </measure>
+  </part>
+  <part id="P3">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><staves>2</staves><key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>2</voice><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let headers = staff_headers(xml).unwrap();
+        let events = bekern_events(xml).unwrap();
+        let (toks, skipped) = to_bekern_full(&events, &headers).unwrap();
+        assert_eq!(skipped, 0);
+        let s = toks.join(" ");
+        assert!(s.contains("<part> <part_name> Flute </text_span> <staff-def>"), "got: {s}");
+        assert!(s.contains("<part> <part_name> Clarinet in Bb </text_span> <staff-def>"), "got: {s}");
+        assert!(s.contains("<part> <part_name> Piano </text_span> <staff-def>"), "got: {s}");
+        // Piano has 2 staves under 1 part: `<part_name>` should only appear once for Piano.
+        assert_eq!(s.matches("<part_name> Piano </text_span>").count(), 1);
+
+        let dec = decode_bekern_unmerged(&s).expect("decode multipart with <part_name>");
+        assert_eq!(dec.parts.len(), 4);
+        assert_eq!(dec.parts[0].name, "Flute");
+        assert_eq!(dec.parts[1].name, "Clarinet in Bb");
+        assert_eq!(dec.parts[2].name, "Piano");
+        assert_eq!(dec.parts[3].name, "Piano");
+
+        let (score, mut losses) = parse_score(&dec).expect("parse multipart score");
+        let out_xml = to_musicxml(&score, &mut losses);
+        assert!(out_xml.contains("<part-name>Flute</part-name>"), "xml: {out_xml}");
+        assert!(out_xml.contains("<part-name>Clarinet in Bb</part-name>"), "xml: {out_xml}");
+        assert!(out_xml.contains("<part-name>Piano</part-name>"), "xml: {out_xml}");
+        assert!(!has_errors(&validate_musicxml(&out_xml)));
+
+        // Backward compatibility: legacy stream without `<part_name>` keeps default name.
+        let legacy = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 whole C 4 bar";
+        let dec_leg = decode_bekern_unmerged(legacy).expect("decode legacy 746 stream");
+        assert_eq!(dec_leg.parts[0].name, "decoded");
+    }
+
+    #[test]
+    fn midbar_transpose_paired_with_inst_change_roundtrips_doubling_swaps() {
+        use super::decode_bekern_unmerged;
+        use crate::{
+            bekern::to_bekern_full,
+            has_errors,
+            musicxml_import::{bekern_events, staff_headers},
+            parse_score, to_musicxml, validate_musicxml,
+        };
+
+        // 1. Flute <-> Piccolo mid-bar swap (0,0 -> +7,+12 at beat 2 of m1, back to 0,0 at m2).
+        let fl_picc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Flute</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice></note>
+      <direction placement="above"><direction-type><words>To Piccolo</words></direction-type></direction>
+      <attributes>
+        <transpose><diatonic>0</diatonic><chromatic>0</chromatic><octave-change>1</octave-change></transpose>
+      </attributes>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice></note>
+    </measure>
+    <measure number="2">
+      <direction placement="above"><direction-type><words>To Flute</words></direction-type></direction>
+      <attributes>
+        <transpose><diatonic>0</diatonic><chromatic>0</chromatic></transpose>
+      </attributes>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let h1 = staff_headers(fl_picc_xml).unwrap();
+        let e1 = bekern_events(fl_picc_xml).unwrap();
+        let (t1, _) = to_bekern_full(&e1, &h1).unwrap();
+        let s1 = t1.join(" ");
+        assert!(
+            s1.contains("half C 5 <inst-change> <transpose> 7 12 half D 5 bar"),
+            "expected mid-bar Flute->Piccolo swap, got: {s1}"
+        );
+        assert!(
+            s1.contains("bar <inst-change> <transpose> 0 0 voice-1 whole E 5 bar"),
+            "expected m2 Piccolo->Flute reset, got: {s1}"
+        );
+        assert!(s1.contains("<dir> @1 To Piccolo </text_span>"), "got: {s1}");
+        assert!(s1.contains("<dir> @2 To Flute </text_span>"), "got: {s1}");
+
+        let dec1 = decode_bekern_unmerged(&s1).expect("decode Flute<->Piccolo");
+        assert_eq!(dec1.parts[0].name, "Flute");
+        let m1_attr = dec1.measure_attrs.iter().find(|a| a.measure == 1).expect("m1 timed events");
+        assert!(
+            m1_attr.timed_events.iter().any(|te| te.kind == "inst-change" && approx(te.onset_beats, 2.0)),
+            "m1 timed_events missing mid-bar inst-change: {:?}",
+            m1_attr.timed_events
+        );
+        assert!(
+            m1_attr.timed_events.iter().any(|te| te.kind == "transpose" && te.value == "7:12" && approx(te.onset_beats, 2.0)),
+            "m1 timed_events missing mid-bar transpose 7:12: {:?}",
+            m1_attr.timed_events
+        );
+        let m2_attr = dec1.measure_attrs.iter().find(|a| a.measure == 2).expect("m2 attrs");
+        assert_eq!(m2_attr.full.as_deref().and_then(|f| f.transpose), Some((0, 0)));
+        assert!(m2_attr.full.as_deref().is_some_and(|f| f.inst_change));
+
+        let (sc1, mut l1) = parse_score(&dec1).expect("parse Flute<->Piccolo");
+        let xml1 = to_musicxml(&sc1, &mut l1);
+        assert!(xml1.contains("<octave-change>1</octave-change>"), "xml1: {xml1}");
+        assert!(xml1.contains("<transpose><diatonic>0</diatonic><chromatic>0</chromatic></transpose>"), "xml1: {xml1}");
+        assert!(!has_errors(&validate_musicxml(&xml1)));
+
+        // 2. Multi-staff Clarinet in Bb (-1,-2) -> Bass Clarinet (-8,-14) & Alto Sax (-5,-9) -> Tenor Sax (-8,-14).
+        let doubling_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Clarinet in Bb</part-name></score-part>
+    <score-part id="P2"><part-name>Alto Saxophone</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><key><fifths>2</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <transpose><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose>
+      </attributes>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note>
+      <direction placement="above"><direction-type><words>Take Bass Clarinet</words></direction-type></direction>
+      <attributes>
+        <transpose><diatonic>-1</diatonic><chromatic>-2</chromatic><octave-change>-1</octave-change></transpose>
+      </attributes>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><key><fifths>3</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <transpose><diatonic>-5</diatonic><chromatic>-9</chromatic></transpose>
+      </attributes>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note>
+      <direction placement="above"><direction-type><words>To Tenor Sax</words></direction-type></direction>
+      <attributes>
+        <transpose><diatonic>-1</diatonic><chromatic>-2</chromatic><octave-change>-1</octave-change></transpose>
+      </attributes>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let h2 = staff_headers(doubling_xml).unwrap();
+        let e2 = bekern_events(doubling_xml).unwrap();
+        let (t2, _) = to_bekern_full(&e2, &h2).unwrap();
+        let s2 = t2.join(" ");
+        assert!(s2.contains("<transpose> -1 -2"), "got: {s2}");
+        assert!(s2.contains("<transpose> -5 -9"), "got: {s2}");
+        assert_eq!(s2.matches("<inst-change> <transpose> -8 -14").count(), 2, "got: {s2}");
+
+        let dec2 = decode_bekern_unmerged(&s2).expect("decode doubling 2-part");
+        assert_eq!(dec2.parts.len(), 2);
+        assert_eq!(dec2.parts[0].name, "Clarinet in Bb");
+        assert_eq!(dec2.parts[1].name, "Alto Saxophone");
+        for (idx, p) in dec2.parts.iter().enumerate() {
+            let m1 = p.measure_attrs.iter().find(|a| a.measure == 1).expect("part m1 attrs");
+            assert!(
+                m1.timed_events.iter().any(|te| te.kind == "transpose" && te.value == "-8:-14" && approx(te.onset_beats, 2.0)),
+                "part {idx} missing mid-bar transpose -8:-14: {:?}",
+                m1.timed_events
+            );
+        }
+        let (sc2, mut l2) = parse_score(&dec2).expect("parse doubling 2-part");
+        let xml2 = to_musicxml(&sc2, &mut l2);
+        assert_eq!(xml2.matches("<octave-change>-1</octave-change>").count(), 2, "xml2: {xml2}");
+        assert!(!has_errors(&validate_musicxml(&xml2)));
     }
 }

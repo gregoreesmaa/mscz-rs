@@ -455,6 +455,18 @@ fn to_bekern_inner(
                 }
                 if cur_part != Some(hf.part_index) {
                     out.push("<part>".to_string());
+                    if let Some(pname) = hf
+                        .part_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push("<part_name>".to_string());
+                        for w in pname.split_whitespace() {
+                            out.push(w.to_string());
+                        }
+                        out.push("</text_span>".to_string());
+                    }
                     cur_part = Some(hf.part_index);
                 }
                 out.push("<staff-def>".to_string());
@@ -539,6 +551,8 @@ fn to_bekern_inner(
         std::collections::HashMap::new();
     let mut skipped_mrep: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut skipped_inst_change: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut skipped_transpose: std::collections::HashMap<u32, (i32, i32)> =
+        std::collections::HashMap::new();
     let mut skipped_nav: std::collections::HashMap<u32, Vec<String>> =
         std::collections::HashMap::new();
     let mut skipped_num_hp: std::collections::HashMap<u32, Vec<String>> =
@@ -611,6 +625,9 @@ fn to_bekern_inner(
                 }
                 if ef.inst_change.is_some() {
                     skipped_inst_change.insert(e.measure);
+                }
+                if let Some(tr) = ef.transpose_change {
+                    skipped_transpose.insert(e.measure, tr);
                 }
                 if !ef.navigation.is_empty() {
                     skipped_nav
@@ -855,9 +872,6 @@ fn to_bekern_inner(
                     };
                     out.push(tok.to_string());
                 }
-                if skipped_inst_change.remove(&e.measure) {
-                    out.push("<inst-change>".to_string());
-                }
                 if let Some(navs) = skipped_nav.remove(&e.measure) {
                     out.extend(navs);
                 }
@@ -876,9 +890,6 @@ fn to_bekern_inner(
                             _ => "mrep-1",
                         };
                         out.push(tok.to_string());
-                    }
-                    if ef.inst_change.is_some() {
-                        out.push("<inst-change>".to_string());
                     }
                     for nav in &ef.navigation {
                         out.push(nav.clone());
@@ -912,6 +923,44 @@ fn to_bekern_inner(
         } else {
             None
         };
+        if full {
+            // Emit `<inst-change>` paired with mid-piece / mid-bar `<transpose>`
+            // AFTER any `<staff>` transition so multi-staff doubling swaps attach
+            // to the owning staff at the exact beat position.
+            let mut emitted_inst_change = false;
+            if skipped_inst_change.remove(&e.measure) {
+                out.push("<inst-change>".to_string());
+                emitted_inst_change = true;
+            }
+            if !emitted_inst_change
+                && e.full
+                    .as_deref()
+                    .is_some_and(|ef| ef.inst_change.is_some())
+            {
+                out.push("<inst-change>".to_string());
+            }
+            let open_tr = open_head
+                .and_then(|h| h.full.as_deref())
+                .and_then(|hf| hf.transpose);
+            let mut emitted_transpose = false;
+            if let Some((dia, chr)) = skipped_transpose.remove(&e.measure) {
+                if !(is_beat_zero_start && open_tr == Some((dia, chr))) {
+                    out.push("<transpose>".to_string());
+                    out.push(dia.to_string());
+                    out.push(chr.to_string());
+                    emitted_transpose = true;
+                }
+            }
+            if !emitted_transpose {
+                if let Some((dia, chr)) = e.full.as_deref().and_then(|ef| ef.transpose_change) {
+                    if !(is_beat_zero_start && open_tr == Some((dia, chr))) {
+                        out.push("<transpose>".to_string());
+                        out.push(dia.to_string());
+                        out.push(chr.to_string());
+                    }
+                }
+            }
+        }
         if is_beat_zero_start {
             // Beat-0 attributes/directions before `voice-N` (canonical legacy order).
             if let Some((sign, line, oct)) = skipped_clef.remove(&e.measure) {

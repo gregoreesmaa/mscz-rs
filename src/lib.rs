@@ -2247,6 +2247,18 @@ fn write_midbar_attr_xml(out: &mut String, kind: &str, value: &str, staff_num: O
                 out.push_str("      </attributes>\n");
             }
         }
+        "transpose" => {
+            if let Some((d_s, c_s)) = value.split_once(':') {
+                if let (Ok(dia), Ok(chr)) = (d_s.parse::<i32>(), c_s.parse::<i32>()) {
+                    let (rem_dia, rem_chr, oct, _, _) =
+                        resolve_transpose_components(Some((dia, chr)), None)
+                            .unwrap_or((0, 0, None, 0, 0));
+                    out.push_str("      <attributes>\n");
+                    write_transpose_xml(out, rem_dia, rem_chr, oct);
+                    out.push_str("      </attributes>\n");
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -2723,7 +2735,19 @@ fn write_timed_event_xml(
         "fb" => {
             write_figured_bass_xml(out, &ev.value);
         }
-        "clef" | "key" | "time" => write_midbar_attr_xml(out, &ev.kind, &ev.value, staff_num),
+        "inst-change" => {
+            out.push_str("      <direction placement=\"above\"><direction-type><words print-object=\"no\">inst-change</words></direction-type>");
+            if let Some(off) = offset_ticks.filter(|&o| o != 0) {
+                let _ = write!(out, "<offset>{off}</offset>");
+            }
+            if let Some(st) = staff_num {
+                let _ = write!(out, "<staff>{st}</staff>");
+            }
+            out.push_str("</direction>\n");
+        }
+        "clef" | "key" | "time" | "transpose" => {
+            write_midbar_attr_xml(out, &ev.kind, &ev.value, staff_num);
+        }
         _ => {}
     }
 }
@@ -3201,9 +3225,9 @@ pub fn to_musicxml_version(
                     .or_else(|| s_attrs.and_then(|a| a.time));
                 let cur_mrep = m_full.and_then(|f| f.measure_repeat);
                 let stop_mrep = measure_repeat_open && cur_mrep.is_none();
-                let mid_transpose = m_full
-                    .and_then(|f| f.transpose)
-                    .and_then(|t| resolve_transpose_components(Some(t), None));
+                let mid_transpose = m_full.and_then(|f| f.transpose).map(|t| {
+                    resolve_transpose_components(Some(t), None).unwrap_or((0, 0, None, 0, 0))
+                });
                 let has_mstyle = m_full.is_some_and(|f| f.multirest.is_some())
                     || cur_mrep.is_some()
                     || stop_mrep;
@@ -4422,7 +4446,10 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                     .unwrap_or(&part.name);
                                 let tr = mf
                                     .transpose
-                                    .and_then(|t| resolve_transpose_components(Some(t), None))
+                                    .map(|t| {
+                                        resolve_transpose_components(Some(t), None)
+                                            .unwrap_or((0, 0, None, 0, 0))
+                                    })
                                     .or_else(|| {
                                         spec_opt.and_then(|s| {
                                             resolve_transpose_components(

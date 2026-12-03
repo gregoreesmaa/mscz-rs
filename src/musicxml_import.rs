@@ -715,6 +715,10 @@ pub struct FullBekernNoteExt {
     pub multirest: Option<u32>,
     pub measure_repeat: Option<u32>,
     pub inst_change: Option<String>,
+    /// Mid-piece / mid-bar transposition change `(total_diatonic, total_chromatic)`
+    /// (written-to-sounding, e.g. Flute -> Piccolo `(7, 12)`, Piccolo -> Flute `(0, 0)`,
+    /// Clarinet in Bb -> Bass Clarinet `(-8, -14)`).
+    pub transpose_change: Option<(i32, i32)>,
     pub navigation: Vec<String>,
     // Layer 1
     pub microtone: Option<String>,
@@ -1326,10 +1330,12 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
         let mut pend_volta: Option<String> = None;
         // `bekern-full` pending Layer 0/2/3 state for this part.
         let mut cur_instrument: Option<String> = None;
+        let mut cur_transpose: (i32, i32) = (0, 0);
         let mut active_15_dir: Option<&'static str> = None; // "15ma" or "15mb"
         let mut pend_multirest: Option<u32> = None;
         let mut pend_mrep: Option<u32> = None;
         let mut pend_inst_change: Option<String> = None;
+        let mut pend_transpose: Option<(i32, i32)> = None;
         let mut pend_nav: Vec<String> = Vec::new();
         let mut pend_num_hairpins: Vec<String> = Vec::new();
         let mut pend_ottava_15: Vec<String> = Vec::new();
@@ -1466,6 +1472,14 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         }
                         if let Some(mrep) = a.measure_repeat {
                             pend_mrep = Some(mrep);
+                        }
+                        if let Some(tr) = a.transpose {
+                            let is_initial_header =
+                                measure == 1 && cursor == 0 && last_plain.is_none();
+                            if !is_initial_header && tr != cur_transpose {
+                                pend_transpose = Some(tr);
+                            }
+                            cur_transpose = tr;
                         }
                     }
                     Item::NewPage(_) | Item::NewSystem => {}
@@ -1664,6 +1678,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                 || pend_multirest.is_some()
                                 || pend_mrep.is_some()
                                 || pend_inst_change.is_some()
+                                || pend_transpose.is_some()
                                 || !pend_nav.is_empty()
                                 || !pend_num_hairpins.is_empty()
                                 || !pend_ottava_15.is_empty()
@@ -1685,6 +1700,9 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                 }
                                 if let Some(ic) = pend_inst_change.take() {
                                     f.inst_change = Some(ic);
+                                }
+                                if let Some(tr) = pend_transpose.take() {
+                                    f.transpose_change = Some(tr);
                                 }
                                 if !pend_nav.is_empty() {
                                     f.navigation.append(&mut pend_nav);
@@ -3545,6 +3563,17 @@ fn parse_direction(s: &str) -> DirEv {
             }
         } else if wl == "inst-change" || wl.starts_with("muta in ") {
             inst_change = Some(wt.to_string());
+        } else if let Some(rest_inst) = wl
+            .strip_prefix("mut. in ")
+            .or_else(|| wl.strip_prefix("change to "))
+            .or_else(|| wl.strip_prefix("switch to "))
+            .or_else(|| wl.strip_prefix("take "))
+            .or_else(|| wl.strip_prefix("to "))
+        {
+            if crate::instrument::match_instrument(rest_inst).is_some() {
+                inst_change = Some(wt.to_string());
+            }
+            text_spans.push(("<dir>".to_string(), wt.to_string()));
         } else if !wt.is_empty() {
             let is_tempo = s.contains("<sound") && s.contains("tempo=")
                 || matches!(
