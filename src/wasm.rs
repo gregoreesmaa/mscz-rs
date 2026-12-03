@@ -73,7 +73,6 @@ fn is_text_span_stop(tok: &str) -> bool {
         || tok == "<staff-def>"
         || tok == "<transpose>"
         || is_text_span_start(tok)
-        || is_bar_token(tok)
 }
 
 /// Stitch a UniOMR full-page `bekern+` token stream (which may contain `<sys>`
@@ -1040,6 +1039,19 @@ mod tests {
             stitched_txt.matches("time-4-4").count(),
             1,
             "text span corrupted active_time: {stitched_txt}"
+        );
+
+        // 3. English word `bar` inside a Layer-3 text span must not prematurely break out.
+        let raw_word_bar = "clef-G-2 key+0 time-4-4 whole C 4 <dir> @0 next bar key+5 </text_span> bar <sys> clef-G-2 key+0 time-4-4 whole D 4 bar-light-heavy";
+        let stitched_word_bar = stitch_uni_bekern(raw_word_bar);
+        assert!(
+            stitched_word_bar.contains("<dir> @0 next bar key+5 </text_span>"),
+            "text span containing `bar` must be emitted verbatim: {stitched_word_bar}"
+        );
+        assert_eq!(
+            stitched_word_bar.matches("key+0").count(),
+            1,
+            "word `bar` inside text span prematurely broke out and corrupted active_keys: {stitched_word_bar}"
         );
     }
 }

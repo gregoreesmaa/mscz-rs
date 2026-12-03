@@ -152,7 +152,6 @@ fn is_text_span_stop(tok: &str) -> bool {
         || tok == "<staff-def>"
         || tok == "<transpose>"
         || is_text_span_start(tok)
-        || is_barline_tok(tok)
 }
 
 /// Stitch consecutive pages of `bekern+` / `bekern-full` into a single `<sys>`-joined stream.
@@ -4752,6 +4751,20 @@ mod tests {
             p2_out.matches("key+0").count(),
             2,
             "page 2 should inherit key+0 on both staves: {p2_out}"
+        );
+    }
+
+    #[test]
+    fn stitch_pages_text_span_with_word_bar_does_not_break_out() {
+        let p1 = "clef-G-2 key+0 time-4-4 voice-1 whole C 5 <dir> @0 next bar key+5 </text_span> bar";
+        let p2 = "clef-G-2 voice-1 whole D 5 bar-light-heavy";
+        let stitched = super::stitch_pages_bekern(&[p1, p2]);
+        let parts: Vec<&str> = stitched.split("<sys>").collect();
+        assert_eq!(parts.len(), 2, "stitched: {stitched}");
+        let p2_out = parts[1].trim();
+        assert!(
+            p2_out.contains("key+0") && !p2_out.contains("key+5"),
+            "word `bar` inside text span prematurely broke out and leaked key+5: {p2_out}"
         );
     }
 }
