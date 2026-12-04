@@ -1333,6 +1333,27 @@ fn decode_inner(
         }
     }
 
+    // Flat legacy headers with multiple clefs and a single trailing key token
+    // (e.g. `clef-G-2 clef-C-3 clef-F-4 key+1`) record `Some(fifths)` only on
+    // the last slot of `leading_keys`, leaving staves 0..N-1 at `None` (key 0).
+    // Broadcast that single key to all leading staves when `!seen_part_tok`,
+    // while keeping `<part> <staff-def>` per-staff keys completely independent.
+    if !seen_part_tok && leading_keys.len() > 1 {
+        if let Some(&Some(fifths)) = leading_keys.last() {
+            if leading_keys[..leading_keys.len() - 1]
+                .iter()
+                .all(Option::is_none)
+            {
+                for slot in &mut leading_keys {
+                    if slot.is_none() {
+                        *slot = Some(fifths);
+                    }
+                }
+                key_fifths = fifths;
+            }
+        }
+    }
+
     let mut tagged_notes: Vec<(u32, usize, usize, NoteInput)> = Vec::new();
     let mut measure_attrs: Vec<MeasureAttr> = Vec::new();
     let mut seg_clefs: Vec<(u32, Option<usize>, usize, char, u32, Option<i32>)> = Vec::new();
@@ -2543,6 +2564,17 @@ fn decode_inner(
                 if let Some(slot) = leading_keys.last_mut() {
                     *slot = Some(fifths);
                     if leading_keys.len() == 1 {
+                        key_fifths = fifths;
+                    } else if !seen_part_tok
+                        && leading_keys[..leading_keys.len() - 1]
+                            .iter()
+                            .all(Option::is_none)
+                    {
+                        for s in &mut leading_keys {
+                            if s.is_none() {
+                                *s = Some(fifths);
+                            }
+                        }
                         key_fifths = fifths;
                     }
                 } else {
@@ -7770,5 +7802,45 @@ mod tests {
         assert!(!p2_xml.contains("Allegro"), "P2 xml must not contain Allegro: {p2_xml}");
         assert!(p2_xml.contains("dolce"), "P2 xml missing dolce: {p2_xml}");
         assert!(!crate::has_errors(&crate::validate_musicxml(&xml)));
+    }
+
+    #[test]
+    fn decode_flat_header_single_key_broadcasts_to_all_staves() {
+        // Flat legacy header: multiple clefs followed by a single `key+1` must
+        // broadcast fifths = 1 to ALL staves (not just the last staff).
+        let flat = "clef-G-2 clef-C-3 clef-F-4 key+1 time-4-4 \
+            whole G 4 <staff> whole C 4 <staff> whole G 2";
+        let decoded = super::decode_bekern_unmerged(flat).expect("decode flat multi-clef header");
+        assert_eq!(decoded.key_fifths, 1, "score key_fifths should be 1");
+        assert_eq!(decoded.parts.len(), 3, "expected 3 staves");
+        for (idx, part) in decoded.parts.iter().enumerate() {
+            assert_eq!(
+                part.key_fifths,
+                Some(1),
+                "flat header staff {} lost key+1: {:?}",
+                idx + 1,
+                part.key_fifths
+            );
+        }
+        let (sc, mut losses) = crate::parse_score(&decoded).expect("parse flat score");
+        let xml = crate::to_musicxml(&sc, &mut losses);
+        assert_eq!(
+            xml.matches("<fifths>1</fifths>").count(),
+            3,
+            "all 3 parts in MusicXML should carry <fifths>1</fifths>:\n{xml}"
+        );
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml)));
+
+        // Explicit `<part> <staff-def>` headers must keep per-staff keys independent.
+        let structured = "<part> <staff-def> clef-G-2 \
+            <part> <staff-def> clef-C-3 \
+            <part> <staff-def> clef-F-4 key+1 time-4-4 \
+            whole G 4 <staff> whole C 4 <staff> whole G 2";
+        let dec_struct =
+            super::decode_bekern_unmerged(structured).expect("decode structured per-part keys");
+        assert_eq!(dec_struct.parts.len(), 3);
+        assert_eq!(dec_struct.parts[0].key_fifths, None);
+        assert_eq!(dec_struct.parts[1].key_fifths, None);
+        assert_eq!(dec_struct.parts[2].key_fifths, Some(1));
     }
 }

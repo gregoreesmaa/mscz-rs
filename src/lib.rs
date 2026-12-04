@@ -2579,6 +2579,9 @@ fn parse_metronome_tempo(val: &str) -> Option<(&str, usize, &str, f64)> {
     let rhs = rhs.trim();
     let unit = lhs.trim_end_matches('.');
     let dots = lhs.len() - unit.len();
+    if dots > 2 {
+        return None;
+    }
     let unit_mult = match unit {
         "long" => 16.0,
         "breve" => 8.0,
@@ -2592,8 +2595,14 @@ fn parse_metronome_tempo(val: &str) -> Option<(&str, usize, &str, f64)> {
         "128th" => 0.03125,
         _ => return None,
     };
+    if rhs.is_empty()
+        || !rhs.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || rhs.bytes().filter(|&b| b == b'.').count() > 1
+    {
+        return None;
+    }
     let pm: f64 = rhs.parse().ok()?;
-    if !pm.is_finite() || pm <= 0.0 {
+    if !pm.is_finite() || !(10.0..=400.0).contains(&pm) {
         return None;
     }
     let dot_mult = 2.0 - 0.5_f64.powi(dots as i32);
@@ -2848,6 +2857,34 @@ fn write_timed_event_xml(
         }
         _ => {}
     }
+}
+
+/// Deduplicate identical Layer-3 / direction events at the same `(tick, kind, normalized_value)`
+/// within a single `(measure, staff)` bucket, preserving first-seen order.
+fn dedup_timed_events<'a>(timed: &mut Vec<(i64, &'a TimedEvent)>) {
+    let mut seen: std::collections::HashSet<(i64, &'static str, String)> =
+        std::collections::HashSet::new();
+    timed.retain(|&(tick, te)| {
+        let canon_kind: Option<&'static str> = match te.kind.as_str() {
+            "tempo" => Some("tempo"),
+            "dir" => Some("dir"),
+            "reh" => Some("reh"),
+            "harm" | "harmony" => Some("harm"),
+            "fb" => Some("fb"),
+            "dynamic" => Some("dynamic"),
+            _ => None,
+        };
+        if let Some(ck) = canon_kind {
+            let norm = te
+                .value
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            seen.insert((tick, ck, norm))
+        } else {
+            true
+        }
+    });
 }
 
 /// Emit a voice's segments while interleaving cursor-anchored `timed_events` at their
@@ -3444,6 +3481,7 @@ pub fn to_musicxml_version(
                 }
             }
             timed.sort_by_key(|(tick, _)| *tick);
+            dedup_timed_events(&mut timed);
             if let Some(a) = s_attrs {
                 if !s_has_timed_dyn {
                     for d in a.all_dynamics() {
@@ -3773,6 +3811,7 @@ pub fn to_musicxml_version(
                 }
             }
             timed1.sort_by_key(|(tick, _)| *tick);
+            dedup_timed_events(&mut timed1);
             if let Some(a) = s_attrs {
                 if !s_has_timed_dyn {
                     for d in a.all_dynamics() {
@@ -3858,6 +3897,7 @@ pub fn to_musicxml_version(
                 }
             }
             timed2.sort_by_key(|(tick, _)| *tick);
+            dedup_timed_events(&mut timed2);
             if let Some(a) = p2_attrs {
                 if !p2_has_timed_dyn {
                     for d in a.all_dynamics() {
@@ -4791,6 +4831,14 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         }
                     }
                     m_harms.sort_by_key(|&(off, _)| off);
+                    {
+                        let mut seen_h: std::collections::HashSet<(i64, String)> =
+                            std::collections::HashSet::new();
+                        m_harms.retain(|&(off, val)| {
+                            let norm = val.split_whitespace().collect::<Vec<_>>().join(" ");
+                            seen_h.insert((off, norm))
+                        });
+                    }
                     m_inst_changes.sort_by_key(|&(off, _, _)| off);
                 }
                 let mut hi = 0usize;
@@ -6938,5 +6986,140 @@ mod tests {
             mscx.contains("<transposeChromatic>12</transposeChromatic>"),
             "trailing transpose on InstrumentChange was dropped:\n{mscx}"
         );
+    }
+
+    #[test]
+    fn musicxml_deduplicates_identical_layer3_directions_at_same_onset() {
+        let input = ScoreInput {
+            title: Some("Layer-3 Dedup".to_string()),
+            divisions: 4,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            key_fifths: 0,
+            notes: vec![
+                NoteInput {
+                    pitch: Some("C4".to_string()),
+                    onset: 0.0,
+                    dur: 2.0,
+                    voice: 1,
+                    ..Default::default()
+                },
+                NoteInput {
+                    pitch: Some("D4".to_string()),
+                    onset: 2.0,
+                    dur: 2.0,
+                    voice: 1,
+                    ..Default::default()
+                },
+            ],
+            measure_attrs: vec![MeasureAttr {
+                measure: 1,
+                timed_events: vec![
+                    TimedEvent { onset_beats: 0.0, kind: "dir".to_string(), value: "cresc.".to_string() },
+                    TimedEvent { onset_beats: 0.0, kind: "dir".to_string(), value: "  cresc. ".to_string() },
+                    TimedEvent { onset_beats: 0.0, kind: "dir".to_string(), value: "cresc.".to_string() },
+                    TimedEvent { onset_beats: 0.0, kind: "harm".to_string(), value: "A".to_string() },
+                    TimedEvent { onset_beats: 0.0, kind: "harmony".to_string(), value: " A ".to_string() },
+                    TimedEvent { onset_beats: 0.0, kind: "harm".to_string(), value: "A".to_string() },
+                    TimedEvent { onset_beats: 0.0, kind: "tempo".to_string(), value: "Allegro".to_string() },
+                    TimedEvent { onset_beats: 0.0, kind: "tempo".to_string(), value: "Allegro".to_string() },
+                    TimedEvent { onset_beats: 0.0, kind: "reh".to_string(), value: "B".to_string() },
+                    TimedEvent { onset_beats: 0.0, kind: "reh".to_string(), value: "B".to_string() },
+                    // Same direction at a DIFFERENT onset must be kept.
+                    TimedEvent { onset_beats: 2.0, kind: "dir".to_string(), value: "cresc.".to_string() },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (score, _) = parse_score(&input).expect("parse dedup score");
+        let mut losses = LossTable::default();
+        let xml = to_musicxml(&score, &mut losses);
+        assert_eq!(
+            xml.matches("<words>cresc.</words>").count(),
+            2,
+            "expected 1 cresc. at beat 0 and 1 at beat 2:\n{xml}"
+        );
+        assert_eq!(
+            xml.matches("<harmony>").count(),
+            1,
+            "expected triple-stacked harmony to deduplicate to 1:\n{xml}"
+        );
+        assert_eq!(
+            xml.matches("<words>Allegro</words>").count(),
+            1,
+            "expected duplicate tempo to deduplicate to 1:\n{xml}"
+        );
+        assert_eq!(
+            xml.matches("<rehearsal>B</rehearsal>").count(),
+            1,
+            "expected duplicate rehearsal mark to deduplicate to 1:\n{xml}"
+        );
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+    }
+
+    #[test]
+    fn musicxml_validates_metronome_tempo_unit_and_bpm_range() {
+        // Valid metronome tempos parse cleanly.
+        assert!(parse_metronome_tempo("quarter=120").is_some());
+        assert!(parse_metronome_tempo("quarter.=60").is_some());
+        assert!(parse_metronome_tempo("eighth=10").is_some());
+        assert!(parse_metronome_tempo("half=400").is_some());
+
+        // Invalid beat-unit, out-of-range BPM, excessive dots, or scientific notation must fail.
+        assert!(parse_metronome_tempo("qiarter=120").is_none());
+        assert!(parse_metronome_tempo("quarter=9").is_none());
+        assert!(parse_metronome_tempo("quarter=401").is_none());
+        assert!(parse_metronome_tempo("quarter=0").is_none());
+        assert!(parse_metronome_tempo("quarter=-60").is_none());
+        assert!(parse_metronome_tempo("quarter=1e2").is_none());
+        assert!(parse_metronome_tempo("quarter...=120").is_none());
+
+        // End-to-end MusicXML: malformed tempo emits plain <words>, never broken <metronome>.
+        let input = ScoreInput {
+            title: Some("Tempo Validation".to_string()),
+            divisions: 4,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            key_fifths: 0,
+            notes: vec![NoteInput {
+                pitch: Some("C4".to_string()),
+                onset: 0.0,
+                dur: 4.0,
+                voice: 1,
+                ..Default::default()
+            }],
+            measure_attrs: vec![MeasureAttr {
+                measure: 1,
+                timed_events: vec![
+                    TimedEvent { onset_beats: 0.0, kind: "tempo".to_string(), value: "qiarter=120".to_string() },
+                    TimedEvent { onset_beats: 1.0, kind: "tempo".to_string(), value: "quarter=999".to_string() },
+                    TimedEvent { onset_beats: 2.0, kind: "tempo".to_string(), value: "quarter=120".to_string() },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (score, _) = parse_score(&input).expect("parse tempo validation score");
+        let mut losses = LossTable::default();
+        let xml = to_musicxml(&score, &mut losses);
+        assert_eq!(
+            xml.matches("<metronome>").count(),
+            1,
+            "only the valid quarter=120 should emit <metronome>:\n{xml}"
+        );
+        assert!(
+            xml.contains("<metronome><beat-unit>quarter</beat-unit><per-minute>120</per-minute></metronome>"),
+            "valid metronome missing:\n{xml}"
+        );
+        assert!(
+            xml.contains("<words>qiarter=120</words>"),
+            "malformed beat-unit should fall back to <words>:\n{xml}"
+        );
+        assert!(
+            xml.contains("<words>quarter=999</words>"),
+            "out-of-range BPM should fall back to <words>:\n{xml}"
+        );
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
     }
 }
