@@ -429,6 +429,10 @@ pub struct MeasureAttr {
     /// Optional `bekern-full` Layer 0 measure extensions (`None` for legacy v1/v2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full: Option<Box<FullMeasureExt>>,
+    /// True when this measure starts a new engraved system (`<sys>` in bekern),
+    /// emitted as `<print new-system="yes"/>` at the top of `<measure>`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_system: bool,
 }
 
 impl MeasureAttr {
@@ -3322,6 +3326,12 @@ pub fn to_musicxml_version(
             } else {
                 let _ = writeln!(out, "    <measure number=\"{}\">", m + 1);
             }
+            if m > 0
+                && (s_attrs.is_some_and(|a| a.new_system)
+                    || p_attrs.is_some_and(|a| a.new_system))
+            {
+                out.push_str("      <print new-system=\"yes\"/>\n");
+            }
             if m == 0 {
                 let (clef_s, clef_l, clef_oct) = if let Some(s) = part.clef_sign {
                     (s, part.clef_line.unwrap_or(2), part.clef_octave_change)
@@ -3656,6 +3666,13 @@ pub fn to_musicxml_version(
                 let _ = writeln!(out, "    <measure number=\"0\" implicit=\"yes\">");
             } else {
                 let _ = writeln!(out, "    <measure number=\"{}\">", m + 1);
+            }
+            if m > 0
+                && (s_attrs.is_some_and(|a| a.new_system)
+                    || p1_attrs.is_some_and(|a| a.new_system)
+                    || p2_attrs.is_some_and(|a| a.new_system))
+            {
+                out.push_str("      <print new-system=\"yes\"/>\n");
             }
             if m == 0 {
                 let key = p1_attrs

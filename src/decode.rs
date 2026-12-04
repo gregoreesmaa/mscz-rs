@@ -1153,6 +1153,28 @@ fn decode_inner(
             i += 1;
             continue;
         }
+        if t == "<empty>" {
+            let rest_ok = toks[i + 1..]
+                .iter()
+                .all(|&tok| matches!(tok, "<eos>" | "<pad>"));
+            if rest_ok || lenient {
+                return Ok((
+                    ScoreInput {
+                        title: None,
+                        composer: None,
+                        divisions: SCORE_DIVISIONS,
+                        time: Some(time),
+                        key_fifths: 0,
+                        parts: Vec::new(),
+                        notes: Vec::new(),
+                        part_name: None,
+                        measure_attrs: Vec::new(),
+                    },
+                    warnings,
+                ));
+            }
+            return Err("unexpected tokens after <empty>".to_string());
+        }
         if t == "<group>" {
             if let Some(&sym) = toks.get(i + 1) {
                 if matches!(sym, "brace" | "bracket" | "barline") {
@@ -3482,6 +3504,14 @@ fn decode_inner(
         seg_dyns.clear();
         seg_hairpins.clear();
         seg_timed.clear();
+    }
+
+    if !tagged_notes.is_empty() {
+        for &m in &sys_break_measures {
+            if m > 0 {
+                attr_for(&mut measure_attrs, m + 1).new_system = true;
+            }
+        }
     }
 
     measure_attrs.sort_by_key(|a| a.measure);
@@ -7842,5 +7872,73 @@ mod tests {
         assert_eq!(dec_struct.parts[0].key_fifths, None);
         assert_eq!(dec_struct.parts[1].key_fifths, None);
         assert_eq!(dec_struct.parts[2].key_fifths, Some(1));
+    }
+
+    #[test]
+    fn decode_sys_break_emits_print_new_system() {
+        // Single-staff with <sys> between measure 1 and measure 2.
+        let tok = "clef-G-2 key+0 time-4-4 whole C 4 bar <sys> whole D 4 bar whole E 4";
+        let decoded = super::decode_bekern_unmerged(tok).expect("decode single-staff sys");
+        assert!(
+            !decoded.measure_attrs.iter().any(|a| a.measure == 1 && a.new_system),
+            "measure 1 must never have new_system=true"
+        );
+        assert!(
+            decoded.measure_attrs.iter().any(|a| a.measure == 2 && a.new_system),
+            "measure 2 must have new_system=true: {:?}",
+            decoded.measure_attrs
+        );
+        assert!(
+            !decoded.measure_attrs.iter().any(|a| a.measure == 3 && a.new_system),
+            "measure 3 must not have new_system=true"
+        );
+        let (sc, mut losses) = crate::parse_score(&decoded).expect("parse single-staff sys");
+        let xml = crate::to_musicxml(&sc, &mut losses);
+        assert_eq!(
+            xml.matches("<print new-system=\"yes\"/>").count(),
+            1,
+            "expected exactly one <print new-system=\"yes\"/>:\n{xml}"
+        );
+        assert!(
+            xml.contains("<measure number=\"2\">\n      <print new-system=\"yes\"/>"),
+            "print new-system should appear at top of measure 2:\n{xml}"
+        );
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml)));
+
+        // Grand-staff piano with <sys> between measure 1 and measure 2.
+        let grand = "clef-G-2 clef-F-4 key+0 time-4-4 whole C 4 <staff> whole C 3 bar <sys> whole D 4 <staff> whole D 3";
+        let dec_g = super::decode_bekern_unmerged(grand).expect("decode grand-staff sys");
+        let (sc_g, mut losses_g) = crate::parse_score(&dec_g).expect("parse grand-staff sys");
+        let xml_g = crate::to_musicxml(&sc_g, &mut losses_g);
+        assert_eq!(
+            xml_g.matches("<print new-system=\"yes\"/>").count(),
+            1,
+            "grand-staff should emit <print new-system=\"yes\"/> on measure 2:\n{xml_g}"
+        );
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml_g)));
+    }
+
+    #[test]
+    fn decode_empty_token_produces_canonical_empty_score() {
+        for sample in [
+            "<empty>",
+            "<schema:full> <empty>",
+            "<schema:v2a> <empty> <eos>",
+            "<schema:v1> <empty>",
+        ] {
+            let m = super::decode_bekern(sample).expect("decode_bekern <empty>");
+            let u = super::decode_bekern_unmerged(sample).expect("decode_bekern_unmerged <empty>");
+            assert!(crate::is_empty_score_input(&m), "expected empty for {sample}");
+            assert!(crate::is_empty_score_input(&u), "expected empty unmerged for {sample}");
+            assert!(m.notes.is_empty() && m.parts.is_empty());
+            assert!(u.notes.is_empty() && u.parts.is_empty());
+        }
+        // Strict mode rejects trailing non-empty tokens after <empty>.
+        assert!(super::decode_bekern("<empty> quarter C 4").is_err());
+        // Canonical empty MusicXML smoke check.
+        let xml = crate::to_empty_musicxml("empty");
+        assert!(xml.contains("<score-partwise version=\"3.1\">"));
+        assert!(!xml.contains("<measure"));
+        assert!(!xml.contains("<note"));
     }
 }
