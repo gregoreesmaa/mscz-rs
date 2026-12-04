@@ -1816,9 +1816,13 @@ fn write_note_accidental_xml(out: &mut String, seg: &Segment) {
     }
 }
 
-fn write_note_pitch_xml(out: &mut String, seg: &Segment) {
+fn is_percussion_clef(sign: char) -> bool {
+    matches!(sign, 'p' | 'P' | 'X')
+}
+
+fn write_note_pitch_xml(out: &mut String, seg: &Segment, staff_unpitched: bool) {
     let full = seg.note.full.as_deref();
-    if full.is_some_and(|f| f.unpitched) {
+    if staff_unpitched || full.is_some_and(|f| f.unpitched) {
         let _ = writeln!(
             out,
             "        <unpitched><display-step>{}</display-step><display-octave>{}</display-octave></unpitched>",
@@ -1912,6 +1916,7 @@ fn push_note_xml(
     staff_num: Option<u32>,
     tremolo_2n_open: &mut bool,
     tuplet_edge: (bool, bool),
+    staff_unpitched: bool,
 ) {
     let full = seg.note.full.as_deref();
     let voice_num = voice_override.unwrap_or(seg.note.voice);
@@ -1944,7 +1949,7 @@ fn push_note_xml(
         if seg.note.rest {
             out.push_str("        <rest/>\n");
         } else {
-            write_note_pitch_xml(out, seg);
+            write_note_pitch_xml(out, seg, staff_unpitched);
         }
         let (typename, dots, shown) = quantize_duration(seg.note.dur_ticks, divisions);
         if shown != seg.note.dur_ticks {
@@ -2038,7 +2043,7 @@ fn push_note_xml(
     if seg.note.rest {
         out.push_str("        <rest/>\n");
     } else {
-        write_note_pitch_xml(out, seg);
+        write_note_pitch_xml(out, seg, staff_unpitched);
     }
     let _ = writeln!(out, "        <duration>{dur}</duration>");
     let (tie_start, tie_stop) = tie_elements(seg);
@@ -2110,8 +2115,9 @@ fn push_note_xml(
 }
 
 /// Write `<clef>` element for a recorded sign/line directly into `out`.
-/// The token spelling for a percussion clef is `p` (single char); MusicXML
-/// spells it `percussion`, and the pair re-parses to the same token.
+/// The token spelling for a percussion clef is `p` (single char; also accepts
+/// `P`/`X`), and for a TAB clef is `T`; MusicXML spells them `percussion` and
+/// `TAB`, and both re-parse to the same tokens.
 fn write_clef_xml(
     out: &mut String,
     sign: char,
@@ -2124,10 +2130,10 @@ fn write_clef_xml(
     } else {
         out.push_str("        <clef><sign>");
     }
-    if sign == 'p' {
-        out.push_str("percussion");
-    } else {
-        out.push(sign);
+    match sign {
+        'p' | 'P' | 'X' => out.push_str("percussion"),
+        'T' => out.push_str("TAB"),
+        _ => out.push(sign),
     }
     let _ = write!(out, "</sign><line>{line}</line>");
     if let Some(oct) = octave_change {
@@ -2899,6 +2905,7 @@ fn push_voice_with_timed_events(
     part_name: &str,
     staff_num: Option<u32>,
     timed: &[(i64, &TimedEvent)],
+    active_clef_sign: &mut char,
 ) {
     let mut ti = 0usize;
     let mut cur_off = 0i64;
@@ -2912,6 +2919,17 @@ fn push_voice_with_timed_events(
                 let delta = timed[ti].0 - cur_off;
                 let off = if delta > 0 { Some(delta) } else { None };
                 write_timed_event_xml(out, timed[ti].1, staff_num, off);
+                if timed[ti].1.kind == "clef" {
+                    if let Some(sign) = timed[ti]
+                        .1
+                        .value
+                        .split('-')
+                        .next()
+                        .and_then(|s| s.chars().next())
+                    {
+                        *active_clef_sign = sign;
+                    }
+                }
                 ti += 1;
             }
             // Also flush direction events falling strictly inside this note's span
@@ -2952,6 +2970,7 @@ fn push_voice_with_timed_events(
             staff_num,
             &mut tremolo_2n_open,
             tuplet_edges[si],
+            is_percussion_clef(*active_clef_sign),
         );
         if !s.chord && !s.note.grace {
             cur_off = cur_off.max(seg_off + s.dur_ticks);
@@ -2959,6 +2978,17 @@ fn push_voice_with_timed_events(
     }
     while ti < timed.len() {
         write_timed_event_xml(out, timed[ti].1, staff_num, None);
+        if timed[ti].1.kind == "clef" {
+            if let Some(sign) = timed[ti]
+                .1
+                .value
+                .split('-')
+                .next()
+                .and_then(|s| s.chars().next())
+            {
+                *active_clef_sign = sign;
+            }
+        }
         ti += 1;
     }
 }
@@ -3275,6 +3305,7 @@ pub fn to_musicxml_version(
         let layout = layout_part(score, part, losses);
         let mut measure_repeat_open = false;
         let mut open_volta: Option<String> = None;
+        let mut active_clef_sign = part.clef_sign.unwrap_or('G');
         for (m, voices) in layout.iter().enumerate() {
             let mlen = windows
                 .get(m)
@@ -3324,6 +3355,7 @@ pub fn to_musicxml_version(
                     "        <time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>"
                 );
                 write_clef_xml(&mut out, clef_s, clef_l, clef_oct, None);
+                active_clef_sign = clef_s;
                 if let Some(pf) = part.full.as_deref() {
                     if let Some(lines) = pf.staff_lines {
                         let _ = writeln!(
@@ -3396,13 +3428,15 @@ pub fn to_musicxml_version(
                         );
                     }
                     if let Some(a) = clef_src {
+                        let new_sign = a.clef_sign.unwrap_or('G');
                         write_clef_xml(
                             &mut out,
-                            a.clef_sign.unwrap_or('G'),
+                            new_sign,
                             a.clef_line.unwrap_or(2),
                             a.clef_octave_change,
                             None,
                         );
+                        active_clef_sign = new_sign;
                     }
                     if let Some((dia, chr, oct, _, _)) = mid_transpose {
                         write_transpose_xml(&mut out, dia, chr, oct);
@@ -3507,9 +3541,15 @@ pub fn to_musicxml_version(
                 }
             }
             let m0 = windows.get(m).map(|&(a, _)| a).unwrap_or(0);
+            let measure_start_clef = active_clef_sign;
             if voices.is_empty() {
                 for &(_, te) in &timed {
                     write_timed_event_xml(&mut out, te, None, None);
+                    if te.kind == "clef" {
+                        if let Some(sign) = te.value.split('-').next().and_then(|s| s.chars().next()) {
+                            active_clef_sign = sign;
+                        }
+                    }
                 }
             } else {
                 for (vi, (_voice, segs)) in voices.iter().enumerate() {
@@ -3531,6 +3571,7 @@ pub fn to_musicxml_version(
                                     None,
                                     &mut tremolo_2n_open,
                                     tuplet_edges[si],
+                                    is_percussion_clef(measure_start_clef),
                                 );
                             }
                         }
@@ -3544,6 +3585,7 @@ pub fn to_musicxml_version(
                             &part.name,
                             None,
                             &timed,
+                            &mut active_clef_sign,
                         );
                     }
                 }
@@ -3595,6 +3637,8 @@ pub fn to_musicxml_version(
         let _ = writeln!(out, "  <part id=\"P{p_id}\">");
         let mut measure_repeat_open = false;
         let mut open_volta: Option<String> = None;
+        let mut active_clef_hi = part_hi.clef_sign.unwrap_or('G');
+        let mut active_clef_lo = part_lo.clef_sign.unwrap_or('F');
         for m in 0..n_measures {
             let mlen = windows
                 .get(m)
@@ -3720,22 +3764,26 @@ pub fn to_musicxml_version(
                         );
                     }
                     if let Some(a) = p1_clef {
+                        let new_sign = a.clef_sign.unwrap_or('G');
                         write_clef_xml(
                             &mut out,
-                            a.clef_sign.unwrap_or('G'),
+                            new_sign,
                             a.clef_line.unwrap_or(2),
                             a.clef_octave_change,
                             Some(1),
                         );
+                        active_clef_hi = new_sign;
                     }
                     if let Some(a) = p2_clef {
+                        let new_sign = a.clef_sign.unwrap_or('F');
                         write_clef_xml(
                             &mut out,
-                            a.clef_sign.unwrap_or('F'),
+                            new_sign,
                             a.clef_line.unwrap_or(4),
                             a.clef_octave_change,
                             Some(2),
                         );
+                        active_clef_lo = new_sign;
                     }
                     if let Some((dia, chr, oct, _, _)) = mid_transpose {
                         write_transpose_xml(&mut out, dia, chr, oct);
@@ -3837,9 +3885,15 @@ pub fn to_musicxml_version(
                 }
             }
             let voices1 = layout_hi.get(m).map(Vec::as_slice).unwrap_or(&[]);
+            let measure_start_clef_hi = active_clef_hi;
             if voices1.is_empty() {
                 for &(_, te) in &timed1 {
                     write_timed_event_xml(&mut out, te, Some(1), None);
+                    if te.kind == "clef" {
+                        if let Some(sign) = te.value.split('-').next().and_then(|s| s.chars().next()) {
+                            active_clef_hi = sign;
+                        }
+                    }
                 }
             } else {
                 for (vi, (_voice, segs)) in voices1.iter().enumerate() {
@@ -3861,6 +3915,7 @@ pub fn to_musicxml_version(
                                     Some(1),
                                     &mut tremolo_2n_open,
                                     tuplet_edges[si],
+                                    is_percussion_clef(measure_start_clef_hi),
                                 );
                             }
                         }
@@ -3874,6 +3929,7 @@ pub fn to_musicxml_version(
                             &part_hi.name,
                             Some(1),
                             &timed1,
+                            &mut active_clef_hi,
                         );
                     }
                 }
@@ -3910,9 +3966,15 @@ pub fn to_musicxml_version(
                     }
                 }
             }
+            let measure_start_clef_lo = active_clef_lo;
             if voices2.is_empty() {
                 for &(_, te) in &timed2 {
                     write_timed_event_xml(&mut out, te, Some(2), None);
+                    if te.kind == "clef" {
+                        if let Some(sign) = te.value.split('-').next().and_then(|s| s.chars().next()) {
+                            active_clef_lo = sign;
+                        }
+                    }
                 }
             } else {
                 for (vi, (_voice, segs)) in voices2.iter().enumerate() {
@@ -3934,6 +3996,7 @@ pub fn to_musicxml_version(
                                     Some(2),
                                     &mut tremolo_2n_open,
                                     tuplet_edges[si],
+                                    is_percussion_clef(measure_start_clef_lo),
                                 );
                             }
                         }
@@ -3947,6 +4010,7 @@ pub fn to_musicxml_version(
                             &part_lo.name,
                             Some(2),
                             &timed2,
+                            &mut active_clef_lo,
                         );
                     }
                 }
@@ -7121,5 +7185,90 @@ mod tests {
         );
         let issues = validate_musicxml(&xml);
         assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+    }
+
+    #[test]
+    fn percussion_clef_exports_unpitched_notes_without_explicit_modifier() {
+        for clef_tok in ["clef-p-2", "clef-percussion-2", "clef-X-2"] {
+            let stream = format!(
+                "{clef_tok} key+0 time-4-4 voice-1 quarter F 4 quarter C 5 quarter G 5 rest quarter bar"
+            );
+            let input = crate::decode::decode_bekern(&stream).expect("decode percussion stream");
+            let (score, _) = parse_score(&input).expect("parse percussion score");
+            let mut losses = LossTable::default();
+            let xml = to_musicxml(&score, &mut losses);
+            assert!(
+                xml.contains("<clef><sign>percussion</sign><line>2</line></clef>"),
+                "{clef_tok}: missing percussion clef:\n{xml}"
+            );
+            assert!(
+                xml.contains("<unpitched><display-step>F</display-step><display-octave>4</display-octave></unpitched>"),
+                "{clef_tok}: missing F4 unpitched:\n{xml}"
+            );
+            assert!(
+                xml.contains("<unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched>"),
+                "{clef_tok}: missing C5 unpitched:\n{xml}"
+            );
+            assert!(
+                xml.contains("<unpitched><display-step>G</display-step><display-octave>5</display-octave></unpitched>"),
+                "{clef_tok}: missing G5 unpitched:\n{xml}"
+            );
+            assert!(
+                !xml.contains("<pitch>"),
+                "{clef_tok}: percussion staff must not emit <pitch>:\n{xml}"
+            );
+            let issues = validate_musicxml(&xml);
+            assert!(!has_errors(&issues), "{clef_tok}: MusicXML errors: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn midpiece_clef_change_toggles_unpitched_percussion_export() {
+        let stream = "clef-G-2 key+0 time-4-4 voice-1 whole C 4 bar clef-p-2 voice-1 whole F 4 bar clef-G-2 voice-1 whole E 4 bar";
+        let input = crate::decode::decode_bekern(stream).expect("decode clef-toggle stream");
+        let (score, _) = parse_score(&input).expect("parse clef-toggle score");
+        let mut losses = LossTable::default();
+        let xml = to_musicxml(&score, &mut losses);
+        assert!(
+            xml.contains("<pitch><step>C</step><octave>4</octave></pitch>"),
+            "measure 1 treble note should be <pitch>:\n{xml}"
+        );
+        assert!(
+            xml.contains("<unpitched><display-step>F</display-step><display-octave>4</display-octave></unpitched>"),
+            "measure 2 percussion note should be <unpitched>:\n{xml}"
+        );
+        assert!(
+            xml.contains("<pitch><step>E</step><octave>4</octave></pitch>"),
+            "measure 3 treble note should return to <pitch>:\n{xml}"
+        );
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+    }
+
+    #[test]
+    fn tab_clef_exports_valid_tab_sign_tag() {
+        for clef_tok in ["clef-T-5", "clef-TAB-5"] {
+            let stream = format!(
+                "{clef_tok} key+0 time-4-4 voice-1 quarter E 4 quarter A 4 half D 5 bar"
+            );
+            let input = crate::decode::decode_bekern(&stream).expect("decode TAB stream");
+            let (score, _) = parse_score(&input).expect("parse TAB score");
+            let mut losses = LossTable::default();
+            let xml = to_musicxml(&score, &mut losses);
+            assert!(
+                xml.contains("<clef><sign>TAB</sign><line>5</line></clef>"),
+                "{clef_tok}: missing <sign>TAB</sign>:\n{xml}"
+            );
+            assert!(
+                !xml.contains("<sign>T</sign>"),
+                "{clef_tok}: must not emit invalid <sign>T</sign>:\n{xml}"
+            );
+            assert!(
+                xml.contains("<pitch><step>E</step><octave>4</octave></pitch>"),
+                "{clef_tok}: TAB notes should remain <pitch>:\n{xml}"
+            );
+            let issues = validate_musicxml(&xml);
+            assert!(!has_errors(&issues), "{clef_tok}: MusicXML errors: {issues:?}");
+        }
     }
 }
