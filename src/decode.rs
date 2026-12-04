@@ -1384,6 +1384,7 @@ fn decode_inner(
     let mut seg_hairpins: Vec<(u32, Option<usize>, usize, f64, String)> = Vec::new();
     let mut seg_timed: Vec<(u32, Option<usize>, usize, TimedEvent)> = Vec::new();
     let mut seg_inst_changes: Vec<(u32, Option<usize>, usize)> = Vec::new();
+    let mut seg_mrep: Vec<(u32, Option<usize>, usize, u32)> = Vec::new();
     let mut seg_transposes: Vec<(u32, Option<usize>, usize, (i32, i32))> = Vec::new();
     let mut active_transposes: Vec<Option<(i32, i32)>> = leading_part_ext
         .iter()
@@ -1868,10 +1869,16 @@ fn decode_inner(
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| n >= 1)
         {
-            attr_for(&mut measure_attrs, measure + 1)
-                .full
-                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
-                .measure_repeat = Some(n);
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+            if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                    .measure_repeat = Some(n);
+            } else {
+                seg_mrep.push((measure, explicit_st, target_seg, n));
+            }
             i += 1;
             continue;
         }
@@ -4229,6 +4236,13 @@ fn decode_inner(
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
                 .inst_change = true;
         }
+        for (m, explicit_st, s_idx, n) in seg_mrep {
+            let st = map_staff_seg(m, explicit_st, s_idx);
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .measure_repeat = Some(n);
+        }
         for (m, explicit_st, s_idx, tr) in seg_transposes {
             let st = map_header_seg(m, explicit_st, s_idx);
             attr_for(&mut part_measure_attrs[st], m + 1)
@@ -4393,6 +4407,15 @@ fn decode_inner(
                 .full
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
                 .inst_change = true;
+        }
+        for (m, explicit_st, s_idx, n) in seg_mrep {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .measure_repeat = Some(n);
         }
         for (m, explicit_st, s_idx, tr) in seg_transposes {
             let st = explicit_st

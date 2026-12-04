@@ -632,8 +632,12 @@ struct AttrEv {
     transpose_raw: Option<(i32, i32, Option<i32>)>,
     /// Multi-measure rest count (`<measure-style><multiple-rest>N</multiple-rest>`).
     multirest: Option<u32>,
-    /// Measure repeat count (`<measure-style><measure-repeat type="start">N</measure-repeat>`).
-    measure_repeat: Option<u32>,
+    /// Measure repeat transition (`Some(Some(N))` for `<measure-repeat type="start">N`,
+    /// `Some(None)` for `<measure-repeat type="stop"/>`, `None` when absent).
+    measure_repeat: Option<Option<u32>>,
+    /// Slash notation transition (`Some(true)` for `<measure-style><slash type="start"/>`,
+    /// `Some(false)` for `<slash type="stop"/>`, `None` when absent).
+    slash_style: Option<bool>,
 }
 
 /// Engraved beats for a grace `<type>`; grace notes carry no duration,
@@ -1334,6 +1338,8 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
         let mut active_15_dir: Option<&'static str> = None; // "15ma" or "15mb"
         let mut pend_multirest: Option<u32> = None;
         let mut pend_mrep: Option<u32> = None;
+        let mut active_mrep: Option<u32> = None;
+        let mut active_slash: bool = false;
         let mut pend_inst_change: Option<String> = None;
         let mut pend_transpose: Option<(i32, i32)> = None;
         let mut pend_nav: Vec<String> = Vec::new();
@@ -1435,6 +1441,10 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                 pend_text_spans.clear();
             }
             let div = divisions as f64;
+            let meas_start_len = out.len();
+            if let Some(mrep) = active_mrep {
+                pend_mrep = Some(mrep);
+            }
             let mut cursor = 0i64;
             let mut last_onset = 0i64;
             let mut last_staff = 1u32;
@@ -1470,8 +1480,12 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         if let Some(mr) = a.multirest {
                             pend_multirest = Some(mr);
                         }
-                        if let Some(mrep) = a.measure_repeat {
-                            pend_mrep = Some(mrep);
+                        if let Some(mrep_ev) = a.measure_repeat {
+                            active_mrep = mrep_ev;
+                            pend_mrep = mrep_ev;
+                        }
+                        if let Some(sl) = a.slash_style {
+                            active_slash = sl;
                         }
                         if let Some(tr) = a.transpose {
                             let is_initial_header =
@@ -1729,6 +1743,89 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                 cursor += dur;
                             }
                         }
+                    }
+                }
+            }
+            // Synthesize beat-level `quarter B 4 nh-slash` (unpitched=true) when
+            // `<measure-style><slash type="start"/>` is active on a measure with
+            // empty content or rest-only events (zero vocab change!).
+            if active_slash {
+                let n_beats = cur_time.map(|(b, _)| b.max(1) as usize).unwrap_or(4);
+                let meas_slice = &out[meas_start_len..];
+                let only_rests_or_empty = meas_slice.is_empty()
+                    || meas_slice.iter().all(|e| e.pitch.is_none());
+                if only_rests_or_empty {
+                    let prev_events: Vec<BekernNote> = out.drain(meas_start_len..).collect();
+                    let target_staff = prev_events
+                        .first()
+                        .map(|e| e.staff)
+                        .unwrap_or(staff_base);
+                    let mut carry_clef = prev_events.iter().find_map(|e| e.clef_change).or_else(|| pend_clef.remove(&1));
+                    let mut carry_key = prev_events.iter().find_map(|e| e.key_change).or_else(|| pend_key.take());
+                    let mut carry_time = prev_events.iter().find_map(|e| e.time_change).or_else(|| pend_time.take());
+                    let mut carry_dyn = prev_events.iter().find_map(|e| e.dynamic.clone()).or_else(|| pend_dyn.take());
+                    let mut carry_bleft = prev_events.iter().find_map(|e| e.barline_left.clone()).or_else(|| pend_bleft.take());
+                    let mut carry_bright = prev_events.iter().rev().find_map(|e| e.barline_right.clone());
+                    let mut carry_volta = prev_events.iter().find_map(|e| e.volta.clone()).or_else(|| pend_volta.take());
+                    let mut carry_text_spans: Vec<(String, String)> = Vec::new();
+                    for pe in &prev_events {
+                        if let Some(ef) = pe.full.as_deref() {
+                            carry_text_spans.extend(ef.text_spans.iter().cloned());
+                        }
+                    }
+                    carry_text_spans.append(&mut pend_text_spans);
+                    let mut carry_mrep = prev_events
+                        .iter()
+                        .find_map(|e| e.full.as_deref().and_then(|f| f.measure_repeat))
+                        .or_else(|| pend_mrep.take());
+                    for beat_idx in 0..n_beats {
+                        let is_first = beat_idx == 0;
+                        let is_last = beat_idx + 1 == n_beats;
+                        let mut f_ext = FullBekernNoteExt {
+                            unpitched: true,
+                            notehead: Some("nh-slash".to_string()),
+                            ..Default::default()
+                        };
+                        if is_first {
+                            f_ext.measure_repeat = carry_mrep.take();
+                            f_ext.text_spans = std::mem::take(&mut carry_text_spans);
+                        }
+                        out.push(BekernNote {
+                            measure,
+                            onset: round3(beat_idx as f64),
+                            pitch: Some(('B', 4, 0)),
+                            dur_beats: 1.0,
+                            voice: 1,
+                            staff: target_staff,
+                            tie_start: false,
+                            tie_stop: false,
+                            grace: false,
+                            grace_seq: 0,
+                            slur_start: false,
+                            slur_stop: false,
+                            articulations: Vec::new(),
+                            v2_articulations: Vec::new(),
+                            cue: false,
+                            xstaff: None,
+                            tuplet_ratio: None,
+                            tuplet_start: None,
+                            tuplet_stop: None,
+                            measure_rest: false,
+                            clef_change: if is_first { carry_clef.take() } else { None },
+                            key_change: if is_first { carry_key.take() } else { None },
+                            time_change: if is_first { carry_time.take() } else { None },
+                            dynamic: if is_first { carry_dyn.take() } else { None },
+                            v2_dynamic: None,
+                            extra_dynamics: Vec::new(),
+                            hairpin: None,
+                            extra_hairpins: Vec::new(),
+                            ottava: None,
+                            barline_left: if is_first { carry_bleft.take() } else { None },
+                            barline_right: if is_last { carry_bright.take() } else { None },
+                            volta: if is_first { carry_volta.take() } else { None },
+                            full: Some(Box::new(f_ext)),
+                        });
+                        last_plain = Some(out.len() - 1);
                     }
                 }
             }
@@ -2439,12 +2536,27 @@ fn parse_attributes(s: &str) -> AttrEv {
         .filter(|&n| n > 0);
     let measure_repeat = block_inclusive(s, "measure-repeat").and_then(|mr| {
         if mr.contains("type=\"start\"") {
-            tag_text(mr, "measure-repeat")
-                .and_then(|v| v.parse::<u32>().ok())
-                .or(Some(1))
+            Some(
+                tag_text(mr, "measure-repeat")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .or(Some(1)),
+            )
+        } else if mr.contains("type=\"stop\"") {
+            Some(None)
         } else {
             None
         }
+    });
+    let slash_style = block_inclusive(s, "measure-style").and_then(|ms| {
+        block_inclusive(ms, "slash").and_then(|sl| {
+            if sl.contains("type=\"start\"") {
+                Some(true)
+            } else if sl.contains("type=\"stop\"") {
+                Some(false)
+            } else {
+                None
+            }
+        })
     });
     AttrEv {
         divisions,
@@ -2457,6 +2569,7 @@ fn parse_attributes(s: &str) -> AttrEv {
         transpose_raw,
         multirest,
         measure_repeat,
+        slash_style,
     }
 }
 

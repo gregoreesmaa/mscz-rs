@@ -2421,7 +2421,7 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
         "" => "major",
         "m" | "min" | "-" => "minor",
         "7" => "dominant",
-        "maj7" | "M7" | "Δ7" | "Δ" => "major-seventh",
+        "maj7" | "M7" | "Δ7" | "Δ" | "\u{2206}7" | "\u{2206}" => "major-seventh",
         "m7" | "min7" | "-7" => "minor-seventh",
         "dim" | "°" | "o" => "diminished",
         "dim7" | "°7" | "o7" => "diminished-seventh",
@@ -2458,7 +2458,13 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
                 "major-11th"
             } else if s.starts_with("maj9") || s.starts_with("M9") {
                 "major-ninth"
-            } else if s.starts_with("maj7") || s.starts_with("M7") || s.starts_with("Δ7") || s.starts_with('Δ') {
+            } else if s.starts_with("maj7")
+                || s.starts_with("M7")
+                || s.starts_with("Δ7")
+                || s.starts_with('Δ')
+                || s.starts_with("\u{2206}7")
+                || s.starts_with('\u{2206}')
+            {
                 "major-seventh"
             } else if s.starts_with("m(add") || s.starts_with("min(add") || s.starts_with("madd") {
                 "minor"
@@ -2583,7 +2589,7 @@ fn write_mscx_harmony_xml(out: &mut String, raw: &str) {
     out.push_str("            </Harmony>\n");
 }
 
-fn parse_metronome_tempo(val: &str) -> Option<(&str, usize, &str, f64)> {
+fn parse_metronome_tempo(val: &str) -> Option<(&str, usize, &str, f64, Option<&str>)> {
     let (lhs, rhs) = val.split_once('=')?;
     let lhs = lhs.trim();
     let rhs = rhs.trim();
@@ -2605,18 +2611,25 @@ fn parse_metronome_tempo(val: &str) -> Option<(&str, usize, &str, f64)> {
         "128th" => 0.03125,
         _ => return None,
     };
-    if rhs.is_empty()
-        || !rhs.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        || rhs.bytes().filter(|&b| b == b'.').count() > 1
+    let (pm_part, trailing) = match rhs.find(char::is_whitespace) {
+        Some(pos) => {
+            let rest = rhs[pos..].trim();
+            (&rhs[..pos], (!rest.is_empty()).then_some(rest))
+        }
+        None => (rhs, None),
+    };
+    if pm_part.is_empty()
+        || !pm_part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || pm_part.bytes().filter(|&b| b == b'.').count() > 1
     {
         return None;
     }
-    let pm: f64 = rhs.parse().ok()?;
+    let pm: f64 = pm_part.parse().ok()?;
     if !pm.is_finite() || !(10.0..=400.0).contains(&pm) {
         return None;
     }
     let dot_mult = 2.0 - 0.5_f64.powi(dots as i32);
-    Some((unit, dots, rhs, pm * unit_mult * dot_mult))
+    Some((unit, dots, pm_part, pm * unit_mult * dot_mult, trailing))
 }
 
 fn format_tempo_bpm(bpm: f64) -> String {
@@ -2793,7 +2806,7 @@ fn write_timed_event_xml(
             out.push_str("</harmony>\n");
         }
         "tempo" => {
-            if let Some((unit, dots, pm_str, q_bpm)) = parse_metronome_tempo(&ev.value) {
+            if let Some((unit, dots, pm_str, q_bpm, trailing)) = parse_metronome_tempo(&ev.value) {
                 let _ = write!(
                     out,
                     "      <direction placement=\"above\"><direction-type><metronome><beat-unit>{unit}</beat-unit>"
@@ -2804,6 +2817,11 @@ fn write_timed_event_xml(
                 out.push_str("<per-minute>");
                 write_escaped_xml(out, pm_str);
                 out.push_str("</per-minute></metronome></direction-type>");
+                if let Some(style_txt) = trailing {
+                    out.push_str("<direction-type><words>");
+                    write_escaped_xml(out, style_txt);
+                    out.push_str("</words></direction-type>");
+                }
                 if let Some(off) = offset_ticks.filter(|&o| o != 0) {
                     let _ = write!(out, "<offset>{off}</offset>");
                 }
@@ -7287,5 +7305,135 @@ mod tests {
             let issues = validate_musicxml(&xml);
             assert!(!has_errors(&issues), "{clef_tok}: MusicXML errors: {issues:?}");
         }
+    }
+
+    #[test]
+    fn per_staff_measure_repeat_persists_until_stop_and_does_not_broadcast() {
+        // 2 parts: Part 1 (Horn) plays normal notes in bars 1-4; Part 2 (Drums) has
+        // <measure-repeat type="start">1</measure-repeat> in bar 2, continues in bar 3,
+        // and stops in bar 4.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Trumpet</part-name></score-part>
+    <score-part id="P2"><part-name>Drums</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>whole</type></note>
+    </measure>
+    <measure number="2"><note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><type>whole</type></note></measure>
+    <measure number="3"><note><pitch><step>E</step><octave>5</octave></pitch><duration>4</duration><type>whole</type></note></measure>
+    <measure number="4"><note><pitch><step>F</step><octave>5</octave></pitch><duration>4</duration><type>whole</type></note></measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>percussion</sign><line>2</line></clef></attributes>
+      <note><unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched><duration>4</duration><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <attributes><measure-style><measure-repeat type="start">1</measure-repeat></measure-style></attributes>
+      <note><rest measure="yes"/><duration>4</duration></note>
+    </measure>
+    <measure number="3">
+      <note><rest measure="yes"/><duration>4</duration></note>
+    </measure>
+    <measure number="4">
+      <attributes><measure-style><measure-repeat type="stop"/></measure-style></attributes>
+      <note><unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched><duration>4</duration><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let events = crate::musicxml_import::bekern_events(xml).expect("import mrep xml");
+        let headers = crate::musicxml_import::staff_headers(xml).expect("mrep headers");
+        let (toks, _) = crate::bekern::to_bekern_full(&events, &headers).expect("to_bekern_full");
+        let joined = toks.join(" ");
+        // mrep-1 must appear twice (bars 2 and 3) and ONLY after <staff> (staff 2), never before <staff>.
+        assert_eq!(
+            toks.iter().filter(|t| t.as_str() == "mrep-1").count(),
+            2,
+            "expected mrep-1 on bars 2 and 3 only:\n{joined}"
+        );
+        let decoded = crate::decode::decode_bekern(&joined).expect("decode per-staff mrep");
+        assert_eq!(decoded.parts.len(), 2);
+        // Part 0 (Trumpet) must have ZERO measure_repeat attributes!
+        for ma in &decoded.parts[0].measure_attrs {
+            assert!(
+                ma.full.as_deref().and_then(|f| f.measure_repeat).is_none(),
+                "Trumpet part must not inherit Drums mrep-1: {ma:?}"
+            );
+        }
+        // Part 1 (Drums) must have measure_repeat=Some(1) on measures 2 and 3, and None on 1 and 4.
+        let drum_mreps: Vec<u32> = decoded.parts[1]
+            .measure_attrs
+            .iter()
+            .filter(|ma| ma.full.as_deref().and_then(|f| f.measure_repeat) == Some(1))
+            .map(|ma| ma.measure)
+            .collect();
+        assert_eq!(drum_mreps, vec![2, 3], "Drums mrep measures: {drum_mreps:?}");
+    }
+
+    #[test]
+    fn measure_style_slash_synthesizes_nh_slash_beats_zero_vocab_change() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Guitar</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <measure-style><slash type="start" use-stems="no"/></measure-style>
+      </attributes>
+      <harmony><root><root-step>C</root-step></root><kind>major-seventh</kind></harmony>
+      <note><rest measure="yes"/><duration>4</duration></note>
+    </measure>
+    <measure number="2">
+      <attributes><measure-style><slash type="stop"/></measure-style></attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let events = crate::musicxml_import::bekern_events(xml).expect("import slash xml");
+        let headers = crate::musicxml_import::staff_headers(xml).expect("slash headers");
+        let (toks, _) = crate::bekern::to_bekern_full(&events, &headers).expect("to_bekern_full");
+        let joined = toks.join(" ");
+        assert_eq!(
+            toks.iter().filter(|t| t.as_str() == "nh-slash").count(),
+            4,
+            "expected 4 quarter nh-slash beats in 4/4:\n{joined}"
+        );
+        assert!(
+            joined.contains("<harm>"),
+            "harmony chord symbol must be preserved on slash bar:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn swing_tempo_and_math_increment_chord_symbol_export_cleanly() {
+        assert_eq!(chord_suffix_to_kind_enum("\u{2206}"), "major-seventh");
+        assert_eq!(chord_suffix_to_kind_enum("\u{2206}7"), "major-seventh");
+        assert_eq!(chord_suffix_to_kind_enum("\u{2206}7#11"), "major-seventh");
+        assert_eq!(chord_suffix_to_kind_enum("Δ7"), "major-seventh");
+
+        let parsed = parse_metronome_tempo("quarter=80 SWING");
+        assert_eq!(parsed, Some(("quarter", 0, "80", 80.0, Some("SWING"))));
+
+        let stream = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 <tempo> quarter=80 SWING </text_span> \
+            <harm> C\u{2206}7 </text_span> whole C 4 bar";
+        let input = crate::decode::decode_bekern(stream).expect("decode swing+delta");
+        let (score, _) = parse_score(&input).expect("parse swing+delta");
+        let mut losses = LossTable::default();
+        let xml = to_musicxml(&score, &mut losses);
+        assert!(xml.contains("<per-minute>80</per-minute>"), "missing metronome:\n{xml}");
+        assert!(xml.contains("<sound tempo=\"80\"/>"), "missing sound tempo:\n{xml}");
+        assert!(xml.contains("<words>SWING</words>"), "missing SWING words:\n{xml}");
+        assert!(xml.contains("<kind>major-seventh</kind>") || xml.contains("major-seventh"), "missing major-seventh kind:\n{xml}");
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
     }
 }

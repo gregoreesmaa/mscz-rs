@@ -965,7 +965,8 @@ fn to_bekern_inner(
     let mut skipped_pickup: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut skipped_multirest: std::collections::HashMap<u32, u32> =
         std::collections::HashMap::new();
-    let mut skipped_mrep: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut skipped_mrep: std::collections::HashMap<(u32, u32), u32> =
+        std::collections::HashMap::new();
     let mut skipped_inst_change: std::collections::HashSet<(u32, u32)> =
         std::collections::HashSet::new();
     let mut skipped_transpose: std::collections::HashMap<(u32, u32), (i32, i32)> =
@@ -1039,7 +1040,7 @@ fn to_bekern_inner(
                     skipped_multirest.insert(e.measure, mr);
                 }
                 if let Some(mrep) = ef.measure_repeat {
-                    skipped_mrep.insert(e.measure, mrep);
+                    skipped_mrep.insert(ms, mrep);
                 }
                 if ef.inst_change.is_some() {
                     skipped_inst_change.insert(ms);
@@ -1282,14 +1283,6 @@ fn to_bekern_inner(
                     out.push("<multirest>".to_string());
                     out.push(format!("multirest-{mr}"));
                 }
-                if let Some(mrep) = skipped_mrep.remove(&e.measure) {
-                    let tok = match mrep {
-                        4 => "mrep-4",
-                        2 => "mrep-2",
-                        _ => "mrep-1",
-                    };
-                    out.push(tok.to_string());
-                }
                 if let Some(navs) = skipped_nav.remove(&e.measure) {
                     out.extend(navs);
                 }
@@ -1300,14 +1293,6 @@ fn to_bekern_inner(
                     if let Some(mr) = ef.multirest {
                         out.push("<multirest>".to_string());
                         out.push(format!("multirest-{mr}"));
-                    }
-                    if let Some(mrep) = ef.measure_repeat {
-                        let tok = match mrep {
-                            4 => "mrep-4",
-                            2 => "mrep-2",
-                            _ => "mrep-1",
-                        };
-                        out.push(tok.to_string());
                     }
                     for nav in &ef.navigation {
                         out.push(nav.clone());
@@ -1343,9 +1328,20 @@ fn to_bekern_inner(
         };
         let ms = (e.measure, e.staff);
         if full {
-            // Emit `<inst-change>` paired with mid-piece / mid-bar `<transpose>`
-            // AFTER any `<staff>` transition so multi-staff doubling swaps attach
-            // to the owning staff at the exact beat position.
+            // Emit per-staff `mrep-1/2/4`, `<inst-change>`, and mid-piece / mid-bar
+            // `<transpose>` AFTER any `<staff>` transition so multi-staff repeats and
+            // doubling swaps attach to the owning staff at the exact beat position.
+            let mrep_val = skipped_mrep
+                .remove(&ms)
+                .or_else(|| e.full.as_deref().and_then(|ef| ef.measure_repeat));
+            if let Some(mrep) = mrep_val {
+                let tok = match mrep {
+                    4 => "mrep-4",
+                    2 => "mrep-2",
+                    _ => "mrep-1",
+                };
+                out.push(tok.to_string());
+            }
             let mut emitted_inst_change = false;
             if skipped_inst_change.remove(&ms) {
                 out.push("<inst-change>".to_string());
