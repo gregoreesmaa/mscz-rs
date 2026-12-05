@@ -51,6 +51,14 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps --all-features
 
-      - name: Check wasm32-unknown-unknown target
+      - name: Check wasm32-unknown-unknown target (no default features)
         if: matrix.os == 'ubuntu-latest'
         run: cargo check --target wasm32-unknown-unknown --no-default-features
+
+      - name: Check wasm32-unknown-unknown target (wasm feature)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo check --target wasm32-unknown-unknown --no-default-features --features wasm
+
+      - name: Dry-run crates.io publish
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo publish --dry-run --locked

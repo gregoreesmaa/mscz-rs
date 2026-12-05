@@ -1109,10 +1109,11 @@ fn to_bekern_inner(
             .cmp(&b.measure)
             .then(a.staff.cmp(&b.staff))
             .then(a.voice.cmp(&b.voice))
-            .then(a.onset.partial_cmp(&b.onset).unwrap())
+            .then(a.onset.total_cmp(&b.onset))
             .then((!a.grace).cmp(&!b.grace))
             .then(a.grace_seq.cmp(&b.grace_seq))
             .then(midi_key(a).cmp(&midi_key(b)))
+            .then(pitch_tie_key(a).cmp(&pitch_tie_key(b)))
     });
     let first_measure = evs.first().map(|e| e.measure);
     let mut measure = 0u32;
@@ -2296,6 +2297,13 @@ fn midi_key(e: &BekernNote) -> i32 {
     match e.pitch {
         Some((step, octave, alter)) => midi_of(step, octave, alter),
         None => i32::MAX,
+    }
+}
+
+fn pitch_tie_key(e: &BekernNote) -> (char, i32, i32) {
+    match e.pitch {
+        Some((step, octave, alter)) => (step, alter, octave),
+        None => ('\u{FFFF}', i32::MAX, i32::MAX),
     }
 }
 

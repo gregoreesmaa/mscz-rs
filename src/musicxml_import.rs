@@ -326,56 +326,48 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
             transpose_octave: None,
         };
         let mut page: u32 = 1;
-        let mut cursor: i64 = 0; // part-level absolute ticks
-                                 // Pending tie chains keyed by (staff, voice, step, alter, octave).
-                                 // Staff-qualified: two staves sharing a voice number tie the same
-                                 // pitch independently (cross-staff unison); voice-only keying
-                                 // collides them and drops a chain.
+        let mut cursor_beats: f64 = 0.0; // part-level absolute beats (divisions-independent)
+                                         // Pending tie chains keyed by (staff, voice, step, alter, octave).
+                                         // Staff-qualified: two staves sharing a voice number tie the same
+                                         // pitch independently (cross-staff unison); voice-only keying
+                                         // collides them and drops a chain.
         let mut ties: HashMap<(u32, u32, char, i32, i32), usize> = HashMap::new();
-        // Nominal-grid start of the current measure, in file ticks. Short
+        // Nominal-grid start of the current measure, in beats. Short
         // measures (pickups) must not drag later measures off the grid:
         // score order and durations are grid-independent, but absolute
         // onsets have to sit on nominal bar lines to stay comparable.
-        let mut nominal: i64 = 0;
+        let mut nominal_beats: f64 = 0.0;
         let mut beats: u32 = 4;
         let mut beat_type: u32 = 4;
         for meas in elements(part, "measure") {
             let mut items = measure_items(meas);
             // The signature in effect for this measure sets its nominal
             // length; attributes normally lead the measure body.
-            let mut file_div = dp.divisions;
             for it in &items {
                 if let Item::Attributes(a) = it {
-                    if let Some(d) = a.divisions {
-                        file_div = d;
-                    }
                     if let Some(t) = &a.time {
                         beats = t.beats;
                         beat_type = t.beat_type;
                     }
                 }
             }
-            let barlen = beats as i64 * file_div as i64 * 4 / beat_type.max(1) as i64;
-            let mstart = cursor.max(nominal);
-            let bar_end = mstart + barlen.max(0);
-            let mut pitched_mend = mstart;
-            // Per-voice (next start, last onset): chord tones reuse the
-            // last onset instead of the advanced cursor. Deliberately
-            // NOT staff-qualified (unlike `ties`): this map is the
-            // document-time clock, and MusicXML time advances globally
-            // through the note sequence unless `<backup>` rewinds it —
-            // the backup arm below rewinds all voices equally. Splitting
-            // the clock per staff strands cross-staff voices on stale
-            // clocks (ds0037 m39 D4 reads 160 instead of the true 480:
-            // its staff's clock missed the other staff's triplet time).
-            // The encoder (`bekern_events`) uses the same single-clock
-            // model, so the oracle must agree with it, not diverge.
-            let mut ends: HashMap<u32, (i64, i64)> = HashMap::new();
+            let barlen_beats = (beats as f64 * 4.0 / beat_type.max(1) as f64).max(0.0);
+            let mstart_beats = cursor_beats.max(nominal_beats);
+            let bar_end_beats = mstart_beats + barlen_beats;
+            let mut pitched_mend_beats = mstart_beats;
+            // Single document-time cursor in beats (MusicXML 3.1 model):
+            // `<note>`, `<backup>`, and `<forward>` move this single cursor
+            // and convert tick deltas using the active `dp.divisions` so
+            // mid-part `<divisions>` changes never corrupt earlier onsets.
+            let mut cur_beats = mstart_beats;
+            let mut last_onset_beats = mstart_beats;
             for it in items.drain(..) {
                 match it {
                     Item::Attributes(a) => {
                         if let Some(d) = a.divisions {
-                            dp.divisions = d;
+                            if d > 0 {
+                                dp.divisions = d;
+                            }
                         }
                         if first_header {
                             if let Some(t) = a.time {
@@ -408,37 +400,29 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                     | Item::Harmony(_)
                     | Item::FiguredBass(_) => {}
                     Item::Backup(d) => {
-                        for v in ends.values_mut() {
-                            v.0 = (v.0 - d).max(mstart);
-                        }
+                        cur_beats = (cur_beats - ticks_to_beats(d, dp.divisions)).max(mstart_beats);
                     }
                     Item::Forward(d) => {
-                        for v in ends.values_mut() {
-                            v.0 += d;
-                        }
+                        cur_beats += ticks_to_beats(d, dp.divisions);
                     }
                     Item::Note(n) => {
                         if n.grace {
                             continue;
                         }
                         let dur = n.duration.ok_or("note without duration")?;
+                        let dur_beats = ticks_to_beats(dur, dp.divisions);
                         let voice = n.voice;
-                        // A voice entering late starts at the current
-                        // document time (other voices' notes, `<forward>`
-                        // gaps), not at the measure start: initializing
-                        // to mstart would silently drop pre-entry
-                        // silence and displace every note of the voice
-                        // (the encoder fills the same gap with a rest,
-                        // so the oracle must agree with it, not with 0).
-                        let init = ends.values().map(|v| v.0).max().unwrap_or(mstart);
-                        let (next, last) = ends.get(&voice).copied().unwrap_or((init, init));
-                        let start = if n.chord { last } else { next };
+                        let start_beats = if n.chord {
+                            last_onset_beats
+                        } else {
+                            cur_beats
+                        };
                         if !n.chord {
-                            ends.insert(voice, (start + dur, start));
+                            last_onset_beats = start_beats;
+                            cur_beats = start_beats + dur_beats;
                         }
-                        // Staff-qualified (unlike `ends` above): tie chains
-                        // merge per (staff, voice, pitch), so cross-staff
-                        // unisons sharing a voice number merge
+                        // Staff-qualified: tie chains merge per (staff, voice, pitch),
+                        // so cross-staff unisons sharing a voice number merge
                         // independently instead of colliding.
                         let staff = n.staff.unwrap_or(1).max(1);
                         let key = n.pitch.map(|(st, al, oc)| (staff, voice, st, al, oc));
@@ -447,7 +431,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                         if is_stop {
                             if let Some(k) = key {
                                 if let Some(&idx) = ties.get(&k) {
-                                    dp.notes[idx].note.dur += ticks_to_beats(dur, dp.divisions);
+                                    dp.notes[idx].note.dur += dur_beats;
                                     if !is_start {
                                         ties.remove(&k);
                                     }
@@ -457,31 +441,31 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                         }
                         let (pitch, rest) = match n.pitch {
                             Some((st, al, oc)) => {
-                                pitched_mend = pitched_mend.max(start + dur);
+                                pitched_mend_beats = pitched_mend_beats.max(start_beats + dur_beats);
                                 (Some(format!("{st}{}{oc}", accidental_suffix(al)?)), false)
                             }
                             None => (None, true),
                         };
                         // Bar-overflow spacing rests (e.g. Finale's trailing
                         // `print-object="no"` rests starting at or past the
-                        // nominal bar end) advance `ends` so `<backup>` rewinds
+                        // nominal bar end) advance `cur_beats` so `<backup>` rewinds
                         // cleanly, but must not be emitted or push the next
                         // measure off the nominal barline grid (matches bekern).
-                        let emit_dur = if rest {
-                            if start >= bar_end {
+                        let emit_dur_beats = if rest {
+                            if start_beats >= bar_end_beats - 1e-9 {
                                 continue;
                             }
-                            dur.min(bar_end - start)
+                            dur_beats.min((bar_end_beats - start_beats).max(0.0))
                         } else {
-                            dur
+                            dur_beats
                         };
                         dp.notes.push(RawNote {
                             page,
                             note: NoteInput {
                                 pitch,
                                 rest,
-                                onset: ticks_to_beats(start, dp.divisions),
-                                dur: ticks_to_beats(emit_dur, dp.divisions),
+                                onset: start_beats,
+                                dur: emit_dur_beats,
                                 voice,
                                 ..Default::default()
                             },
@@ -496,8 +480,8 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                 }
             }
             first_header = false;
-            cursor = pitched_mend.max(cursor);
-            nominal += barlen.max(0);
+            cursor_beats = pitched_mend_beats.max(cursor_beats);
+            nominal_beats += barlen_beats;
         }
         doc.parts.push(dp);
     }
@@ -615,6 +599,8 @@ struct BarEv {
     style: Option<String>,
     repeat: Option<String>,
     volta: Option<String>,
+    #[allow(dead_code)]
+    volta_stop: Option<&'static str>,
 }
 
 struct AttrEv {
@@ -2022,8 +2008,9 @@ fn emit_measure(raw: &str, carry: Option<&str>) -> String {
     let mut m = raw.replace("new-page=\"yes\"", "new-page=\"no\"");
     if let Some(attrs) = carry {
         if !m.contains("<attributes") {
-            let gt = m.find('>').expect("measure open tag");
-            m.insert_str(gt + 1, attrs);
+            if let Some(gt) = m.find('>') {
+                m.insert_str(gt + 1, attrs);
+            }
         }
     }
     m.push_str("</measure>");
@@ -2137,9 +2124,9 @@ pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
     out.sort_by(|a, b| {
         a.measure
             .cmp(&b.measure)
-            .then(a.onset.partial_cmp(&b.onset).unwrap())
+            .then(a.onset.total_cmp(&b.onset))
             .then(a.midi.cmp(&b.midi))
-            .then(a.dur.partial_cmp(&b.dur).unwrap())
+            .then(a.dur.total_cmp(&b.dur))
             .then(a.staff.cmp(&b.staff))
             .then(a.step.cmp(&b.step))
             .then(a.alter.cmp(&b.alter))
@@ -2299,9 +2286,9 @@ pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
     out.sort_by(|a, b| {
         a.measure
             .cmp(&b.measure)
-            .then(a.onset.partial_cmp(&b.onset).unwrap())
+            .then(a.onset.total_cmp(&b.onset))
             .then(a.midi.cmp(&b.midi))
-            .then(a.dur.partial_cmp(&b.dur).unwrap())
+            .then(a.dur.total_cmp(&b.dur))
             .then(a.staff.cmp(&b.staff))
             .then(a.step.cmp(&b.step))
             .then(a.alter.cmp(&b.alter))
@@ -3738,18 +3725,22 @@ fn parse_barline(open_tag: &str, body: &str) -> BarEv {
         }
     }
     let mut volta = None;
+    let mut volta_stop = None;
     if let Some(p) = body.find("<ending") {
         let tag = &body[p..];
         let end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
         let t = &tag[..end];
         if t.contains("type=\"start\"") {
             if let Some(num) = attr_value(t, "number") {
-                match num.trim() {
-                    "1" => volta = Some("volta-1".to_string()),
-                    "2" => volta = Some("volta-2".to_string()),
-                    _ => {}
+                let clean: String = num.chars().filter(|c| !c.is_whitespace()).collect();
+                if !clean.is_empty() {
+                    volta = Some(format!("volta-{clean}"));
                 }
             }
+        } else if t.contains("type=\"stop\"") {
+            volta_stop = Some("stop");
+        } else if t.contains("type=\"discontinue\"") {
+            volta_stop = Some("discontinue");
         }
     }
     BarEv {
@@ -3757,6 +3748,7 @@ fn parse_barline(open_tag: &str, body: &str) -> BarEv {
         style,
         repeat,
         volta,
+        volta_stop,
     }
 }
 
@@ -3905,7 +3897,11 @@ mod tests {
             .filter(|n| !n.rest)
             .map(|n| (n.pitch.clone().unwrap(), n.onset, n.dur))
             .collect();
-        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        got.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.total_cmp(&b.1))
+                .then(a.2.total_cmp(&b.2))
+        });
         assert_eq!(
             got,
             vec![("C4".to_string(), 0.0, 2.0), ("C4".to_string(), 0.0, 2.0),]

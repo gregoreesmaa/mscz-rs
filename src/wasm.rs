@@ -155,6 +155,8 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                             ptk,
                             "<group>" | "<part>" | "<staff-def>" | "<transpose>"
                         ) || ptk.starts_with("clef-")
+                            || ptk.starts_with("time-")
+                            || is_key_token(ptk)
                         {
                             break;
                         }
@@ -250,6 +252,8 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                             ptk,
                             "<group>" | "<part>" | "<staff-def>" | "<transpose>"
                         ) || ptk.starts_with("clef-")
+                            || ptk.starts_with("time-")
+                            || is_key_token(ptk)
                         {
                             break;
                         }
@@ -602,10 +606,12 @@ unsafe fn read_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<&'a str, Strin
 /// Allocate `len` bytes in WASM linear memory for host-to-WASM string passing.
 #[no_mangle]
 pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len.max(1));
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
-    ptr
+    let size = len.max(1);
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, 1) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `size >= 1` and `align == 1` is a valid non-zero layout.
+    unsafe { std::alloc::alloc(layout) }
 }
 
 /// Free a buffer previously allocated by [`wasm_alloc`].
@@ -615,9 +621,18 @@ pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn wasm_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
-        let cap = len.max(1);
-        drop(Vec::from_raw_parts(ptr, 0, cap));
+        let size = len.max(1);
+        if let Ok(layout) = std::alloc::Layout::from_size_align(size, 1) {
+            std::alloc::dealloc(ptr, layout);
+        }
     }
+}
+
+/// Release any heap capacity retained by the thread-local result and error buffers.
+#[no_mangle]
+pub extern "C" fn wasm_clear() {
+    LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
+    LAST_ERROR.with(|e| *e.borrow_mut() = Vec::new());
 }
 
 /// Convert UTF-8 `bekern+` text (and optional UTF-8 `title`) into `.mscz` bytes.

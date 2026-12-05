@@ -780,6 +780,286 @@ fn r2_parse_score_caps_xml_escaping_and_mscx_instrument_change() {
     );
 }
 
+#[test]
+fn max_measures_dos_rejected_on_single_note() {
+    // 1-note adversarial input: onset 1e7 beats in 1/32 time (~80,000,000 measures -> 1.28 GB OOM without cap).
+    let input = ScoreInput {
+        divisions: 480,
+        time: Some(TimeSig {
+            beats: 1,
+            beat_type: 32,
+        }),
+        parts: vec![PartInput {
+            name: "Piano".to_string(),
+            notes: vec![NoteInput::note("C4", 1e7, 0.125)],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let err = parse_score(&input).expect_err("expected MAX_MEASURES rejection");
+    assert!(
+        err.contains("maximum") && err.contains("measures"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn score_stem_capped_and_wasm_alloc_free_clear() {
+    let long_title = "A".repeat(200);
+    let stem = mscz::score_stem(&long_title);
+    assert!(stem.len() <= 64, "stem len {} > 64", stem.len());
+    assert_eq!(stem.len(), 64);
+
+    #[cfg(feature = "wasm")]
+    {
+        let ptr = mscz::wasm::wasm_alloc(64);
+        assert!(!ptr.is_null());
+        unsafe {
+            mscz::wasm::wasm_free(ptr, 64);
+        }
+        let zptr = mscz::wasm::wasm_alloc(0);
+        assert!(!zptr.is_null());
+        unsafe {
+            mscz::wasm::wasm_free(zptr, 0);
+        }
+        mscz::wasm::wasm_clear();
+        assert_eq!(mscz::wasm::wasm_result_len(), 0);
+        assert_eq!(mscz::wasm::wasm_error_len(), 0);
+    }
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn tied_note_layer3_at_index_lyric_preserved_and_duplicate_tie_start_flushed() {
+    // 1. Layer-3 @0 lyric anchored on the head of a tied note must survive tie merging.
+    let bekern = "<schema:full> clef-G-2 key+0 time-4-4 half C 4 tie-start half C 4 tie-stop <sys_lyr> @0 Hel- </text_span> bar-light-heavy";
+    let decoded = mscz::decode::decode_bekern(bekern).expect("decode tied lyric");
+    assert_eq!(decoded.parts[0].notes.len(), 1);
+    assert!((decoded.parts[0].notes[0].dur - 4.0).abs() < 1e-6);
+    assert_eq!(decoded.parts[0].notes[0].lyric.as_deref(), Some("Hel-"));
+
+    // 2. Duplicate unclosed `tie-start` must flush the earlier note instead of silently dropping it.
+    let dup = "clef-G-2 key+0 time-4-4 quarter C 4 tie-start quarter C 4 tie-start half C 4 tie-stop bar-light-heavy";
+    let decoded_dup = mscz::decode::decode_bekern(dup).expect("decode duplicate tie-start");
+    assert_eq!(
+        decoded_dup.parts[0].notes.len(),
+        2,
+        "earlier unclosed tie-start should be flushed, not discarded: {:?}",
+        decoded_dup.parts[0].notes
+    );
+    assert!((decoded_dup.parts[0].notes[0].dur - 1.0).abs() < 1e-6);
+    assert!((decoded_dup.parts[0].notes[1].dur - 3.0).abs() < 1e-6);
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn unclosed_part_name_breaks_on_header_tokens_and_lenient_numbered_slurs() {
+    // Unclosed `<part_name> Flute clef-G-2 ...` must stop at `clef-G-2` and never swallow system 1.
+    let bekern = "<schema:full> <part> <part_name> Flute clef-G-2 key+0 time-4-4 whole C 5 bar-light-heavy";
+    let (decoded, warnings) = mscz::decode::decode_bekern_lenient(bekern).expect("lenient decode");
+    assert_eq!(decoded.parts[0].name, "Flute");
+    assert_eq!(decoded.parts[0].notes.len(), 1);
+    assert_eq!(decoded.parts[0].notes[0].pitch.as_deref(), Some("C5"));
+    assert!(warnings.unclosed_spans >= 1);
+
+    // Lenient per-number slur tracking: orphan `slur-2-close` pruned, matched `slur-2-open`..`slur-2-close` kept,
+    // unclosed `slur-3-open` counted as unclosed span.
+    let slurs = "clef-G-2 key+0 time-4-4 quarter C 4 slur-2-close quarter D 4 slur-2-open quarter E 4 slur-2-close quarter F 4 slur-3-open bar-light-heavy";
+    let (dec_s, w_s) = mscz::decode::decode_bekern_lenient(slurs).expect("lenient numbered slurs");
+    assert_eq!(dec_s.parts[0].notes.len(), 4);
+    assert!(
+        dec_s.parts[0].notes[0]
+            .full
+            .as_deref()
+            .is_none_or(|f| f.slur_stops.is_empty()),
+        "orphan slur-2-close must be pruned"
+    );
+    assert_eq!(
+        dec_s.parts[0].notes[2]
+            .full
+            .as_deref()
+            .map(|f| f.slur_stops.as_slice()),
+        Some(&[2u8][..]),
+        "matched slur-2-close must be preserved"
+    );
+    assert_eq!(w_s.orphan_closers, 1);
+    assert_eq!(w_s.unclosed_spans, 1);
+}
+
+#[test]
+fn mscx_irregular_pickup_transposing_actual_key_tpc2_and_percussion() {
+    let input = ScoreInput {
+        divisions: 480,
+        time: Some(TimeSig {
+            beats: 4,
+            beat_type: 4,
+        }),
+        parts: vec![
+            PartInput {
+                name: "Clarinet in Bb".to_string(),
+                clef_sign: Some('G'),
+                clef_line: Some(2),
+                key_fifths: Some(2), // D major written -> C major concert
+                full: Some(Box::new(mscz::FullPartExt {
+                    transpose: Some((-1, -2)),
+                    ..Default::default()
+                })),
+                notes: vec![
+                    NoteInput::note("D4", 0.0, 1.0), // written D4 -> concert C4 (MIDI 60, tpc 14, tpc2 16)
+                    NoteInput::note("E4", 4.0, 4.0),
+                ],
+                measure_attrs: vec![MeasureAttr {
+                    measure: 1,
+                    full: Some(Box::new(FullMeasureExt {
+                        pickup: true,
+                        pickup_beats: Some(1.0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            PartInput {
+                name: "Snare Drum".to_string(),
+                clef_sign: Some('P'),
+                clef_line: Some(3),
+                notes: vec![
+                    NoteInput::rest(0.0, 1.0),
+                    NoteInput::note("C5", 4.0, 4.0),
+                ],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (score, mut losses) = parse_score(&input).unwrap();
+    let mscx = mscz::to_mscx(&score, &mut losses);
+    // Pickup measure emits <Measure len="1/4"> + <irregular>1</irregular> + reduced measure-rest duration
+    assert!(mscx.contains("<Measure len=\"1/4\">"), "missing irregular len:\n{mscx}");
+    assert!(mscx.contains("<irregular>1</irregular>"), "missing <irregular>:\n{mscx}");
+    assert!(mscx.contains("<duration>1/4</duration>"), "missing reduced measure-rest duration:\n{mscx}");
+    // Transposing Clarinet in Bb: <Staff id="1"> in <Part>, <concertKey>0</concertKey>, <actualKey>2</actualKey>,
+    // concert <pitch>60</pitch>, concert <tpc>14</tpc>, written <tpc2>16</tpc2>
+    assert!(mscx.contains("<Staff id=\"1\">\n        <StaffType group=\"pitched\">"), "missing Staff id in Part:\n{mscx}");
+    assert!(mscx.contains("<concertKey>0</concertKey>\n            <actualKey>2</actualKey>"), "missing actualKey:\n{mscx}");
+    assert!(mscx.contains("<pitch>60</pitch>\n              <tpc>14</tpc>\n              <tpc2>16</tpc2>"), "missing tpc2:\n{mscx}");
+    // Percussion staff type
+    assert!(mscx.contains("<StaffType group=\"percussion\">"), "missing percussion StaffType:\n{mscx}");
+    // Packed .mscz passes upgraded validate_mscz
+    let bytes = pack_mscz_bytes(&score, &mut losses).unwrap();
+    let issues = validate_mscz(&bytes);
+    assert!(!has_errors(&issues), "validate_mscz errors: {issues:?}");
+}
+
+#[test]
+fn musicxml_key_sig_accidental_suppression_mid_part_divisions_and_arbitrary_volta() {
+    // 1. Key-signature accidental suppression: in G major (key_fifths = 1),
+    //    F#4 is diatonic (no <accidental>), F4 emits <accidental>natural</accidental>,
+    //    and a subsequent F#4 in the SAME measure re-emits <accidental>sharp</accidental>.
+    let input = ScoreInput {
+        divisions: 480,
+        time: Some(TimeSig {
+            beats: 4,
+            beat_type: 4,
+        }),
+        key_fifths: 1,
+        parts: vec![PartInput {
+            name: "Violin".to_string(),
+            notes: vec![
+                NoteInput::note("F#4", 0.0, 1.0),
+                NoteInput::note("F4", 1.0, 1.0),
+                NoteInput::note("F#4", 2.0, 1.0),
+                NoteInput::note("G4", 3.0, 1.0),
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (score, mut losses) = parse_score(&input).unwrap();
+    let xml = to_musicxml(&score, &mut losses);
+    assert_eq!(
+        xml.matches("<accidental>sharp</accidental>").count(),
+        1,
+        "first diatonic F#4 must suppress redundant sharp; only post-natural F#4 emits sharp:\n{xml}"
+    );
+    assert_eq!(
+        xml.matches("<accidental>natural</accidental>").count(),
+        1,
+        "F4 in G major must emit natural:\n{xml}"
+    );
+
+    // 2. Mid-part <divisions> change + <backup>/<forward> in parse_document preserves exact beat onsets
+    //    and arbitrary volta `<ending number="3" type="start"/>` imports cleanly.
+    let mxml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <barline location="left"><ending number="3" type="start"/></barline>
+      <attributes><divisions>4</divisions></attributes>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type></note>
+      <backup><duration>8</duration></backup>
+      <forward><duration>4</duration></forward>
+      <note><pitch><step>G</step><octave>3</octave></pitch><duration>4</duration><voice>2</voice><type>quarter</type></note>
+      <barline location="right"><ending number="3" type="stop"/></barline>
+    </measure>
+  </part>
+</score-partwise>"#;
+    let imported = mscz::musicxml_import::score_input_from_musicxml(mxml).unwrap();
+    let notes = &imported.parts[0].notes;
+    assert_eq!(notes.len(), 3);
+    assert!((notes[0].onset - 0.0).abs() < 1e-6 && (notes[0].dur - 4.0).abs() < 1e-6);
+    assert!((notes[1].onset - 4.0).abs() < 1e-6 && (notes[1].dur - 2.0).abs() < 1e-6);
+    assert!((notes[2].onset - 5.0).abs() < 1e-6 && (notes[2].dur - 1.0).abs() < 1e-6);
+
+    #[cfg(feature = "bekern")]
+    {
+        let evs = mscz::musicxml_import::bekern_events(mxml).unwrap();
+        assert!(
+            evs.iter().any(|e| e.volta.as_deref() == Some("volta-3")),
+            "expected arbitrary volta-3 on measure 2: {evs:?}"
+        );
+    }
+}
+
+#[test]
+fn container_xml_traversal_rejected_and_mscz_structure_validated() {
+    let valid_mscx = b"<?xml version=\"1.0\"?><museScore version=\"4.20\"><Score><Part id=\"1\"><Staff id=\"1\"/></Part><Staff id=\"1\"><Measure/></Staff></Score></museScore>";
+
+    // Path traversal (`..`) and absolute path (`/`) must be rejected by both read_mscz and validate_mscz.
+    for bad_path in ["../evil.mscx", "/etc/passwd.mscx", "sub/../../evil.mscx"] {
+        let bytes = build_raw_mscz(bad_path, valid_mscx, None);
+        assert!(read_mscz(&bytes).is_err(), "read_mscz should reject {bad_path}");
+        let issues = validate_mscz(&bytes);
+        assert!(
+            has_errors(&issues),
+            "validate_mscz should reject {bad_path}: {issues:?}"
+        );
+    }
+
+    // Malformed / unclosed XML in .mscx must fail validate_mscz.
+    let unclosed_mscx = b"<?xml version=\"1.0\"?><museScore version=\"4.20\"><Score><Measure></Score></museScore>";
+    let bad_xml_bytes = build_raw_mscz("score.mscx", unclosed_mscx, None);
+    let xml_issues = validate_mscz(&bad_xml_bytes);
+    assert!(
+        has_errors(&xml_issues),
+        "validate_mscz should reject mismatched XML tags: {xml_issues:?}"
+    );
+
+    // <Part>/<Staff> count mismatch must fail validate_mscz.
+    let mismatch_mscx = b"<?xml version=\"1.0\"?><museScore version=\"4.20\"><Score><Part id=\"1\"><Staff id=\"1\"/></Part><Part id=\"2\"><Staff id=\"2\"/></Part><Staff id=\"1\"><Measure/></Staff></Score></museScore>";
+    let mismatch_bytes = build_raw_mscz("score.mscx", mismatch_mscx, None);
+    let mismatch_issues = validate_mscz(&mismatch_bytes);
+    assert!(
+        has_errors(&mismatch_issues),
+        "validate_mscz should reject Part/Staff mismatch: {mismatch_issues:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------

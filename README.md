@@ -206,15 +206,17 @@ mscz = { version = "0.1", default-features = false }
 
 | Feature | Default | What it enables |
 |---|---|---|
-| `cli` | Yes | Builds the `mscz` binary with `clap` argument parsing |
+| `cli` | Yes | Builds the `mscz` binary with `clap` argument parsing (`clap`, `serde_json`, `bekern`, `lattice`) |
 | `bekern` | Yes | Enables canonical `bekern+` encoding and decoding |
-| `lattice` | Yes | Enables measure-atomic top-2 lattice sidecar validation and ranking |
-| *(no default features)* | — | Pure-Rust library (`serde`, `serde_json`, pure-Rust `deflate` `zip`), compiles cleanly to `wasm32-unknown-unknown`, all serializers/validators/packers operate on `&str` and `Vec<u8>` in memory |
+| `lattice` | Yes | Enables measure-atomic top-2 lattice sidecar validation and ranking (`serde_json`) |
+| `wasm` | No | Enables raw C-ABI WebAssembly entrypoints (`wasm_alloc`, `wasm_free`, `wasm_clear`, `bekern_to_mscz`, `bekern_to_musicxml`, etc.); implies `bekern` |
+| *(no default features)* | — | Minimal pure-Rust library (`serde`, pure-Rust `flate2`/`zip` — no `clap`, no `serde_json`), compiles cleanly to `wasm32-unknown-unknown`, all serializers/validators/packers operate on `&str` and `Vec<u8>` in memory |
 
 Check WASM compilation locally:
 
 ```bash
 cargo check --no-default-features --target wasm32-unknown-unknown
+cargo check --no-default-features --features wasm --target wasm32-unknown-unknown
 ```
 
 ---
@@ -238,8 +240,8 @@ cargo run --example 01_compose_two_voice
 
 ## Architecture & Contributing
 
-- Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for the dataflow diagram, 480-tick IR, Tonal Pitch Class (TPC) math, and GCD-reduced MuseScore 4 `<location>` spanners.
-- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) to run the test suite, clippy, and WASM checks, or add new notation features.
+- Read [`ARCHITECTURE.md`](https://github.com/gregoreesmaa/mscz-rs/blob/main/ARCHITECTURE.md) for the dataflow diagram, 480-tick IR, Tonal Pitch Class (TPC) math, and GCD-reduced MuseScore 4 `<location>` spanners.
+- Read [`CONTRIBUTING.md`](https://github.com/gregoreesmaa/mscz-rs/blob/main/CONTRIBUTING.md) to run the test suite, clippy, and WASM checks, or add new notation features.
 - Read [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
 ---

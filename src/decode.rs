@@ -956,12 +956,31 @@ fn detect_isolated_overflow_modal_staves(
     None
 }
 
-/// Open tie-chain state keyed by `(step, octave, alter)`:
-/// `(start_measure, staff_idx, seg, onset, dur_acc, mods, tuplet)`.
-type PendingTies = std::collections::BTreeMap<
-    (char, i32, i32),
-    Vec<(u32, usize, usize, f64, f64, NoteMods, Option<(u32, u32)>)>,
->;
+/// One open tie-chain head awaiting its `tie-stop` continuation.
+struct PendingTie {
+    start_measure: u32,
+    staff_idx: usize,
+    seg: usize,
+    onset: f64,
+    dur_acc: f64,
+    mods: NoteMods,
+    tuplet: Option<(u32, u32)>,
+    /// Slot in `emitted_note_indices` for the tie head (within the current system),
+    /// backpatched when the merged note is finally emitted into `tagged_notes`.
+    head_emit_idx: Option<usize>,
+}
+
+/// Open tie-chain state keyed by `(step, octave, alter)`.
+type PendingTies = std::collections::BTreeMap<(char, i32, i32), Vec<PendingTie>>;
+
+type EmittedTieNote = (u32, usize, usize, NoteInput, Option<usize>);
+
+struct TieOutcome {
+    /// Earlier unclosed `tie-start` flushed before starting a duplicate `tie-start`.
+    flushed_orphan: Option<EmittedTieNote>,
+    /// Note emitted by this token (either standalone or completed tie chain).
+    emitted: Option<EmittedTieNote>,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn tie_note(
@@ -978,12 +997,13 @@ fn tie_note(
     tie_stop: bool,
     mods: &NoteMods,
     tuplet: Option<(u32, u32)>,
-) -> Option<(u32, usize, NoteInput)> {
+    cur_emit_idx: usize,
+) -> TieOutcome {
     if tie_stop {
         let mut stack = pending.remove(&key).unwrap_or_default();
         let i = stack
             .iter()
-            .rposition(|(_, st, s, _, _, _, _)| *st == staff_idx && *s == seg)
+            .rposition(|pt| pt.staff_idx == staff_idx && pt.seg == seg)
             .or(if stack.len() == 1 {
                 Some(0)
             } else if stack.len() > 1 {
@@ -993,44 +1013,108 @@ fn tie_note(
             });
         match i {
             Some(i) => {
-                let (sm, sst, _, o, acc, head_mods, head_tup) = stack.remove(i);
+                let prev = stack.remove(i);
                 if !stack.is_empty() {
                     pending.insert(key, stack);
                 }
-                let total = acc + performed;
-                let merged = head_mods.union(mods);
-                let out_tup = if head_tup == tuplet { head_tup } else { None };
+                let total = prev.dur_acc + performed;
+                let merged = prev.mods.union(mods);
+                let out_tup = if prev.tuplet == tuplet {
+                    prev.tuplet
+                } else {
+                    None
+                };
                 if tie_start {
-                    pending
-                        .entry(key)
-                        .or_default()
-                        .push((sm, sst, seg, o, total, merged, out_tup));
-                    return None;
+                    pending.entry(key).or_default().push(PendingTie {
+                        start_measure: prev.start_measure,
+                        staff_idx: prev.staff_idx,
+                        seg,
+                        onset: prev.onset,
+                        dur_acc: total,
+                        mods: merged,
+                        tuplet: out_tup,
+                        head_emit_idx: prev.head_emit_idx,
+                    });
+                    return TieOutcome {
+                        flushed_orphan: None,
+                        emitted: None,
+                    };
                 }
-                return Some((sm, sst, mk_note(pitch, o, total, voice, &merged, out_tup)));
+                return TieOutcome {
+                    flushed_orphan: None,
+                    emitted: Some((
+                        prev.start_measure,
+                        prev.staff_idx,
+                        prev.seg,
+                        mk_note(pitch, prev.onset, total, voice, &merged, out_tup),
+                        prev.head_emit_idx,
+                    )),
+                };
             }
             None => {
                 debug_assert!(stack.is_empty());
-                return Some((
-                    measure,
-                    staff_idx,
-                    mk_note(pitch, onset, performed, voice, mods, tuplet),
-                ));
+                return TieOutcome {
+                    flushed_orphan: None,
+                    emitted: Some((
+                        measure,
+                        staff_idx,
+                        seg,
+                        mk_note(pitch, onset, performed, voice, mods, tuplet),
+                        None,
+                    )),
+                };
             }
         }
     }
     if tie_start {
         let mut stack = pending.remove(&key).unwrap_or_default();
-        stack.retain(|(_, st, s, _, _, _, _)| !(*st == staff_idx && *s == seg));
-        stack.push((measure, staff_idx, seg, onset, performed, mods.clone(), tuplet));
+        let flushed_orphan = stack
+            .iter()
+            .rposition(|pt| pt.staff_idx == staff_idx && pt.seg == seg)
+            .map(|idx| {
+                let prev = stack.remove(idx);
+                let orphan = mk_note(
+                    pitch.clone(),
+                    prev.onset,
+                    prev.dur_acc,
+                    prev.seg as u32 + 1,
+                    &prev.mods,
+                    prev.tuplet,
+                );
+                (
+                    prev.start_measure,
+                    prev.staff_idx,
+                    prev.seg,
+                    orphan,
+                    prev.head_emit_idx,
+                )
+            });
+        stack.push(PendingTie {
+            start_measure: measure,
+            staff_idx,
+            seg,
+            onset,
+            dur_acc: performed,
+            mods: mods.clone(),
+            tuplet,
+            head_emit_idx: Some(cur_emit_idx),
+        });
         pending.insert(key, stack);
-        return None;
+        return TieOutcome {
+            flushed_orphan,
+            emitted: None,
+        };
     }
-    Some((
-        measure,
-        staff_idx,
-        mk_note(pitch, onset, performed, voice, mods, tuplet),
-    ))
+    TieOutcome {
+        flushed_orphan: None,
+        emitted: Some((
+            measure,
+            staff_idx,
+            seg,
+            mk_note(pitch, onset, performed, voice, mods, tuplet),
+            None,
+        )),
+    }
 }
 
 /// Structured warning counts emitted during loss-tolerant (`lenient`) decoding
@@ -1207,21 +1291,28 @@ fn decode_inner(
                     i += 1;
                     break;
                 }
-                if matches!(
-                    tk,
-                    "<sys>"
-                        | "<eos>"
-                        | "<part>"
-                        | "<staff-def>"
-                        | "<group>"
-                        | "<part_name>"
-                        | "<sys_lyr>"
-                        | "<harm>"
-                        | "<tempo>"
-                        | "<dir>"
-                        | "<reh>"
-                        | "<fb>"
-                ) {
+                if tk.starts_with("clef-")
+                    || tk.starts_with("time-")
+                    || tk
+                        .strip_prefix("key")
+                        .is_some_and(|r| r.parse::<i32>().is_ok())
+                    || matches!(
+                        tk,
+                        "<sys>"
+                            | "<eos>"
+                            | "<part>"
+                            | "<staff-def>"
+                            | "<group>"
+                            | "<transpose>"
+                            | "<part_name>"
+                            | "<sys_lyr>"
+                            | "<harm>"
+                            | "<tempo>"
+                            | "<dir>"
+                            | "<reh>"
+                            | "<fb>"
+                    )
+                {
                     break;
                 }
                 words.push(tk);
@@ -1437,6 +1528,8 @@ fn decode_inner(
     // Open hairpins record `(open_measure, explicit_st, seg, open_barlen)` per staff
     // so unclosed wedges auto-emit a matching `<wedge type="stop"/>` on the same staff.
     let mut open_slurs: Vec<usize> = vec![0];
+    let mut open_num_slurs: std::collections::BTreeMap<(usize, u8), usize> =
+        std::collections::BTreeMap::new();
     let mut open_hairpins: std::collections::BTreeMap<usize, (u32, Option<usize>, usize, f64)> =
         std::collections::BTreeMap::new();
     let mut open_num_hairpins: std::collections::BTreeMap<
@@ -1592,12 +1685,14 @@ fn decode_inner(
                     warnings.unclosed_spans += unclosed_tups;
                     pending_spans.clear();
                 }
-                let unclosed_slurs: usize = open_slurs.iter().sum();
+                let unclosed_slurs: usize =
+                    open_slurs.iter().sum::<usize>() + open_num_slurs.values().sum::<usize>();
                 if unclosed_slurs > 0 {
                     warnings.unclosed_spans += unclosed_slurs;
                     for s in &mut open_slurs {
                         *s = 0;
                     }
+                    open_num_slurs.clear();
                 }
                 if !open_hairpins.is_empty() {
                     let single_staff = !is_multistaff_stream;
@@ -1671,7 +1766,13 @@ fn decode_inner(
             }
             open_slurs.clear();
             open_slurs.push(0);
+            open_num_slurs.clear();
             grace_run = false;
+            for stack in pending_tie.values_mut() {
+                for pt in stack.iter_mut() {
+                    pt.head_emit_idx = None;
+                }
+            }
             emitted_note_indices.clear();
             sys_start_measure = measure;
             i += 1;
@@ -1816,8 +1917,7 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if t == "volta-1" || t == "volta-2" {
-            let v = if t == "volta-1" { "1" } else { "2" };
+        if let Some(v) = t.strip_prefix("volta-").filter(|s| !s.is_empty()) {
             attr_for(&mut measure_attrs, measure + 1).volta = Some(v.to_string());
             i += 1;
             continue;
@@ -2067,6 +2167,10 @@ fn decode_inner(
                             | "<staff-def>"
                             | "<group>"
                             | "<staff>"
+                            | "<transpose>"
+                            | "<schema:full>"
+                            | "<schema:v1>"
+                            | "<schema:v2a>"
                     )
                 {
                     break;
@@ -2139,6 +2243,10 @@ fn decode_inner(
                             | "<staff-def>"
                             | "<group>"
                             | "<staff>"
+                            | "<transpose>"
+                            | "<schema:full>"
+                            | "<schema:v1>"
+                            | "<schema:v2a>"
                     )
                 {
                     break;
@@ -2252,6 +2360,10 @@ fn decode_inner(
                             | "<staff-def>"
                             | "<group>"
                             | "<staff>"
+                            | "<transpose>"
+                            | "<schema:full>"
+                            | "<schema:v1>"
+                            | "<schema:v2a>"
                     )
                 {
                     break;
@@ -3009,7 +3121,12 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if lenient && t == "slur-stop" {
+        if lenient
+            && (t == "slur-stop"
+                || t.strip_prefix("slur-")
+                    .and_then(|r| r.strip_suffix("-close"))
+                    .is_some_and(|n| n.parse::<u8>().is_ok()))
+        {
             warnings.orphan_closers += 1;
             i += 1;
             continue;
@@ -3206,9 +3323,11 @@ fn decode_inner(
             }
         }
         let mut dots = 0u32;
-        while toks.get(i) == Some(&"dot") {
-            dots += 1;
-            i += 1;
+        if pitched {
+            while toks.get(i) == Some(&"dot") {
+                dots += 1;
+                i += 1;
+            }
         }
         let mut dur_written = written * (2.0 - 2f64.powi(-(dots as i32)));
         // Slur/modifier marks and tie marks in any interleave (encoder
@@ -3235,8 +3354,9 @@ fn decode_inner(
         }
         let mut tie_start = false;
         let mut tie_stop = false;
-        take_tail(&toks, &mut i, &mut mods, &mut tie_start, &mut tie_stop);
-        if !pitched {
+        if pitched {
+            take_tail(&toks, &mut i, &mut mods, &mut tie_start, &mut tie_stop);
+        } else {
             // Plain-rest duration token follows the `rest` marker.
             let Some(d) = toks.get(i) else {
                 if lenient {
@@ -3267,7 +3387,34 @@ fn decode_inner(
             while open_slurs.len() <= seg {
                 open_slurs.push(0);
             }
-            if mods.slur_stop {
+            let has_num_stops = mods
+                .full
+                .as_deref()
+                .is_some_and(|f| !f.slur_stops.is_empty());
+            let has_num_starts = mods
+                .full
+                .as_deref()
+                .is_some_and(|f| !f.slur_starts.is_empty());
+            if has_num_stops {
+                if let Some(full) = mods.full.as_deref_mut() {
+                    full.slur_stops.retain(|&num| {
+                        if let Some(cnt) = open_num_slurs.get_mut(&(seg, num)) {
+                            if *cnt > 0 {
+                                *cnt -= 1;
+                                if *cnt == 0 {
+                                    open_num_slurs.remove(&(seg, num));
+                                }
+                                return true;
+                            }
+                        }
+                        warnings.orphan_closers += 1;
+                        false
+                    });
+                    if full.slur_stops.is_empty() {
+                        mods.slur_stop = false;
+                    }
+                }
+            } else if mods.slur_stop {
                 if open_slurs[seg] > 0 {
                     open_slurs[seg] -= 1;
                 } else {
@@ -3275,7 +3422,13 @@ fn decode_inner(
                     warnings.orphan_closers += 1;
                 }
             }
-            if mods.slur_start {
+            if has_num_starts {
+                if let Some(full) = mods.full.as_deref() {
+                    for &num in &full.slur_starts {
+                        *open_num_slurs.entry((seg, num)).or_insert(0) += 1;
+                    }
+                }
+            } else if mods.slur_start {
                 open_slurs[seg] += 1;
             }
         }
@@ -3315,7 +3468,8 @@ fn decode_inner(
             let key = (st, octave.unwrap_or(4), alter);
             if merge_ties {
                 if !is_grace {
-                    if let Some((sm, sst, note)) = tie_note(
+                    let cur_emit_idx = emitted_note_indices.len();
+                    let outcome = tie_note(
                         &mut pending_tie,
                         key,
                         pitch,
@@ -3329,9 +3483,26 @@ fn decode_inner(
                         tie_stop,
                         &mods,
                         cur_tuplet,
-                    ) {
-                        emitted_note_indices.push(Some(tagged_notes.len()));
-                        tagged_notes.push((sm, sst, seg, note));
+                        cur_emit_idx,
+                    );
+                    if let Some((osm, osst, oseg, onote, ohidx)) = outcome.flushed_orphan {
+                        let oidx = tagged_notes.len();
+                        tagged_notes.push((osm, osst, oseg, onote));
+                        if let Some(hidx) = ohidx {
+                            if let Some(slot) = emitted_note_indices.get_mut(hidx) {
+                                *slot = Some(oidx);
+                            }
+                        }
+                    }
+                    if let Some((sm, sst, fseg, note, head_emit_idx)) = outcome.emitted {
+                        let nidx = tagged_notes.len();
+                        tagged_notes.push((sm, sst, fseg, note));
+                        if let Some(hidx) = head_emit_idx {
+                            if let Some(slot) = emitted_note_indices.get_mut(hidx) {
+                                *slot = Some(nidx);
+                            }
+                        }
+                        emitted_note_indices.push(Some(nidx));
                     } else {
                         emitted_note_indices.push(None);
                     }
@@ -3367,7 +3538,8 @@ fn decode_inner(
                         emitted_note_indices.push(None);
                         last_onset[seg] = Some(onset);
                     } else {
-                        if let Some((sm, sst, note)) = tie_note(
+                        let cur_emit_idx = emitted_note_indices.len();
+                        let outcome = tie_note(
                             &mut pending_tie,
                             key,
                             pitch,
@@ -3381,9 +3553,26 @@ fn decode_inner(
                             tie_stop,
                             &mods,
                             cur_tuplet,
-                        ) {
-                            emitted_note_indices.push(Some(tagged_notes.len()));
-                            tagged_notes.push((sm, sst, seg, note));
+                            cur_emit_idx,
+                        );
+                        if let Some((osm, osst, oseg, onote, ohidx)) = outcome.flushed_orphan {
+                            let oidx = tagged_notes.len();
+                            tagged_notes.push((osm, osst, oseg, onote));
+                            if let Some(hidx) = ohidx {
+                                if let Some(slot) = emitted_note_indices.get_mut(hidx) {
+                                    *slot = Some(oidx);
+                                }
+                            }
+                        }
+                        if let Some((sm, sst, fseg, note, head_emit_idx)) = outcome.emitted {
+                            let nidx = tagged_notes.len();
+                            tagged_notes.push((sm, sst, fseg, note));
+                            if let Some(hidx) = head_emit_idx {
+                                if let Some(slot) = emitted_note_indices.get_mut(hidx) {
+                                    *slot = Some(nidx);
+                                }
+                            }
+                            emitted_note_indices.push(Some(nidx));
                         } else {
                             emitted_note_indices.push(None);
                         }
@@ -3443,7 +3632,8 @@ fn decode_inner(
         if unclosed_tups > 0 {
             warnings.unclosed_spans += unclosed_tups;
         }
-        let unclosed_slurs: usize = open_slurs.iter().sum();
+        let unclosed_slurs: usize =
+            open_slurs.iter().sum::<usize>() + open_num_slurs.values().sum::<usize>();
         if unclosed_slurs > 0 {
             warnings.unclosed_spans += unclosed_slurs;
         }
@@ -3494,10 +3684,23 @@ fn decode_inner(
         }
     }
     for ((s, o, a), stack) in pending_tie {
-        for (sm, sst, fseg, onset, acc, fmods, ftup) in stack {
+        for pt in stack {
             let pitch = format!("{s}{}{}", alter_suffix(a)?, o);
-            let note = mk_note(pitch, onset, acc, fseg as u32 + 1, &fmods, ftup);
-            tagged_notes.push((sm, sst, fseg, note));
+            let note = mk_note(
+                pitch,
+                pt.onset,
+                pt.dur_acc,
+                pt.seg as u32 + 1,
+                &pt.mods,
+                pt.tuplet,
+            );
+            let nidx = tagged_notes.len();
+            tagged_notes.push((pt.start_measure, pt.staff_idx, pt.seg, note));
+            if let Some(hidx) = pt.head_emit_idx {
+                if let Some(slot) = emitted_note_indices.get_mut(hidx) {
+                    *slot = Some(nidx);
+                }
+            }
         }
     }
     let has_pitched = tagged_notes

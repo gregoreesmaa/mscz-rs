@@ -6,12 +6,12 @@ rust-version = "1.88"
 description = "Pure-Rust MusicXML 3.1, MuseScore 4 (.mscx/.mscz), and bekern+ sheet music serialization, decoding, and validation library and CLI"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/mscz-rs/mscz-rs"
-homepage = "https://github.com/mscz-rs/mscz-rs"
+repository = "https://github.com/gregoreesmaa/mscz-rs"
+homepage = "https://github.com/gregoreesmaa/mscz-rs"
 documentation = "https://docs.rs/mscz"
 keywords = ["musescore", "musicxml", "music-notation", "mscz", "bekern"]
 categories = ["multimedia::audio", "encoding", "parser-implementations"]
-exclude = [".github/", "AGENTS.md", "ARCHITECTURE.md", "CONTRIBUTING.md"]
+exclude = [".github/", "AGENTS.md", "ARCHITECTURE.md", "CONTRIBUTING.md", "scripts/"]
 
 [features]
 default = ["cli", "bekern", "lattice"]

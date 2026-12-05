@@ -596,6 +596,47 @@ impl Score {
         (num / den).clamp(1, i64::MAX as i128) as i64
     }
 
+    /// Maximum number of measures allowed in a single [`Score`] to prevent
+    /// adversarial OOM (e.g. a single note at `onset: 1e7` in `1/32` time).
+    pub const MAX_MEASURES: usize = 100_000;
+
+    /// Count measures without allocating the full window vector, returning
+    /// `Err(limit + 1)` immediately if the score exceeds `limit`.
+    pub fn measure_count_bounded(&self, limit: usize) -> Result<usize, usize> {
+        let end = self
+            .parts
+            .iter()
+            .map(|p| p.end_ticks)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let mut count = 0usize;
+        let mut cur = 0i64;
+        let mut beats = self.beats;
+        let mut beat_type = self.beat_type;
+        let mut m = 1u32;
+        while cur < end {
+            count += 1;
+            if count > limit {
+                return Err(count);
+            }
+            if let Some(t) = measure_attr(self, m).and_then(|a| a.time) {
+                beats = t.beats;
+                beat_type = t.beat_type;
+            }
+            let nominal_128 =
+                (beats as i128 * self.divisions as i128 * 4 / beat_type.max(1) as i128).max(1);
+            let nominal = nominal_128.min(i64::MAX as i128) as i64;
+            let next_cur = cur as i128 + nominal as i128;
+            if next_cur >= end as i128 || next_cur > i64::MAX as i128 {
+                break;
+            }
+            cur = next_cur as i64;
+            m = m.saturating_add(1);
+        }
+        Ok(count)
+    }
+
     /// Per-measure `[start_ticks, end_ticks)` windows respecting any
     /// mid-stream time-signature changes in `measure_attrs`.
     pub fn measure_windows(&self) -> Vec<(i64, i64)> {
@@ -611,7 +652,7 @@ impl Score {
         let mut beats = self.beats;
         let mut beat_type = self.beat_type;
         let mut m = 1u32;
-        while cur < end {
+        while cur < end && windows.len() < Self::MAX_MEASURES {
             if let Some(t) = measure_attr(self, m).and_then(|a| a.time) {
                 beats = t.beats;
                 beat_type = t.beat_type;
@@ -1309,22 +1350,26 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
         measure_attrs.sort_by_key(|a| a.measure);
     }
 
-    Ok((
-        Score {
-            title: input
-                .title
-                .clone()
-                .unwrap_or_else(|| "Untitled".to_string()),
-            composer: input.composer.clone(),
-            divisions: input.divisions,
-            beats,
-            beat_type,
-            key_fifths: input.key_fifths,
-            parts,
-            measure_attrs,
-        },
-        losses,
-    ))
+    let score = Score {
+        title: input
+            .title
+            .clone()
+            .unwrap_or_else(|| "Untitled".to_string()),
+        composer: input.composer.clone(),
+        divisions: input.divisions,
+        beats,
+        beat_type,
+        key_fifths: input.key_fifths,
+        parts,
+        measure_attrs,
+    };
+    if score.measure_count_bounded(Score::MAX_MEASURES).is_err() {
+        return Err(format!(
+            "score exceeds maximum of {} measures",
+            Score::MAX_MEASURES
+        ));
+    }
+    Ok((score, losses))
 }
 
 // ---------------------------------------------------------------------------
@@ -1393,18 +1438,51 @@ struct Segment {
 /// filled with rests in the primary voice and hidden `<forward>` skips
 /// in secondary polyphonic voices; every emitted voice sums to `measure_ticks`.
 fn layout_part(
-    score: &Score,
+    _score: &Score,
     part: &Part,
+    windows: &[(i64, i64)],
     losses: &mut LossTable,
 ) -> Vec<Vec<(u32, Vec<Segment>)>> {
-    let windows = score.measure_windows();
-    // voice -> sorted (start, end, member_idx, group_idx)
-    let mut result: Vec<Vec<(u32, Vec<Segment>)>> = Vec::new();
+    // Pre-partition groups by voice index (matching `part.voices`) so measure
+    // layout runs in O(M * V + N) instead of rescanning all groups per measure.
+    let mut by_voice: Vec<Vec<&ChordGroup>> = vec![Vec::new(); part.voices.len()];
+    for g in &part.groups {
+        if let Ok(vi) = part.voices.binary_search(&g.voice) {
+            by_voice[vi].push(g);
+        }
+    }
+    for vg in &mut by_voice {
+        if !vg.is_sorted_by_key(|g| g.start_ticks) {
+            vg.sort_by_key(|g| g.start_ticks);
+        }
+    }
+    let mut voice_head: Vec<usize> = vec![0; part.voices.len()];
+
+    let mut result: Vec<Vec<(u32, Vec<Segment>)>> = Vec::with_capacity(windows.len());
     for (m, &(m0, m1)) in windows.iter().enumerate() {
         let mut voices: Vec<(u32, Vec<Segment>)> = Vec::new();
         for (vi, v) in part.voices.iter().enumerate() {
+            let vg = &by_voice[vi];
+            let head = &mut voice_head[vi];
+            while *head < vg.len() {
+                let g = vg[*head];
+                let is_grace = g.members.first().is_some_and(|mem| mem.grace);
+                let finished = if is_grace {
+                    g.start_ticks < m0
+                } else {
+                    g.start_ticks + g.dur_ticks <= m0
+                };
+                if finished {
+                    *head += 1;
+                } else {
+                    break;
+                }
+            }
             let mut segs: Vec<Segment> = Vec::new();
-            for g in part.groups.iter().filter(|g| g.voice == *v) {
+            for &g in &vg[*head..] {
+                if g.start_ticks >= m1 {
+                    break;
+                }
                 // Grace groups are zero-width: they render in the one
                 // bar window containing their onset (a grace exactly on
                 // a barline belongs to the following measure) and never
@@ -1748,7 +1826,7 @@ fn write_notations_xml(
                 out.push_str("<bend><bend-alter>2</bend-alter></bend>");
             }
             if f.tab_hopo {
-                out.push_str("<hammer-on type=\"start\"/>");
+                out.push_str("<hammer-on number=\"1\" type=\"start\">H</hammer-on><hammer-on number=\"1\" type=\"stop\"/>");
             }
         }
         out.push_str("</technical>");
@@ -1790,7 +1868,55 @@ fn push_forward_xml(out: &mut String, dur_ticks: i64, voice_num: u32, staff_num:
     out.push_str("</forward>\n");
 }
 
-fn write_note_accidental_xml(out: &mut String, seg: &Segment) {
+struct MeasureAccState {
+    key_fifths: i32,
+    active: BTreeMap<(char, i32), i32>,
+}
+
+impl MeasureAccState {
+    fn new(key_fifths: i32) -> Self {
+        Self {
+            key_fifths,
+            active: BTreeMap::new(),
+        }
+    }
+
+    fn reset_for_measure(&mut self, key_fifths: i32) {
+        self.key_fifths = key_fifths;
+        self.active.clear();
+    }
+
+    fn set_key(&mut self, key_fifths: i32) {
+        self.key_fifths = key_fifths;
+        self.active.clear();
+    }
+
+    fn key_default_alter(key_fifths: i32, step: char) -> i32 {
+        const SHARPS: [char; 7] = ['F', 'C', 'G', 'D', 'A', 'E', 'B'];
+        const FLATS: [char; 7] = ['B', 'E', 'A', 'D', 'G', 'C', 'F'];
+        let k = key_fifths.clamp(-7, 7);
+        if k > 0 && SHARPS[..k as usize].contains(&step) {
+            1
+        } else if k < 0 && FLATS[..(-k) as usize].contains(&step) {
+            -1
+        } else {
+            0
+        }
+    }
+
+    fn current_alter(&self, step: char, octave: i32) -> i32 {
+        self.active
+            .get(&(step, octave))
+            .copied()
+            .unwrap_or_else(|| Self::key_default_alter(self.key_fifths, step))
+    }
+
+    fn record(&mut self, step: char, octave: i32, alter: i32) {
+        self.active.insert((step, octave), alter);
+    }
+}
+
+fn write_note_accidental_xml(out: &mut String, seg: &Segment, acc_state: &mut MeasureAccState) {
     let full = seg.note.full.as_deref();
     let micro_acc = full.and_then(|f| match f.microtone.as_deref() {
         Some("q#") => Some("quarter-sharp"),
@@ -1799,16 +1925,25 @@ fn write_note_accidental_xml(out: &mut String, seg: &Segment) {
         Some("3qb") => Some("three-quarters-flat"),
         _ => None,
     });
+    let caut = full.is_some_and(|f| f.acc_cautionary);
+    let paren = full.is_some_and(|f| f.acc_parentheses);
+    let exp_nat = full.is_some_and(|f| f.explicit_natural);
+    let expected = acc_state.current_alter(seg.note.step, seg.note.octave);
     let acc_name = micro_acc.or_else(|| {
-        if full.is_some_and(|f| f.explicit_natural) && seg.note.alter == 0 {
+        if exp_nat && seg.note.alter == 0 {
             Some("natural")
+        } else if caut || paren || (seg.note.alter != expected && !seg.tie_in) {
+            if seg.note.alter == 0 {
+                Some("natural")
+            } else {
+                accidental_name(seg.note.alter)
+            }
         } else {
-            accidental_name(seg.note.alter)
+            None
         }
     });
+    acc_state.record(seg.note.step, seg.note.octave, seg.note.alter);
     if let Some(acc) = acc_name {
-        let caut = full.is_some_and(|f| f.acc_cautionary);
-        let paren = full.is_some_and(|f| f.acc_parentheses);
         out.push_str("        <accidental");
         if caut {
             out.push_str(" cautionary=\"yes\"");
@@ -1921,6 +2056,7 @@ fn push_note_xml(
     tremolo_2n_open: &mut bool,
     tuplet_edge: (bool, bool),
     staff_unpitched: bool,
+    acc_state: &mut MeasureAccState,
 ) {
     let full = seg.note.full.as_deref();
     let voice_num = voice_override.unwrap_or(seg.note.voice);
@@ -1976,7 +2112,7 @@ fn push_note_xml(
             out.push_str("        <dot/>\n");
         }
         if !seg.note.rest {
-            write_note_accidental_xml(out, seg);
+            write_note_accidental_xml(out, seg, acc_state);
         }
         if let Some(stem) = full.and_then(|f| f.stem.as_deref()) {
             out.push_str("        <stem>");
@@ -2063,7 +2199,7 @@ fn push_note_xml(
         out.push_str("        <dot/>\n");
     }
     if !seg.note.rest {
-        write_note_accidental_xml(out, seg);
+        write_note_accidental_xml(out, seg, acc_state);
     }
     if let Some((_, _, _, actual, normal)) = tuplet_mod {
         let _ = writeln!(
@@ -2928,6 +3064,7 @@ fn push_voice_with_timed_events(
     staff_num: Option<u32>,
     timed: &[(i64, &TimedEvent)],
     active_clef_sign: &mut char,
+    acc_state: &mut MeasureAccState,
 ) {
     let mut ti = 0usize;
     let mut cur_off = 0i64;
@@ -2950,6 +3087,10 @@ fn push_voice_with_timed_events(
                         .and_then(|s| s.chars().next())
                     {
                         *active_clef_sign = sign;
+                    }
+                } else if timed[ti].1.kind == "key" {
+                    if let Ok(k) = timed[ti].1.value.parse::<i32>() {
+                        acc_state.set_key(k);
                     }
                 }
                 ti += 1;
@@ -2993,6 +3134,7 @@ fn push_voice_with_timed_events(
             &mut tremolo_2n_open,
             tuplet_edges[si],
             is_percussion_clef(*active_clef_sign),
+            acc_state,
         );
         if !s.chord && !s.note.grace {
             cur_off = cur_off.max(seg_off + s.dur_ticks);
@@ -3324,10 +3466,12 @@ pub fn to_musicxml_version(
     let windows = score.measure_windows();
     for (i, part) in score.parts.iter().take(single_count).enumerate() {
         let _ = writeln!(out, "  <part id=\"P{}\">", i + 1);
-        let layout = layout_part(score, part, losses);
+        let layout = layout_part(score, part, &windows, losses);
         let mut measure_repeat_open = false;
         let mut open_volta: Option<String> = None;
         let mut active_clef_sign = part.clef_sign.unwrap_or('G');
+        let mut active_key = part.key_fifths.unwrap_or(score.key_fifths);
+        let mut acc_state = MeasureAccState::new(active_key);
         for (m, voices) in layout.iter().enumerate() {
             let mlen = windows
                 .get(m)
@@ -3336,6 +3480,13 @@ pub fn to_musicxml_version(
             let m1 = m as u32 + 1;
             let s_attrs = measure_attr(score, m1);
             let p_attrs = part_measure_attr(part, m1);
+            if let Some(k) = p_attrs
+                .and_then(|a| a.key_fifths)
+                .or_else(|| s_attrs.and_then(|a| a.key_fifths))
+            {
+                active_key = k;
+            }
+            acc_state.reset_for_measure(active_key);
             let m_full = p_attrs
                 .and_then(|a| a.full.as_deref())
                 .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
@@ -3600,6 +3751,7 @@ pub fn to_musicxml_version(
                                     &mut tremolo_2n_open,
                                     tuplet_edges[si],
                                     is_percussion_clef(measure_start_clef),
+                                    &mut acc_state,
                                 );
                             }
                         }
@@ -3614,6 +3766,7 @@ pub fn to_musicxml_version(
                             None,
                             &timed,
                             &mut active_clef_sign,
+                            &mut acc_state,
                         );
                     }
                 }
@@ -3658,8 +3811,8 @@ pub fn to_musicxml_version(
         let p_id = single_count + 1;
         let part_hi = &score.parts[single_count];
         let part_lo = &score.parts[single_count + 1];
-        let layout_hi = layout_part(score, part_hi, losses);
-        let layout_lo = layout_part(score, part_lo, losses);
+        let layout_hi = layout_part(score, part_hi, &windows, losses);
+        let layout_lo = layout_part(score, part_lo, &windows, losses);
         let n_measures = layout_hi.len().max(layout_lo.len());
 
         let _ = writeln!(out, "  <part id=\"P{p_id}\">");
@@ -3667,6 +3820,16 @@ pub fn to_musicxml_version(
         let mut open_volta: Option<String> = None;
         let mut active_clef_hi = part_hi.clef_sign.unwrap_or('G');
         let mut active_clef_lo = part_lo.clef_sign.unwrap_or('F');
+        let mut active_key_hi = part_hi
+            .key_fifths
+            .or(part_lo.key_fifths)
+            .unwrap_or(score.key_fifths);
+        let mut active_key_lo = part_lo
+            .key_fifths
+            .or(part_hi.key_fifths)
+            .unwrap_or(score.key_fifths);
+        let mut acc_state_hi = MeasureAccState::new(active_key_hi);
+        let mut acc_state_lo = MeasureAccState::new(active_key_lo);
         for m in 0..n_measures {
             let mlen = windows
                 .get(m)
@@ -3676,6 +3839,20 @@ pub fn to_musicxml_version(
             let s_attrs = measure_attr(score, m1);
             let p1_attrs = part_measure_attr(part_hi, m1);
             let p2_attrs = part_measure_attr(part_lo, m1);
+            if let Some(k) = p1_attrs
+                .and_then(|a| a.key_fifths)
+                .or_else(|| s_attrs.and_then(|a| a.key_fifths))
+            {
+                active_key_hi = k;
+            }
+            if let Some(k) = p2_attrs
+                .and_then(|a| a.key_fifths)
+                .or_else(|| s_attrs.and_then(|a| a.key_fifths))
+            {
+                active_key_lo = k;
+            }
+            acc_state_hi.reset_for_measure(active_key_hi);
+            acc_state_lo.reset_for_measure(active_key_lo);
             let m_full = p1_attrs
                 .and_then(|a| a.full.as_deref())
                 .or_else(|| p2_attrs.and_then(|a| a.full.as_deref()))
@@ -3951,6 +4128,7 @@ pub fn to_musicxml_version(
                                     &mut tremolo_2n_open,
                                     tuplet_edges[si],
                                     is_percussion_clef(measure_start_clef_hi),
+                                    &mut acc_state_hi,
                                 );
                             }
                         }
@@ -3965,6 +4143,7 @@ pub fn to_musicxml_version(
                             Some(1),
                             &timed1,
                             &mut active_clef_hi,
+                            &mut acc_state_hi,
                         );
                     }
                 }
@@ -4032,6 +4211,7 @@ pub fn to_musicxml_version(
                                     &mut tremolo_2n_open,
                                     tuplet_edges[si],
                                     is_percussion_clef(measure_start_clef_lo),
+                                    &mut acc_state_lo,
                                 );
                             }
                         }
@@ -4046,6 +4226,7 @@ pub fn to_musicxml_version(
                             Some(2),
                             &timed2,
                             &mut active_clef_lo,
+                            &mut acc_state_lo,
                         );
                     }
                 }
@@ -4094,6 +4275,34 @@ pub fn to_musicxml_version(
 /// Tonal pitch class for MuseScore: C=14 in the line of fifths.
 fn tpc(step: char, alter: i32) -> i32 {
     crate::pitch::tonal_pitch_class(step, alter)
+}
+
+/// Exact circle-of-fifths shift for a `(diatonic, chromatic)` transposition
+/// interval (`written -> concert`): since `(4, 7)` is +1 fifth and `(7, 12)`
+/// is +1 octave (0 fifths), `7 * chr - 12 * dia` is exact for all intervals.
+fn transpose_delta_fifths(dia: i32, chr: i32) -> i32 {
+    7 * chr - 12 * dia
+}
+
+fn wrap_key_fifths(mut k: i32) -> i32 {
+    while k > 7 {
+        k -= 12;
+    }
+    while k < -7 {
+        k += 12;
+    }
+    k
+}
+
+fn shift_tpc(tpc_val: i32, delta_fifths: i32) -> i32 {
+    let mut v = tpc_val + delta_fifths;
+    while v > 33 {
+        v -= 12;
+    }
+    while v < -1 {
+        v += 12;
+    }
+    v
 }
 
 fn mscx_duration_type(dur_ticks: i64, divisions: u32) -> (&'static str, u8) {
@@ -4323,11 +4532,22 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
         out.push_str("</metaTag>\n");
     }
     for (i, part) in score.parts.iter().enumerate() {
+        let is_perc = part
+            .clef_sign
+            .or_else(|| part_measure_attr(part, 1).and_then(|a| a.clef_sign))
+            .or_else(|| measure_attr(score, 1).and_then(|a| a.clef_sign))
+            .is_some_and(is_percussion_clef);
         let _ = writeln!(out, "    <Part id=\"{}\">", i + 1);
-        out.push_str("      <Staff>\n");
-        out.push_str("        <StaffType group=\"pitched\">\n");
-        out.push_str("          <name>stdNormal</name>\n");
-        out.push_str("          </StaffType>\n");
+        let _ = writeln!(out, "      <Staff id=\"{}\">", i + 1);
+        if is_perc {
+            out.push_str("        <StaffType group=\"percussion\">\n");
+            out.push_str("          <name>perc5Line</name>\n");
+            out.push_str("          </StaffType>\n");
+        } else {
+            out.push_str("        <StaffType group=\"pitched\">\n");
+            out.push_str("          <name>stdNormal</name>\n");
+            out.push_str("          </StaffType>\n");
+        }
         out.push_str("        </Staff>\n");
         out.push_str("      <trackName>");
         write_escaped_xml(&mut out, &part.name);
@@ -4403,7 +4623,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
             out.push_str("        </VBox>\n");
         }
 
-        let layout = layout_part(score, part, losses);
+        let layout = layout_part(score, part, &windows, losses);
         let n_measures = layout.len();
 
         // Group each (measure, voice) into MscxItems for spanner pairing.
@@ -4650,12 +4870,30 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     cur_key = k;
                 }
             }
+            let part_transpose = part
+                .full
+                .as_deref()
+                .and_then(effective_part_transpose)
+                .map(|(_, _, _, dia, chr)| (dia, chr))
+                .filter(|&(d, c)| d != 0 || c != 0);
             let mlen = windows
                 .get(m)
                 .map(|&(a, b)| b - a)
                 .unwrap_or_else(|| score.measure_ticks());
+            let sig_ticks = ((cur_sig.0 as i128 * score.divisions as i128 * 4)
+                / cur_sig.1.max(1) as i128)
+                .max(1) as i64;
+            let whole_ticks = (score.divisions as i64).saturating_mul(4).max(1);
+            let mlen_gcd = gcd_i64(mlen.max(1), whole_ticks);
+            let mlen_num = mlen.max(1) / mlen_gcd;
+            let mlen_den = whole_ticks / mlen_gcd;
 
-            out.push_str("      <Measure>\n");
+            if mlen != sig_ticks {
+                let _ = writeln!(out, "      <Measure len=\"{mlen_num}/{mlen_den}\">");
+                out.push_str("        <irregular>1</irregular>\n");
+            } else {
+                out.push_str("      <Measure>\n");
+            }
             if attrs.and_then(|a| a.barline_left.as_deref()) == Some("repeat-left") {
                 out.push_str("        <startRepeat/>\n");
             }
@@ -4693,7 +4931,13 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         out.push_str("            <isHeader>1</isHeader>\n");
                         out.push_str("            </Clef>\n");
                         out.push_str("          <KeySig>\n");
-                        let _ = writeln!(out, "            <concertKey>{cur_key}</concertKey>");
+                        if let Some((dia, chr)) = part_transpose {
+                            let ck = wrap_key_fifths(cur_key + transpose_delta_fifths(dia, chr));
+                            let _ = writeln!(out, "            <concertKey>{ck}</concertKey>");
+                            let _ = writeln!(out, "            <actualKey>{cur_key}</actualKey>");
+                        } else {
+                            let _ = writeln!(out, "            <concertKey>{cur_key}</concertKey>");
+                        }
                         out.push_str("            </KeySig>\n");
                         out.push_str("          <TimeSig>\n");
                         let _ = writeln!(out, "            <sigN>{}</sigN>", cur_sig.0);
@@ -4734,7 +4978,16 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             || attrs.is_some_and(|a| a.key_fifths.is_some())
                         {
                             out.push_str("          <KeySig>\n");
-                            let _ = writeln!(out, "            <concertKey>{cur_key}</concertKey>");
+                            if let Some((dia, chr)) = part_transpose {
+                                let ck =
+                                    wrap_key_fifths(cur_key + transpose_delta_fifths(dia, chr));
+                                let _ = writeln!(out, "            <concertKey>{ck}</concertKey>");
+                                let _ =
+                                    writeln!(out, "            <actualKey>{cur_key}</actualKey>");
+                            } else {
+                                let _ =
+                                    writeln!(out, "            <concertKey>{cur_key}</concertKey>");
+                            }
                             out.push_str("            </KeySig>\n");
                         }
                         if attrs.is_some_and(|a| a.time.is_some()) {
@@ -5058,11 +5311,18 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         out.push_str("          <Rest>\n");
                         if is_measure_rest {
                             out.push_str("            <durationType>measure</durationType>\n");
-                            let _ = writeln!(
-                                out,
-                                "            <duration>{}/{}</duration>",
-                                cur_sig.0, cur_sig.1
-                            );
+                            if mlen != sig_ticks {
+                                let _ = writeln!(
+                                    out,
+                                    "            <duration>{mlen_num}/{mlen_den}</duration>"
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "            <duration>{}/{}</duration>",
+                                    cur_sig.0, cur_sig.1
+                                );
+                            }
                         } else {
                             let (dtype, dots) = if let Some((tn, td, _, _, _)) = tup {
                                 (tn, td)
@@ -5192,12 +5452,18 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             out.push_str("                  </next>\n");
                             out.push_str("                </Spanner>\n");
                         }
-                        let _ = writeln!(out, "              <pitch>{}</pitch>", s.note.midi);
-                        let _ = writeln!(
-                            out,
-                            "              <tpc>{}</tpc>",
-                            tpc(s.note.step, s.note.alter)
-                        );
+                        let tpc_written = tpc(s.note.step, s.note.alter);
+                        if let Some((dia, chr)) = part_transpose {
+                            let concert_midi = (s.note.midi + chr).clamp(0, 127);
+                            let tpc_concert =
+                                shift_tpc(tpc_written, transpose_delta_fifths(dia, chr));
+                            let _ = writeln!(out, "              <pitch>{concert_midi}</pitch>");
+                            let _ = writeln!(out, "              <tpc>{tpc_concert}</tpc>");
+                            let _ = writeln!(out, "              <tpc2>{tpc_written}</tpc2>");
+                        } else {
+                            let _ = writeln!(out, "              <pitch>{}</pitch>", s.note.midi);
+                            let _ = writeln!(out, "              <tpc>{tpc_written}</tpc>");
+                        }
                         if s.note.cue {
                             out.push_str("              <small>1</small>\n");
                         }
@@ -5298,7 +5564,8 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     out
 }
 
-/// File stem for the score inside `.mscz`: ASCII alphanumerics, `-`, `_`.
+/// File stem for the score inside `.mscz`: ASCII alphanumerics, `-`, `_`,
+/// capped to at most 64 characters.
 pub fn score_stem(title: &str) -> String {
     let mut s: String = title
         .chars()
@@ -5309,6 +5576,10 @@ pub fn score_stem(title: &str) -> String {
     while s.contains("--") {
         s = s.replace("--", "-");
     }
+    if s.len() > 64 {
+        s.truncate(64);
+        s = s.trim_end_matches('-').to_string();
+    }
     if s.is_empty() {
         s = "score".to_string();
     }
@@ -5316,9 +5587,130 @@ pub fn score_stem(title: &str) -> String {
 }
 
 fn container_xml(mscx_name: &str) -> String {
+    let escaped = escape_xml(mscx_name);
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container>\n  <rootfiles>\n    <rootfile full-path=\"{mscx_name}\"/>\n    <rootfile full-path=\"score_style.mss\"/>\n  </rootfiles>\n</container>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container>\n  <rootfiles>\n    <rootfile full-path=\"{escaped}\"/>\n    <rootfile full-path=\"score_style.mss\"/>\n  </rootfiles>\n</container>\n"
     )
+}
+
+/// Extract `full-path="..."` entries from `META-INF/container.xml`, rejecting
+/// absolute paths and `..` directory traversal segments.
+fn parse_container_rootfiles(container: &str) -> Result<Vec<String>, String> {
+    let mut rootfiles = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = container[search..].find("full-path=\"") {
+        let s = search + rel + "full-path=\"".len();
+        let Some(q) = container[s..].find('"') else {
+            return Err("unterminated full-path attribute in container.xml".to_string());
+        };
+        let e = s + q;
+        let path = &container[s..e];
+        if path.is_empty()
+            || path.starts_with('/')
+            || path.starts_with('\\')
+            || path.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err(format!(
+                "unsafe rootfile full-path {path:?} in container.xml"
+            ));
+        }
+        rootfiles.push(path.to_string());
+        search = (e + 1).min(container.len());
+    }
+    Ok(rootfiles)
+}
+
+/// Lightweight XML well-formedness & `<Part>`/`<Staff>` parity check for `.mscx`.
+fn check_mscx_structure(xml: &str) -> Result<(usize, usize), String> {
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    let mut stack: Vec<String> = Vec::new();
+    let mut part_count = 0usize;
+    let mut top_staff_count = 0usize;
+    let mut root_count = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = xml[i..].find('<') else {
+            break;
+        };
+        i += rel;
+        if xml[i..].starts_with("<!--") {
+            let Some(end) = xml[i + 4..].find("-->") else {
+                return Err("unclosed XML comment".to_string());
+            };
+            i += 4 + end + 3;
+            continue;
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            let Some(end) = xml[i + 9..].find("]]>") else {
+                return Err("unclosed CDATA section".to_string());
+            };
+            i += 9 + end + 3;
+            continue;
+        }
+        if xml[i..].starts_with("<?") {
+            let Some(end) = xml[i + 2..].find("?>") else {
+                return Err("unclosed XML processing instruction".to_string());
+            };
+            i += 2 + end + 2;
+            continue;
+        }
+        if xml[i..].starts_with("<!") {
+            let Some(end) = xml[i + 2..].find('>') else {
+                return Err("unclosed XML declaration".to_string());
+            };
+            i += 2 + end + 1;
+            continue;
+        }
+        let Some(gt_rel) = xml[i..].find('>') else {
+            return Err("unclosed XML tag".to_string());
+        };
+        let tag_inner = &xml[i + 1..i + gt_rel];
+        i += gt_rel + 1;
+        let trimmed = tag_inner.trim();
+        if trimmed.is_empty() {
+            return Err("empty XML tag <>".to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix('/') {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            match stack.pop() {
+                Some(open) if open == name => {}
+                Some(open) => {
+                    return Err(format!("mismatched closing tag </{name}> for <{open}>"));
+                }
+                None => {
+                    return Err(format!("unexpected closing tag </{name}>"));
+                }
+            }
+        } else {
+            let self_closing = trimmed.ends_with('/');
+            let name_src = trimmed.trim_end_matches('/');
+            let name = name_src
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if name.is_empty() {
+                return Err("malformed XML opening tag".to_string());
+            }
+            if stack.is_empty() {
+                root_count += 1;
+            }
+            if stack.last().map(String::as_str) == Some("Part") && name == "Staff" {
+                part_count += 1;
+            } else if stack.last().map(String::as_str) == Some("Score") && name == "Staff" {
+                top_staff_count += 1;
+            }
+            if !self_closing {
+                stack.push(name.to_string());
+            }
+        }
+    }
+    if !stack.is_empty() {
+        return Err(format!("unclosed XML tag(s): {}", stack.join(", ")));
+    }
+    if root_count != 1 {
+        return Err(format!("expected 1 XML root element, found {root_count}"));
+    }
+    Ok((part_count, top_staff_count))
 }
 
 fn score_style_mss() -> &'static str {
@@ -5519,17 +5911,7 @@ pub fn read_mscz(bytes: &[u8]) -> Result<MsczContents, String> {
         read_bounded_utf8(f, sz, "META-INF/container.xml", MAX_MSCZ_ENTRY_BYTES)?
     };
 
-    let mut rootfiles: Vec<String> = Vec::new();
-    let mut search = 0usize;
-    while let Some(rel) = container[search..].find("full-path=\"") {
-        let s = search + rel + "full-path=\"".len();
-        let e = container[s..]
-            .find('"')
-            .map(|q| s + q)
-            .unwrap_or(container.len());
-        rootfiles.push(container[s..e].to_string());
-        search = (e + 1).min(container.len());
-    }
+    let rootfiles = parse_container_rootfiles(&container)?;
 
     let root_mscx_path = rootfiles
         .iter()
@@ -6021,17 +6403,13 @@ pub fn validate_mscz(data: &[u8]) -> Vec<Issue> {
         }
     };
     if !container.is_empty() {
-        let mut rootfiles: Vec<String> = Vec::new();
-        let mut search = 0usize;
-        while let Some(rel) = container[search..].find("full-path=\"") {
-            let s = search + rel + "full-path=\"".len();
-            let e = container[s..]
-                .find('"')
-                .map(|q| s + q)
-                .unwrap_or(container.len());
-            rootfiles.push(container[s..e].to_string());
-            search = (e + 1).min(container.len());
-        }
+        let rootfiles = match parse_container_rootfiles(&container) {
+            Ok(r) => r,
+            Err(e) => {
+                out.push(error("mscz-container", e));
+                return out;
+            }
+        };
         if rootfiles.is_empty() {
             out.push(error(
                 "mscz-container",
@@ -6078,6 +6456,21 @@ pub fn validate_mscz(data: &[u8]) -> Vec<Issue> {
                                         "mscz-score",
                                         format!("{target}: no <Measure> found"),
                                     ));
+                                }
+                                match check_mscx_structure(&s) {
+                                    Err(e) => {
+                                        out.push(error("mscz-score", format!("{target}: {e}")));
+                                    }
+                                    Ok((parts_n, staves_n)) => {
+                                        if parts_n > 0 && staves_n > 0 && parts_n != staves_n {
+                                            out.push(error(
+                                                "mscz-score",
+                                                format!(
+                                                    "{target}: <Part> count ({parts_n}) != top-level <Staff> count ({staves_n})"
+                                                ),
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         }
