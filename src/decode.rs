@@ -2290,7 +2290,13 @@ fn decode_inner(
                               sys_start_measure: u32,
                               anchor: Option<usize>,
                               words: &mut Vec<&str>| {
-                let text = words.join(" ");
+                let text: String = words
+                    .join(" ")
+                    .chars()
+                    .filter(|&c| c != '\u{26A0}' && c != '\u{FFFD}')
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
                 if !text.is_empty() {
                     let (mut m, mut st_idx, mut orig_seg, mut onset_in_meas) = anchor
                         .and_then(|aidx| emitted_note_indices.get(aidx).copied().flatten())
@@ -3010,7 +3016,18 @@ fn decode_inner(
             continue;
         }
         if let Some(ped) = t.strip_prefix("pedal-") {
-            if matches!(ped, "sost-open" | "sost-close" | "uc-open" | "uc-close") {
+            if matches!(
+                ped,
+                "start"
+                    | "stop"
+                    | "change"
+                    | "open"
+                    | "close"
+                    | "sost-open"
+                    | "sost-close"
+                    | "uc-open"
+                    | "uc-close"
+            ) {
                 let target_seg = resolve_target_seg(&toks, i + 1, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
                 let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
@@ -8166,5 +8183,27 @@ mod tests {
         assert!(xml.contains("<score-partwise version=\"3.1\">"));
         assert!(!xml.contains("<measure"));
         assert!(!xml.contains("<note"));
+    }
+
+    #[test]
+    fn decode_strips_warning_u26a0_and_empty_dir() {
+        let stream = "<schema:full> clef-G-2 key+0 time-4-4 whole C 4 <dir> @0 \u{26A0} </text_span> <dir> @0 dolce\u{26A0} </text_span> bar";
+        let input = super::decode_bekern(stream).expect("decode u26a0");
+        let (score, _) = crate::parse_score(&input).expect("parse_score");
+        let xml = crate::to_musicxml(&score, &mut crate::LossTable::default());
+        assert!(!xml.contains('\u{26A0}'), "U+26A0 leaked into XML: {xml}");
+        assert!(xml.contains("<words>dolce</words>"), "valid text lost: {xml}");
+        assert!(!xml.contains("<words></words>"), "empty words emitted: {xml}");
+    }
+
+    #[test]
+    fn decode_damper_pedal_start_change_stop_exports_xml() {
+        let stream = "<schema:full> clef-G-2 key+0 time-4-4 pedal-start quarter C 4 pedal-change quarter D 4 pedal-stop half E 4 bar";
+        let input = super::decode_bekern(stream).expect("decode damper pedal");
+        let (score, _) = crate::parse_score(&input).expect("parse_score");
+        let xml = crate::to_musicxml(&score, &mut crate::LossTable::default());
+        assert!(xml.contains("<pedal type=\"start\" sign=\"yes\"/>"), "missing pedal start: {xml}");
+        assert!(xml.contains("<pedal type=\"change\" sign=\"yes\"/>"), "missing pedal change: {xml}");
+        assert!(xml.contains("<pedal type=\"stop\"/>"), "missing pedal stop: {xml}");
     }
 }

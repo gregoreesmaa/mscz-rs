@@ -2888,6 +2888,12 @@ fn write_timed_event_xml(
         }
         "pedal" => {
             match ev.value.as_str() {
+                "start" | "open" => {
+                    out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"start\" sign=\"yes\"/></direction-type>");
+                }
+                "change" => {
+                    out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"change\" sign=\"yes\"/></direction-type>");
+                }
                 "uc-open" => {
                     out.push_str("      <direction placement=\"below\"><direction-type><words>una corda</words></direction-type>");
                 }
