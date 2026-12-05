@@ -20,24 +20,30 @@ Thank you for your interest in contributing to `mscz`! We welcome bug reports, n
 Before opening a pull request, run:
 
 ```bash
-# 1. Run the full unit & integration test suite
-cargo test
+# 1. Run the full unit & integration test suite (all features + minimal core)
+cargo test --all-features
+cargo test --no-default-features
 
 # 2. Check formatting
-cargo fmt --check
+cargo fmt --all -- --check
 
 # 3. Run clippy with warnings denied
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --no-default-features -- -D warnings
 
-# 4. Verify library-only WASM compilation (no CLI, no filesystem I/O)
+# 4. Verify docs build cleanly
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
+# 5. Verify WASM compilation (core library & C-ABI WASM bindings)
 cargo check --no-default-features --target wasm32-unknown-unknown
+cargo check --no-default-features --features wasm --target wasm32-unknown-unknown
 ```
 
 ---
 
 ## Adding a New Notation Feature
 
-`mscz` keeps MusicXML, native MuseScore 4 `.mscx`/`.mscz`, `LossTable`, and `bekern+` consistent by construction. When adding a new musical feature (for example, pedal marks, ottava spanners, or visual `<time-modification>` tuplets), follow this checklist:
+`mscz` keeps MusicXML, native MuseScore 4 `.mscx`/`.mscz`, `LossTable`, and `bekern+` / `bekern-full` consistent by construction. When adding a new musical feature (for example, figured bass, glissando spanners, or custom microtonal accidentals), follow this checklist:
 
 1. **Extend the IR** in `src/lib.rs`:
    - Add optional, `#[serde(default)]` fields to `NoteInput` / `MeasureAttr` (or `ScoreInput`) so existing JSON inputs remain backwards-compatible.

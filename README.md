@@ -15,11 +15,11 @@ Every music app that wants to export `.mscz` or clean MusicXML hits the same wal
 
 `mscz` (`mscz-rs`) is a tiny, zero-GPL, pure-Rust engine that generates `.mscz` / `.mscx` files compatible with MuseScore 4, MusicXML 3.1/4.0 (with an explicit loss table), and canonical `bekern+` — embeddable anywhere from CLI tools and OMR pipelines to browsers (WASM).
 
-- **`.mscz` archives compatible with MuseScore 4** (`version="4.20"`): complete `<Part>`, `<Instrument>`, `<Staff>`, `<Clef>`, `<KeySig>`, `<TimeSig>`, `<Chord>`/`<Note>` with exact Tonal Pitch Class (`<tpc>`), `<Rest>`, `<appoggiatura/>` grace notes, GCD-reduced `<location>` spanners (`Tie`, `Slur`, `HairPin`), `<Dynamic>`, `<Articulation>`, `<Fermata>`, `<Lyrics>`, and `<BarLine>` / repeats — packed with `META-INF/container.xml` and `score_style.mss`.
-- **MusicXML 3.1-first (4.0 opt-in)** with measure-exact tick durations, lossless barline-crossing ties, multi-voice `<backup>` layout, and built-in validators.
-- **Explicit `LossTable`**: never silently drops a microtone, clamps an overlap, or approximates a note type — every approximation is structured, countable, and inspectable.
-- **Canonical `bekern+` codec**: bidirectional MusicXML ↔ `bekern+` token streams for optical music recognition (OMR) and symbolic music ML, plus Symbol Error Rate (`ser`) and measure-confidence lattice sidecars.
-- **Zero-GPL & WASM-ready**: dual-licensed `MIT OR Apache-2.0`, zero C++ FFI, pure-Rust `deflate` zip, zero filesystem I/O in library mode.
+- **`.mscz` archives compatible with MuseScore 4** (`version="4.20"`): complete `<Part>`, `<Instrument>`, `<Staff id="N">`, `<Clef>`, `<KeySig>` (with transposing `<actualKey>`), `<TimeSig>`, `<Measure len="N/D">` + `<irregular>1</irregular>`, `<Chord>`/`<Note>` with exact Tonal Pitch Class (`<tpc>` / `<tpc2>`) and key/bar accidental suppression, `<Rest>`, `<Tuplet>`, `<appoggiatura/>` grace notes, GCD-reduced `<location>` spanners (`Tie`, `Slur`, `HairPin`, `Ottava`, `Volta`), `<Dynamic>`, `<Articulation>`, `<Fermata>`, `<Lyrics>`, `group="percussion"`, and `<BarLine>` / repeats — packed with `META-INF/container.xml` and `score_style.mss`, plus native `.mscx` import (`mscx_import`).
+- **MusicXML 3.1-first (4.0 opt-in)** with measure-exact tick durations, lossless barline-crossing ties, visual `<time-modification>` tuplets, multi-voice `<backup>` and multi-staff `<staves>` layout, `<unpitched>` percussion, `<sign>TAB</sign>` clefs, structured `<harmony>`, damper `<pedal type="start|change|stop"/>`, and built-in validators.
+- **Explicit `LossTable` & DoS-safe parsing**: never silently drops a microtone, clamps an overlap, or approximates a note type — every approximation is structured, countable, and inspectable. Hardened with `Score::MAX_MEASURES = 100_000`, NaN-safe `f64::total_cmp`, `O(M*V+N)` `layout_part`, `container.xml` path-traversal guards, and structural `validate_mscz`.
+- **Canonical `bekern+` / `bekern-full` codec**: bidirectional MusicXML ↔ `bekern+` / `bekern+v2` / 4-layer `bekern-full` token streams for optical music recognition (OMR) and symbolic music ML (including lenient recovery decoding, conductor-score instrument transposition, Symbol Error Rate `ser`, and measure-confidence lattice sidecars).
+- **Zero-GPL & WASM-ready**: dual-licensed `MIT OR Apache-2.0`, zero C++ FFI, pure-Rust `deflate` zip, zero filesystem I/O in library mode, and zero-bundler C-ABI WASM exports (`--features wasm`).
 
 ---
 
@@ -91,9 +91,9 @@ mscz bekern2musicxml --input page-bekern.txt --out out/
 | `mscz pack` | Full pipeline: `.musicxml` + `.mscx` + `.mscz` + `loss.json` + `validation.json` (plus optional `--lattice-in`) |
 | `mscz validate` | Run structural & duration-sum validators over note-list JSON, MusicXML, and `.mscz` |
 | `mscz import` | MusicXML 3.1 → canonical note-list JSON (whole score or per-page with `--pages`) |
-| `mscz bekern` | MusicXML 3.1 → canonical `bekern+` token stream (`--page N` or `--measures START..END`) |
-| `mscz bekern-decode` | `bekern+` token stream → note-list JSON (merged tie chains) |
-| `mscz bekern2musicxml` | `bekern+` token stream → full `pack` bundle (link-faithful ties, optional `--lattice-in`) |
+| `mscz bekern` | MusicXML 3.1 → canonical `bekern+` / `bekern+v2` (`--v2`) / 4-layer `bekern-full` (`--full`) token stream (`--page N` or `--measures START..END`) |
+| `mscz bekern-decode` | `bekern+` / `bekern-full` token stream → note-list JSON (merged tie chains; supports `--lenient`, `--part-names`, `--concert-pitch-hint`, `--infer-instruments`) |
+| `mscz bekern2musicxml` | `bekern+` / `bekern-full` token stream → full `pack` bundle (link-faithful ties, optional `--lattice-in`, `--lenient`, `--part-names`, `--concert-pitch-hint`, `--infer-instruments`) |
 | `mscz split` | Split a MusicXML score into consecutive N-measure chunks carrying running headers |
 | `mscz system-breaks` | Extract engraved `(page, system, measure span)` breaks from MusicXML as JSON |
 | `mscz ser` | Compute Symbol Error Rate (Levenshtein edit distance) between reference and hypothesis JSON |
@@ -166,21 +166,21 @@ if !losses.is_lossless() {
 
 ### Notation Feature Support
 
-| Feature | MusicXML 3.1 | Native MS4 `.mscx` / `.mscz` | `bekern+` Codec | Notes / Boundaries |
+| Feature | MusicXML 3.1 | Native MS4 `.mscx` / `.mscz` | `bekern+` / `bekern-full` | Notes / Boundaries |
 |---|---|---|---|---|
-| Pitches, accidentals (`#`, `b`, `x`, `bb`), enharmonic TPC | Yes | Yes | Yes | Microtones (`+30c`) round to MIDI + log `pitch-microtone-rounded` |
-| Chords & multi-voice per part | Yes (`<chord/>`, `<backup>`) | Yes (`<Chord>`, `<voice>`) | Yes | Simultaneous same-voice notes group into chords |
-| Rests & full-measure rests | Yes | Yes (`measure` rest) | Yes (`bar-rest`) | Voice gaps auto-fill with rests (`info` in `LossTable`) |
-| Barline-crossing ties & explicit tie links | Yes (`<tie>` + `<tied>`) | Yes (`<Spanner type="Tie">`) | Yes | Automatic lossless split at barlines |
+| Pitches, accidentals (`#`, `b`, `x`, `bb`), enharmonic TPC | Yes | Yes (`<tpc>`, `<tpc2>`) | Yes | Key-sig & in-bar accidental suppression; microtones (`+30c`) round to MIDI + log `pitch-microtone-rounded` |
+| Chords & multi-voice per part | Yes (`<chord/>`, `<backup>`) | Yes (`<Chord>`, `<voice>`) | Yes | Simultaneous same-voice notes group into chords; enharmonic chord tie-breaking |
+| Rests, full-measure & pickup/irregular bars | Yes | Yes (`<Measure len="N/D">` + `<irregular>1</irregular>`) | Yes (`bar-rest`, `<pickup>`) | Voice gaps auto-fill with rests (`info` in `LossTable`) |
+| Barline-crossing ties & explicit tie links | Yes (`<tie>` + `<tied>`) | Yes (`<Spanner type="Tie">`) | Yes | Automatic lossless split at barlines; `PendingTie` backpatching for Layer-3 `@i` anchors |
 | Grace notes | Yes (`<grace/>`) | Yes (`<appoggiatura/>`) | Yes | Zero-width events; grace rests skipped in MS4 |
-| Slurs | Yes | Yes (`<Spanner type="Slur">`) | Yes | Single slur layer (`number="1"`) per voice |
-| Dynamics & hairpins | Yes (`<direction>`) | Yes (`<Dynamic>`, `HairPin`) | Yes | Measure-scoped (`pp..ff`, `sfz`, `cresc`, `dim`, `stop`) |
-| Articulations & fermatas | Yes | Yes | Yes | Closed set: `stacc`, `accent`, `tenuto`, `fermata` |
-| Mid-stream clef, key, time changes | Yes | Yes | Yes | Clefs: G/F/C lines, 8va/8vb/15ma/15mb, percussion |
-| Repeats & barlines | Yes | Yes | Yes | `repeat-left`, `repeat-right`, `double`, `light-heavy` |
-| Lyrics | Yes (1 verse) | Yes (1 verse) | No | Single `<lyric>` / `<Lyrics>` line per note/chord |
-| Tuplets | Exact `<duration>`, approx `<type>` | Approx `<durationType>` | Yes (`tuplet-start-A-N`) | Performed timing is exact; visual `<time-modification>` export not yet emitted (logged in `LossTable`) |
-| Grand-staff piano | Two parts | Two parts | Multi-staff | Single `<Staff>` per `<Part>` today; model RH/LH as two parts |
+| Slurs | Yes | Yes (`<Spanner type="Slur">`) | Yes | Per-number slur tracking (lenient & strict) |
+| Dynamics, hairpins & piano damper pedal | Yes (`<direction>`, `<pedal type="start\|change\|stop"/>`) | Yes (`<Dynamic>`, `HairPin`, `Pedal`) | Yes | Cursor-anchored & measure-scoped (`pp..ff`, `sfz`, `cresc`, `dim`, `pedal-start/change/stop`) |
+| Articulations & fermatas | Yes | Yes | Yes | Staccato, accent, tenuto, marcato, fermata, ornaments, arpeggios |
+| Mid-stream clef, key, time & transpose changes | Yes (`<transpose>`) | Yes (`<actualKey>`, `<tpc2>`) | Yes (`<transpose>`, `<part_name>`) | Clefs: G/F/C lines, 8va/8vb/15ma/15mb, `<sign>TAB</sign>`, percussion (`<unpitched>`, `group="percussion"`) |
+| Repeats, barlines & measure repeats | Yes | Yes | Yes (`mrep-1/2/4`, `nh-slash`) | `repeat-left`, `repeat-right`, `double`, `light-heavy`, voltas, `<print new-system="yes"/>` |
+| Lyrics, tempo, rehearsal & harmony | Yes (`<lyric>`, `<harmony>`, `<words>`) | Yes (`<Lyrics>`, `<Harmony>`, `<Tempo>`) | Yes (`bekern-full` Layer 3) | Layer-3 end-of-system anchored spans with `U+26A0`/`\uFFFD` & empty-span sanitization |
+| Tuplets | Yes (`<time-modification>`, `<tuplet>`) | Yes (`<Tuplet>`) | Yes (`tup-open`/`tup-close`) | Exact performed timing and visual tuplet notation |
+| Grand-staff piano & multi-part scores | Yes (`<staves>2</staves>`) | Yes (`<Staff id="N">`) | Multi-staff (`<staff>`) | Supports multi-staff grand-staff parts as well as multi-part conductor scores |
 
 ### Engraver Compatibility Matrix
 
@@ -188,10 +188,10 @@ if !losses.is_lossless() {
 |---|---|---|---|
 | **MuseScore 4.7.5** | Native `.mscz` / `.mscx` & MusicXML 3.1 | **Live-verified** | Opens native `.mscz` directly with zero repair dialogs; clefs, TPCs, spanners, multi-voice, dynamics, hairpins, barlines, and lyrics verified |
 | **Dorico** | MusicXML 3.1 | Standard MusicXML 3.1 | Clean `<score-partwise version="3.1">` with exact measure sums and `<backup>` voices |
-| **Sibelius** | MusicXML 3.1 | Standard MusicXML 3.1 | Standard partwise import; grand-staff piano imports as two independent parts |
+| **Sibelius** | MusicXML 3.1 | Standard MusicXML 3.1 | Standard partwise import including multi-staff (`<staves>2</staves>`) grand-staff parts |
 | **Finale** | MusicXML 3.1 | Standard MusicXML 3.1 | Validated against Recordare MusicXML 3.1 partwise conventions |
 | **Verovio** | MusicXML 3.1 | Standard MusicXML 3.1 | Ideal companion for zero-GPL browser SVG preview alongside `mscz` |
-| **LilyPond** | MusicXML 3.1 (`musicxml2ly`) | Standard MusicXML 3.1 | Compatible via `musicxml2ly`; tuplets render at quantized display types unless `bekern+` is used |
+| **LilyPond** | MusicXML 3.1 (`musicxml2ly`) | Standard MusicXML 3.1 | Compatible via `musicxml2ly`, including visual `<time-modification>` tuplets |
 
 ---
 
@@ -209,7 +209,7 @@ mscz = { version = "0.1", default-features = false }
 | `cli` | Yes | Builds the `mscz` binary with `clap` argument parsing (`clap`, `serde_json`, `bekern`, `lattice`) |
 | `bekern` | Yes | Enables canonical `bekern+` encoding and decoding |
 | `lattice` | Yes | Enables measure-atomic top-2 lattice sidecar validation and ranking (`serde_json`) |
-| `wasm` | No | Enables raw C-ABI WebAssembly entrypoints (`wasm_alloc`, `wasm_free`, `wasm_clear`, `bekern_to_mscz`, `bekern_to_musicxml`, etc.); implies `bekern` |
+| `wasm` | No | Enables zero-bundler C-ABI WebAssembly entrypoints (`Layout`-based `wasm_alloc`/`wasm_free`, `wasm_clear`, `bekern_to_mscz`, `bekern_to_mscz_with_meta`, `bekern_to_musicxml`, fused `bekern_to_mscz_and_musicxml`, `validate_bekern_syntax`, `stitch_pages_bekern`); implies `bekern` |
 | *(no default features)* | — | Minimal pure-Rust library (`serde`, pure-Rust `flate2`/`zip` — no `clap`, no `serde_json`), compiles cleanly to `wasm32-unknown-unknown`, all serializers/validators/packers operate on `&str` and `Vec<u8>` in memory |
 
 Check WASM compilation locally:

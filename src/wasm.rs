@@ -455,7 +455,7 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
 
 /// Compile a `bekern+` token string (single-system or `<sys>`-delimited
 /// full-page stream) directly into both native MuseScore 4 `.mscz` archive
-/// bytes and a MusicXML 3.1 document string while parsing [`Score`] only once.
+/// bytes and a MusicXML 3.1 document string while parsing [`crate::Score`] only once.
 pub fn compile_bekern_to_mscz_and_musicxml(
     bekern_text: &str,
     title: Option<&str>,

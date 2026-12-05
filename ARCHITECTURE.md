@@ -11,30 +11,36 @@ flowchart LR
     subgraph Inputs["Inputs"]
         SI["ScoreInput JSON / ScoreBuilder"]
         MXML_IN["MusicXML 3.1 Partwise"]
-        BK_IN["bekern+ Token Stream"]
+        MSCX_IN["MuseScore 3/4 .mscx"]
+        BK_IN["bekern+ / bekern-full Token Stream"]
     end
 
-    subgraph Decoders["Ingest & Normalization"]
+    subgraph Decoders["Ingest, Resolution & Normalization"]
         IMP["musicxml_import.rs"]
-        DEC["decode.rs (merged / unmerged)"]
-        PARSE["parse_score()"]
+        MIMP["mscx_import.rs"]
+        DEC["decode.rs (merged / unmerged / lenient)"]
+        INST["instrument.rs (opt-in registry & transpose)"]
+        PARSE["parse_score() (MAX_MEASURES guard)"]
     end
 
     IR["480-Tick Score IR (Score / Part / ChordGroup / MeasureAttr)"]
 
-    subgraph Outputs["Renderers & Diagnostics"]
+    subgraph Outputs["Renderers, WASM & Diagnostics"]
         MXML_OUT["MusicXML 3.1 / 4.0 (to_musicxml)"]
         MSCX_OUT["Native MS4 .mscx 4.20 (to_mscx)"]
         MSCZ_OUT[".mscz Deflate Zip (pack_mscz)"]
-        BK_OUT["Canonical bekern+ (bekern.rs)"]
+        BK_OUT["Canonical bekern+ / bekern-full (bekern.rs)"]
+        WASM["WASM C-ABI (wasm.rs)"]
         LOSS["LossTable (loss / info)"]
         VAL["Validators (notes / musicxml / mscz)"]
     end
 
     SI --> PARSE
     MXML_IN --> IMP --> PARSE
+    MSCX_IN --> MIMP --> PARSE
     MXML_IN --> BK_OUT
-    BK_IN --> DEC --> PARSE
+    BK_IN --> DEC --> INST --> PARSE
+    BK_IN -.-> WASM
     PARSE --> IR
     PARSE --> LOSS
     IR --> MXML_OUT
@@ -60,10 +66,11 @@ dur_ticks   = round(dur_beats   * divisions)
 ```
 
 - **Why 480?** `480 = 2^5 × 3 × 5` divides cleanly by whole, half, quarter, eighth, 16th, 32nd, triplets, quintuplets, and sextuplets, and matches MuseScore's native `<Division>480</Division>`.
-- **Measure windows (`Score::measure_windows`)**: Walks from tick `0` to `end_ticks`, consulting `MeasureAttr::time` at each 1-based measure so mid-stream meter changes (e.g., 4/4 → 3/4 → 6/8) produce exact `[m0, m1)` boundaries.
-- **Deterministic chord & voice layout (`layout_part`)**:
+- **DoS & NaN safety**: `parse_score` enforces `Score::MAX_MEASURES = 100_000` to prevent OOM DoS on pathological onsets, and all floating-point comparisons use `f64::total_cmp` (zero `.partial_cmp().unwrap()` panics).
+- **Measure windows (`Score::measure_windows`)**: Walks from tick `0` to `end_ticks`, consulting `MeasureAttr::time` via `O(log M)` binary search at each 1-based measure so mid-stream meter changes (e.g., 4/4 → 3/4 → 6/8) and irregular/pickup bars (`<Measure len="N/D">` + `<irregular>1</irregular>`) produce exact `[m0, m1)` boundaries.
+- **Deterministic `O(M*V + N)` chord & voice layout (`layout_part`)**:
   - Notes are stably sorted by `(start_ticks, voice, !grace, midi)` so grace notes always precede their anchor note.
-  - Simultaneous same-voice notes with matching duration merge into a `ChordGroup`.
+  - Simultaneous same-voice notes with matching duration merge into a `ChordGroup` (with enharmonic chord tie-breaking).
   - Overlaps within a voice never panic: partially covered notes are clamped (`overlap-clamped` loss), fully covered notes are dropped (`note-dropped-overlap` loss).
   - Notes crossing a barline split into per-measure segments with automatic `tie_out` / `tie_in` flags (lossless).
   - Gaps before, between, or after notes in any voice are filled with explicit rests (`rest-inserted` info) so every voice sums to the exact measure duration.
@@ -83,7 +90,7 @@ Examples:
 - `Gb4` → `midi = 66`, `tpc = 15 - 7 = 8`
 - `Fx4` (double sharp) → `midi = 67`, `tpc = 13 + 14 = 27`
 
-Because `parse_pitch` preserves `(step, alter, octave)` separately from `midi`, enharmonic spelling survives round-trips intact in both MusicXML (`<step>`, `<alter>`, `<accidental>`) and native MS4 `.mscx` (`<pitch>`, `<tpc>`). Only microtones (`+NNc` / `-NNc`) lose spelling precision, and they emit a `pitch-microtone-rounded` entry in the `LossTable`.
+Because `parse_pitch` preserves `(step, alter, octave)` separately from `midi`, enharmonic spelling survives round-trips intact in both MusicXML (`<step>`, `<alter>`, `<accidental>`) and native MS4 `.mscx` (`<pitch>`, `<tpc>`, plus transposing `<actualKey>` / `<tpc2>` and key-signature + in-bar accidental suppression). Only microtones (`+NNc` / `-NNc`) lose spelling precision, and they emit a `pitch-microtone-rounded` entry in the `LossTable`.
 
 ### 3. GCD-Reduced MuseScore 4 `<location>` Spanners
 
@@ -117,7 +124,12 @@ Every stage has an independent validator returning `Vec<Issue>` (`severity`: `"e
 
 1. **`validate_notes(&ScoreInput)`** — checks divisions, time signature, finite non-negative onsets, positive durations, voice ≥ 1, pitch syntax/MIDI range, plus warnings for unsorted onsets, microtones, and onset gaps.
 2. **`validate_musicxml(&str)`** — verifies XML declaration, `<score-partwise version="3.1">`, entity escaping, and runs a full per-measure tick accumulator honoring `<backup>`, `<forward>`, `<chord/>` (zero advance), and `<grace/>` (zero duration).
-3. **`validate_mscz(&[u8])`** — opens the ZIP archive, verifies `META-INF/container.xml` rootfiles exist inside the archive, and checks that the `.mscx` entry contains `<museScore` and at least one `<Measure>`.
+3. **`validate_mscz(&[u8])`** — opens the ZIP archive, enforces `MAX_MSCZ_ENTRY_BYTES` and `META-INF/container.xml` path-traversal guards (rejecting `..`, leading slashes, and drive-prefixed paths), verifies rootfiles exist inside the archive, and structurally checks that the `.mscx` entry contains `<museScore`, `<Score>`, `<Part>`, `<Staff id="N">`, and at least one `<Measure>`.
+
+### 6. `bekern-full` 4-Layer Decoding & WASM Memory Safety
+
+- **`bekern` / `decode`**: Supports `bekern+`, `bekern+v2`, and 4-layer `bekern-full` (`<schema:full>`). The decoder maintains `PendingTie` backpatching for Layer-3 `@i` tied-note anchors, unclosed `<part_name>` and Layer-3 stop guards, per-number lenient slur tracking, enharmonic chord tie-breaking, `U+26A0`/`\uFFFD` and empty-span stripping, and standard piano damper `<pedal type="start|change|stop"/>` decode/export.
+- **WASM C-ABI (`src/wasm.rs`)**: Uses `std::alloc::Layout`-based `wasm_alloc` / `wasm_free` and exposes `wasm_clear()` to release cached output/error buffers deterministically between browser calls.
 
 ---
 
@@ -125,18 +137,21 @@ Every stage has an independent validator returning `Vec<Issue>` (`severity`: `"e
 
 | Module | Responsibility |
 |---|---|
-| [`src/lib.rs`](src/lib.rs) | Core IR (`ScoreInput`, `Score`, `MeasureAttr`), `parse_score`, `LossTable`, `to_musicxml` / `to_musicxml_version` (3.1/4.0), `to_mscx`, `pack_mscz` / `pack_mscz_bytes`, `read_mscz`, validators, and Symbol Error Rate (`levenshtein`, `ser_for_inputs`) |
+| [`src/lib.rs`](src/lib.rs) | Core IR (`ScoreInput`, `Score`, `MeasureAttr`, `Score::MAX_MEASURES`), `parse_score`, `LossTable`, `to_musicxml` / `to_musicxml_version` (3.1/4.0), `to_mscx` (MS4 4.20 with `<actualKey>`/`<tpc2>`, `<Measure len>`/`<irregular>`, `<Staff id>`, `group="percussion"`), `pack_mscz` / `pack_mscz_bytes`, `read_mscz`, validators, and Symbol Error Rate (`levenshtein`, `ser_for_inputs`) |
 | [`src/builder.rs`](src/builder.rs) | Fluent `ScoreBuilder` and `PartBuilder` APIs for ergonomic Rust score construction |
 | [`src/pitch.rs`](src/pitch.rs) | Scientific pitch parser, enharmonic step/alter representation, microtone cents rounding, and TPC helpers |
-| [`src/musicxml_import.rs`](src/musicxml_import.rs) | MusicXML 3.1 parser → `ScoreInput` (whole score or paginated via `<print new-page="yes">`), `bekern_events`, `system_breaks`, and `split_measures` |
-| [`src/bekern.rs`](src/bekern.rs) | Canonical `bekern+` encoder (`to_bekern`): semantic token stream with headers, voices, chords, tuplets (authoritative `<time-modification>`), grace notes, slurs, ties, dynamics, hairpins, and barlines |
-| [`src/decode.rs`](src/decode.rs) | `bekern+` decoder (`decode_bekern` with merged ties for note-list scoring; `decode_bekern_unmerged` with link-faithful ties for MusicXML/MS4 export) |
+| [`src/instrument.rs`](src/instrument.rs) | Conductor-score instrument registry, multilingual alias matching, `TransposeSpec`, and opt-in concert-pitch guard |
+| [`src/musicxml_import.rs`](src/musicxml_import.rs) | MusicXML 3.1 parser → `ScoreInput` (whole score or paginated via `<print new-page="yes">`), `bekern_events`, `system_breaks`, `page_breaks`, `staff_headers*`, and `split_measures` |
+| [`src/mscx_import.rs`](src/mscx_import.rs) | Native MuseScore 3/4 `.mscx` XML → `ScoreInput` std-only importer |
+| [`src/bekern.rs`](src/bekern.rs) | Canonical `bekern+`, `bekern+v2`, and 4-layer `bekern-full` encoders (`to_bekern`, `to_bekern_v2`, `to_bekern_full`) |
+| [`src/decode.rs`](src/decode.rs) | `bekern+` / `bekern-full` decoders (`decode_bekern`, `decode_bekern_unmerged`, `decode_bekern_lenient`, `decode_bekern_unmerged_lenient`) with `PendingTie` backpatching, stop guards, per-number slur tracking, and damper pedal support |
 | [`src/lattice.rs`](src/lattice.rs) | Measure-atomic top-2 candidate lattice sidecar validator & ranker (`cluster_size * (1.0 - confidence)`) for OMR human-in-the-loop review |
+| [`src/wasm.rs`](src/wasm.rs) | Feature-gated (`wasm`) zero-bundler C-ABI WebAssembly FFI (`Layout`-based `wasm_alloc`/`wasm_free`, `wasm_clear`, fused `bekern_to_mscz_and_musicxml`, `validate_bekern_syntax`, `stitch_pages_bekern`) |
 | [`src/main.rs`](src/main.rs) | Thin `clap` CLI wiring all 12 subcommands onto the library API |
 
 ---
 
 ## Zero-GPL & WASM Design
 
-- **Permissive dependency tree**: `serde`, `serde_json`, `zip` (pure-Rust `deflate`), and optional `clap` (behind the `cli` feature). No MuseScore binary, no Qt, no Ghostscript, no C/C++ FFI, no GPL/AGPL crates.
+- **Permissive dependency tree**: `serde`, pure-Rust `flate2` (`rust_backend`) + `zip` (`deflate-flate2`), plus optional `serde_json` (`lattice`/`cli`) and `clap` (`cli`). No MuseScore binary, no Qt, no Ghostscript, no C/C++ FFI, no GPL/AGPL crates.
 - **No hidden I/O in library core**: all core parsing, rendering, packing, and validation functions accept `&str` / `&[u8]` and return `String` / `Vec<u8>`, so browser apps can run `mscz` directly inside a Web Worker or WASM module.
