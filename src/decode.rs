@@ -956,6 +956,164 @@ fn detect_isolated_overflow_modal_staves(
     None
 }
 
+/// Detect and unstack a missed-`<sys>` merged double system in lenient mode.
+///
+/// When a multi-staff score declares `K = hdr_staves >= 2` parts in its leading
+/// header (e.g., 4-part string quartet `G2, G2, C3, F4`), System 0 has `<= K`
+/// staves per bar, and a later system `s >= 1` stacks two `K`-staff systems
+/// vertically into the same bars (`>= 2` bars with `> K` staves, `max_staves >= K + 2`,
+/// and `max_staves <= 2 * K`), split each bar's `<staff>` chunks into `chunks[..K]`
+/// (top system) followed by `<sys>` and `chunks[K..]` (bottom system).
+///
+/// Returns `None` when no system needs unstacking (zero allocation fast path).
+fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Option<Vec<&'a str>> {
+    if hdr_staves < 2 || body.is_empty() {
+        return None;
+    }
+
+    // Separate optional trailing `<eos>` and beyond so we only inspect active body tokens.
+    let eos_pos = body.iter().position(|&t| t == "<eos>").unwrap_or(body.len());
+    let active = &body[..eos_pos];
+    let tail = &body[eos_pos..];
+
+    // Split active tokens into systems by `<sys>` (ignoring tokens inside `<txt>..</txt>`).
+    let mut systems: Vec<&[&'a str]> = Vec::new();
+    let mut sys_start = 0usize;
+    let mut in_txt = false;
+    for (idx, &t) in active.iter().enumerate() {
+        if in_txt {
+            if matches!(t, "</txt>" | "</text_span>") {
+                in_txt = false;
+            }
+            continue;
+        }
+        if matches!(
+            t,
+            "<txt>" | "<lyr>" | "<sys_lyr>" | "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+        ) {
+            in_txt = true;
+            continue;
+        }
+        if t == "<sys>" {
+            systems.push(&active[sys_start..idx]);
+            sys_start = idx + 1;
+        }
+    }
+    systems.push(&active[sys_start..]);
+    if systems.len() < 2 {
+        return None;
+    }
+
+    // Helper: split one system slice into bars `(staff_chunks, trailing_barline)`.
+    let split_bars = |sys: &[&'a str]| -> Vec<(Vec<Vec<&'a str>>, Option<&'a str>)> {
+        let mut bars: Vec<(Vec<Vec<&'a str>>, Option<&'a str>)> = Vec::new();
+        let mut cur_staves: Vec<Vec<&'a str>> = vec![Vec::new()];
+        let mut txt = false;
+        for &t in sys {
+            if txt {
+                cur_staves.last_mut().unwrap().push(t);
+                if matches!(t, "</txt>" | "</text_span>") {
+                    txt = false;
+                }
+                continue;
+            }
+            if matches!(
+                t,
+                "<txt>" | "<lyr>" | "<sys_lyr>" | "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+            ) {
+                txt = true;
+                cur_staves.last_mut().unwrap().push(t);
+                continue;
+            }
+            if t == "<staff>" {
+                cur_staves.push(Vec::new());
+            } else if t == "bar" || barline_right_of(t).is_some() {
+                let has_any = cur_staves.iter().any(|s| !s.is_empty());
+                if has_any || cur_staves.len() > 1 {
+                    bars.push((std::mem::replace(&mut cur_staves, vec![Vec::new()]), Some(t)));
+                } else {
+                    // Empty barline only
+                    bars.push((vec![Vec::new()], Some(t)));
+                }
+            } else {
+                cur_staves.last_mut().unwrap().push(t);
+            }
+        }
+        if cur_staves.iter().any(|s| !s.is_empty()) || cur_staves.len() > 1 {
+            bars.push((cur_staves, None));
+        }
+        bars
+    };
+
+    // System 0 must stay within declared header staves (never touch omitted-header scores).
+    let sys0_bars = split_bars(systems[0]);
+    let sys0_max = sys0_bars.iter().map(|(st, _)| st.len()).max().unwrap_or(0);
+    if sys0_max == 0 || sys0_max > hdr_staves {
+        return None;
+    }
+
+    // Check if any later system `s >= 1` is a merged double system.
+    let mut parsed_systems: Vec<(Vec<(Vec<Vec<&'a str>>, Option<&'a str>)>, bool)> =
+        Vec::with_capacity(systems.len());
+    parsed_systems.push((sys0_bars, false));
+    let mut any_unstacked = false;
+
+    for &sys in &systems[1..] {
+        let bars = split_bars(sys);
+        let max_st = bars.iter().map(|(st, _)| st.len()).max().unwrap_or(0);
+        let n_over = bars.iter().filter(|(st, _)| st.len() > hdr_staves).count();
+        let is_merged_double =
+            n_over >= 2 && max_st >= hdr_staves + 2 && max_st <= 2 * hdr_staves;
+        if is_merged_double {
+            any_unstacked = true;
+        }
+        parsed_systems.push((bars, is_merged_double));
+    }
+
+    if !any_unstacked {
+        return None;
+    }
+
+    let mut out: Vec<&'a str> = Vec::with_capacity(body.len() + 8);
+    let emit_bar = |dst: &mut Vec<&'a str>, chunks: &[Vec<&'a str>], bl: Option<&'a str>| {
+        for (si, st) in chunks.iter().enumerate() {
+            if si > 0 {
+                dst.push("<staff>");
+            }
+            dst.extend_from_slice(st);
+        }
+        if let Some(b) = bl {
+            dst.push(b);
+        }
+    };
+
+    for (sys_idx, (bars, do_split)) in parsed_systems.into_iter().enumerate() {
+        if sys_idx > 0 {
+            out.push("<sys>");
+        }
+        if !do_split {
+            for (staves, bl) in bars {
+                emit_bar(&mut out, &staves, bl);
+            }
+        } else {
+            // Top half: staves 0..hdr_staves
+            for (staves, bl) in &bars {
+                let top_end = staves.len().min(hdr_staves);
+                emit_bar(&mut out, &staves[..top_end], *bl);
+            }
+            // Bottom half: staves hdr_staves.. (inserted as next system)
+            out.push("<sys>");
+            for (staves, bl) in &bars {
+                if staves.len() > hdr_staves {
+                    emit_bar(&mut out, &staves[hdr_staves..], *bl);
+                }
+            }
+        }
+    }
+    out.extend_from_slice(tail);
+    Some(out)
+}
+
 /// One open tie-chain head awaiting its `tie-stop` continuation.
 struct PendingTie {
     start_measure: u32,
@@ -1466,6 +1624,21 @@ fn decode_inner(
             }
         }
     }
+
+    let unstacked_buf: Vec<&str>;
+    let toks: &[&str] = if lenient && leading_clefs.len() >= 2 {
+        if let Some(repaired) = unstack_merged_double_systems(&toks[i..], leading_clefs.len()) {
+            let mut full = Vec::with_capacity(i + repaired.len());
+            full.extend_from_slice(&toks[..i]);
+            full.extend_from_slice(&repaired);
+            unstacked_buf = full;
+            &unstacked_buf
+        } else {
+            &toks
+        }
+    } else {
+        &toks
+    };
 
     let mut tagged_notes: Vec<(u32, usize, usize, NoteInput)> = Vec::new();
     let mut measure_attrs: Vec<MeasureAttr> = Vec::new();
@@ -8205,5 +8378,42 @@ mod tests {
         assert!(xml.contains("<pedal type=\"start\" sign=\"yes\"/>"), "missing pedal start: {xml}");
         assert!(xml.contains("<pedal type=\"change\" sign=\"yes\"/>"), "missing pedal change: {xml}");
         assert!(xml.contains("<pedal type=\"stop\"/>"), "missing pedal stop: {xml}");
+    }
+
+    #[test]
+    fn lenient_unstack_merged_double_system_restores_4_parts() {
+        // 4-part string quartet header; System 1 has 2 bars x 4 staves;
+        // System 2 misses `<sys>` and stacks 8 staves per bar across 2 bars.
+        let hdr = "<schema:full> <part> <staff-def> clef-G-2 key-1 time-4-4 <part> <staff-def> clef-G-2 key-1 time-4-4 <part> <staff-def> clef-C-3 key-1 time-4-4 <part> <staff-def> clef-F-4 key-1 time-4-4";
+        let bar4 = "whole D 5 <staff> whole A 4 <staff> whole F 4 <staff> whole D 3 bar";
+        let bar8 = "whole E 5 <staff> whole B 4 <staff> whole G 4 <staff> whole E 3 <staff> whole F 5 <staff> whole C 5 <staff> whole A 4 <staff> whole F 3 bar";
+        let stream = format!("{hdr} {bar4} {bar4} <sys> {bar8} {bar8}");
+
+        let (input, _w) = super::decode_bekern_lenient(&stream).expect("lenient decode");
+        let (score, _) = crate::parse_score(&input).expect("parse_score");
+        let xml = crate::to_musicxml(&score, &mut crate::LossTable::default());
+        assert_eq!(score.parts.len(), 4, "expected 4 parts after unstacking, got {}", score.parts.len());
+        assert!(!xml.contains("id=\"P5\""), "phantom P5 should not exist after unstacking");
+        // 4 parts x 6 measures = 24 total <measure> elements in MusicXML.
+        assert_eq!(xml.matches("<measure ").count(), 24, "expected 4x6=24 measures after unstacking");
+
+        // Strict mode must NOT alter or silently unstack.
+        let strict_input = super::decode_bekern(&stream).expect("strict decode");
+        let (strict_score, _) = crate::parse_score(&strict_input).expect("parse strict");
+        assert_eq!(strict_score.parts.len(), 8);
+    }
+
+    #[test]
+    fn lenient_unstack_preserves_valid_hidden_staves_ossia() {
+        // Valid 4-part score where System 2 hides 2 staves (only 2 staves) -> untouched!
+        let hdr = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 <part> <staff-def> clef-G-2 key+0 time-4-4 <part> <staff-def> clef-C-3 key+0 time-4-4 <part> <staff-def> clef-F-4 key+0 time-4-4";
+        let bar4 = "whole C 5 <staff> whole G 4 <staff> whole E 4 <staff> whole C 3 bar";
+        let bar2 = "whole D 5 <staff> whole D 3 bar";
+        let stream = format!("{hdr} {bar4} {bar4} <sys> {bar2} {bar2}");
+        let (input, _w) = super::decode_bekern_lenient(&stream).expect("lenient decode");
+        let (score, _) = crate::parse_score(&input).expect("parse_score");
+        let xml = crate::to_musicxml(&score, &mut crate::LossTable::default());
+        assert_eq!(score.parts.len(), 4);
+        assert_eq!(xml.matches("<measure ").count(), 16);
     }
 }
