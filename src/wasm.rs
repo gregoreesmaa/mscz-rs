@@ -482,21 +482,20 @@ pub fn compile_bekern_to_mscz_and_musicxml(
     Ok((mscz, xml))
 }
 
-/// Lenient counterpart to [`compile_bekern_to_mscz_and_musicxml`]: tries strict
-/// `decode_bekern_unmerged` first, and if strict decode fails falls back to
-/// `decode_bekern_unmerged_lenient` (matching `assembly-serialize bekern2musicxml --lenient`).
+/// Lenient counterpart to [`compile_bekern_to_mscz_and_musicxml`]: decodes directly
+/// via `decode_bekern_unmerged_lenient` WITHOUT stripping `<sys>` boundaries first
+/// (matching CLI `assembly-serialize bekern2musicxml --lenient`), so
+/// `unstack_merged_double_systems`, `detect_isolated_overflow_modal_staves`, and
+/// `implicit_pickup` recovery fire identically in WASM and CLI.
 pub fn compile_bekern_to_mscz_and_musicxml_lenient(
     bekern_text: &str,
     title: Option<&str>,
 ) -> Result<(Vec<u8>, String), String> {
-    let cleaned = stitch_uni_bekern(bekern_text);
-    if cleaned.is_empty() {
+    let trimmed = bekern_text.trim();
+    if trimmed.is_empty() {
         return Err("empty bekern token stream".to_string());
     }
-    let mut decoded = match decode::decode_bekern_unmerged(&cleaned) {
-        Ok(d) => d,
-        Err(_) => decode::decode_bekern_unmerged_lenient(&cleaned).map(|(d, _)| d)?,
-    };
+    let (mut decoded, _warnings) = decode::decode_bekern_unmerged_lenient(trimmed)?;
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }

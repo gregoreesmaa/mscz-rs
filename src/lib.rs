@@ -2065,7 +2065,7 @@ fn push_note_xml(
             abs_st
         } else {
             match seg.note.xstaff {
-                Some(delta) => (st as i32 + delta as i32).clamp(1, 2) as u32,
+                Some(delta) => (st as i32 + delta as i32).max(1) as u32,
                 None => st,
             }
         }
@@ -2330,6 +2330,50 @@ fn has_trailing_grand_staff(parts: &[Part]) -> bool {
         && lo.clef_sign == Some('F')
         && lo.clef_line.unwrap_or(4) == 4
         && lo.clef_octave_change.is_none()
+}
+
+/// Partition `score.parts` into contiguous `(start_idx, staff_count)` MusicXML `<part>` groups.
+///
+/// 1. When Layer-0 `<part>` metadata assigns the same `part_index` to >=2 contiguous staves
+///    (e.g. 2-piano 4-staff `[0,0,1,1]`, 3-staff organ `[0,0,0]`, vocal+piano `[0,1,1]`),
+///    group all contiguous staves sharing that `part_index` into one multi-staff `<part>`.
+/// 2. Otherwise fall back to legacy `has_trailing_grand_staff` (keeps v1/v2 bit-identical).
+fn group_musicxml_parts(parts: &[Part]) -> Vec<(usize, usize)> {
+    let has_explicit_multi = parts.windows(2).any(|w| {
+        matches!(
+            (
+                w[0].full.as_deref().and_then(|f| f.part_index),
+                w[1].full.as_deref().and_then(|f| f.part_index),
+            ),
+            (Some(a), Some(b)) if a == b
+        )
+    });
+    if has_explicit_multi {
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < parts.len() {
+            let pi = parts[i].full.as_deref().and_then(|f| f.part_index);
+            let mut len = 1usize;
+            if let Some(target_pi) = pi {
+                while i + len < parts.len()
+                    && parts[i + len].full.as_deref().and_then(|f| f.part_index) == Some(target_pi)
+                {
+                    len += 1;
+                }
+            }
+            groups.push((i, len));
+            i += len;
+        }
+        return groups;
+    }
+    if has_trailing_grand_staff(parts) {
+        let single_count = parts.len() - 2;
+        let mut groups: Vec<(usize, usize)> = (0..single_count).map(|i| (i, 1)).collect();
+        groups.push((single_count, 2));
+        groups
+    } else {
+        (0..parts.len()).map(|i| (i, 1)).collect()
+    }
 }
 
 /// Write `<direction>` carrying one dynamic mark, with optional tick `<offset>`.
@@ -3412,18 +3456,14 @@ pub fn to_musicxml_version(
         out.push_str("</creator>\n  </identification>\n");
     }
 
-    let grand_staff = has_trailing_grand_staff(&score.parts);
-    let single_count = if grand_staff {
-        score.parts.len() - 2
-    } else {
-        score.parts.len()
-    };
+    let part_groups = group_musicxml_parts(&score.parts);
 
     out.push_str("  <part-list>\n");
     let mut group_num = 0u32;
     let mut group_open = false;
-    for (i, part) in score.parts.iter().take(single_count).enumerate() {
-        if let Some(sym) = part.full.as_deref().and_then(|f| f.group_symbol.as_deref()) {
+    for (g_idx, &(start, len)) in part_groups.iter().enumerate() {
+        let lead_part = &score.parts[start];
+        if let Some(sym) = lead_part.full.as_deref().and_then(|f| f.group_symbol.as_deref()) {
             if group_open {
                 let _ = writeln!(out, "    <part-group type=\"stop\" number=\"{group_num}\"/>");
             }
@@ -3436,33 +3476,15 @@ pub fn to_musicxml_version(
             write_escaped_xml(&mut out, sym);
             out.push_str("</group-symbol></part-group>\n");
         }
-        let pid = format!("P{}", i + 1);
-        write_score_part_xml(&mut out, &pid, &part.name, part.full.as_deref());
-    }
-    if grand_staff {
-        let p_id = single_count + 1;
-        let hi_part = &score.parts[single_count];
-        if let Some(sym) = hi_part.full.as_deref().and_then(|f| f.group_symbol.as_deref()) {
-            if group_open {
-                let _ = writeln!(out, "    <part-group type=\"stop\" number=\"{group_num}\"/>");
-            }
-            group_num += 1;
-            group_open = true;
-            let _ = write!(
-                out,
-                "    <part-group type=\"start\" number=\"{group_num}\"><group-symbol>"
-            );
-            write_escaped_xml(&mut out, sym);
-            out.push_str("</group-symbol></part-group>\n");
-        }
-        let hi_name = &hi_part.name;
-        let gs_name = if hi_name.starts_with("Staff ") {
+        let pname = if len == 2 && lead_part.name.starts_with("Staff ") {
             "Piano"
+        } else if len == 3 && lead_part.name.starts_with("Staff ") {
+            "Organ"
         } else {
-            hi_name.as_str()
+            lead_part.name.as_str()
         };
-        let pid = format!("P{p_id}");
-        write_score_part_xml(&mut out, &pid, gs_name, hi_part.full.as_deref());
+        let pid = format!("P{}", g_idx + 1);
+        write_score_part_xml(&mut out, &pid, pname, lead_part.full.as_deref());
     }
     if group_open {
         let _ = writeln!(out, "    <part-group type=\"stop\" number=\"{group_num}\"/>");
@@ -3470,8 +3492,11 @@ pub fn to_musicxml_version(
     out.push_str("  </part-list>\n");
 
     let windows = score.measure_windows();
-    for (i, part) in score.parts.iter().take(single_count).enumerate() {
-        let _ = writeln!(out, "  <part id=\"P{}\">", i + 1);
+    for (g_idx, &(start, len)) in part_groups.iter().enumerate() {
+        let p_id = g_idx + 1;
+        if len == 1 {
+            let part = &score.parts[start];
+            let _ = writeln!(out, "  <part id=\"P{p_id}\">");
         let layout = layout_part(score, part, &windows, losses);
         let mut measure_repeat_open = false;
         let mut open_volta: Option<String> = None;
@@ -3811,12 +3836,9 @@ pub fn to_musicxml_version(
             out.push_str("    </measure>\n");
         }
         out.push_str("  </part>\n");
-    }
-
-    if grand_staff {
-        let p_id = single_count + 1;
-        let part_hi = &score.parts[single_count];
-        let part_lo = &score.parts[single_count + 1];
+        } else if len == 2 {
+        let part_hi = &score.parts[start];
+        let part_lo = &score.parts[start + 1];
         let layout_hi = layout_part(score, part_hi, &windows, losses);
         let layout_lo = layout_part(score, part_lo, &windows, losses);
         let n_measures = layout_hi.len().max(layout_lo.len());
@@ -4268,6 +4290,107 @@ pub fn to_musicxml_version(
             out.push_str("    </measure>\n");
         }
         out.push_str("  </part>\n");
+        } else {
+            // Generalized >=3-staff part (e.g. 3-staff Organ: Great, Swell, Pedal)
+            let group_parts = &score.parts[start..start + len];
+            let layouts: Vec<Vec<Vec<(u32, Vec<Segment>)>>> = group_parts
+                .iter()
+                .map(|p| layout_part(score, p, &windows, losses))
+                .collect();
+            let n_measures = layouts.iter().map(Vec::len).max().unwrap_or(0);
+            let _ = writeln!(out, "  <part id=\"P{p_id}\">");
+            let mut active_clefs: Vec<char> = group_parts
+                .iter()
+                .map(|p| p.clef_sign.unwrap_or('G'))
+                .collect();
+            let mut active_keys: Vec<i32> = group_parts
+                .iter()
+                .map(|p| p.key_fifths.unwrap_or(score.key_fifths))
+                .collect();
+            let mut acc_states: Vec<MeasureAccState> = active_keys
+                .iter()
+                .map(|&k| MeasureAccState::new(k))
+                .collect();
+            for m in 0..n_measures {
+                let mlen = windows
+                    .get(m)
+                    .map(|&(a, b)| b - a)
+                    .unwrap_or_else(|| score.measure_ticks());
+                let m1 = m as u32 + 1;
+                let s_attrs = measure_attr(score, m1);
+                let _ = writeln!(out, "    <measure number=\"{m1}\">");
+                if m == 0 {
+                    out.push_str("      <attributes>\n");
+                    let _ = writeln!(out, "        <divisions>{}</divisions>", score.divisions);
+                    let _ = writeln!(out, "        <key><fifths>{}</fifths></key>", active_keys[0]);
+                    let (beats, beat_type) = s_attrs
+                        .and_then(|a| a.time)
+                        .map(|t| (t.beats, t.beat_type))
+                        .unwrap_or((score.beats, score.beat_type));
+                    let _ = writeln!(
+                        out,
+                        "        <time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>"
+                    );
+                    let _ = writeln!(out, "        <staves>{len}</staves>");
+                    for (si, sp) in group_parts.iter().enumerate() {
+                        let cs = sp.clef_sign.unwrap_or(if si + 1 == len { 'F' } else { 'G' });
+                        let cl = sp.clef_line.unwrap_or(if cs == 'F' { 4 } else { 2 });
+                        write_clef_xml(&mut out, cs, cl, sp.clef_octave_change, Some((si + 1) as u32));
+                        active_clefs[si] = cs;
+                    }
+                    out.push_str("      </attributes>\n");
+                }
+                let mut emitted_any_staff = false;
+                for (si, sp) in group_parts.iter().enumerate() {
+                    let st_num = (si + 1) as u32;
+                    let p_attrs = part_measure_attr(sp, m1);
+                    if let Some(k) = p_attrs
+                        .and_then(|a| a.key_fifths)
+                        .or_else(|| s_attrs.and_then(|a| a.key_fifths))
+                    {
+                        active_keys[si] = k;
+                    }
+                    acc_states[si].reset_for_measure(active_keys[si]);
+                    let voices = layouts[si].get(m).map(Vec::as_slice).unwrap_or(&[]);
+                    if voices.is_empty() {
+                        continue;
+                    }
+                    if emitted_any_staff {
+                        let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
+                    }
+                    emitted_any_staff = true;
+                    let mut tremolo_2n_open = false;
+                    for (vi, (_vnum, segs)) in voices.iter().enumerate() {
+                        if vi > 0 {
+                            let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
+                        }
+                        let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
+                        for (s_i, s) in segs.iter().enumerate() {
+                            if s.forward {
+                                push_forward_xml(&mut out, s.dur_ticks, s.note.voice, Some(st_num));
+                            } else {
+                                push_note_xml(
+                                    &mut out,
+                                    s,
+                                    score.divisions,
+                                    losses,
+                                    &sp.name,
+                                    None,
+                                    Some(st_num),
+                                    &mut tremolo_2n_open,
+                                    tuplet_edges[s_i],
+                                    is_percussion_clef(active_clefs[si]),
+                                    &mut acc_states[si],
+                                );
+                            }
+                        }
+                    }
+                }
+                write_right_barline_xml(&mut out, s_attrs.and_then(|a| a.barline_right.as_deref()), None);
+                out.push_str("    </measure>\n");
+            }
+            out.push_str("  </part>\n");
+        }
     }
 
     out.push_str("</score-partwise>\n");
@@ -5143,10 +5266,11 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     }
                 }
 
-                // Collect measure-scoped harmony symbols and mid-bar instrument/transpose
-                // changes for voice 0, sorted by tick offset.
+                // Collect measure-scoped harmony symbols, mid-bar instrument/transpose
+                // changes, and expressive/text timed events for voice 0, sorted by tick offset.
                 let mut m_harms: Vec<(i64, &str)> = Vec::new();
                 let mut m_inst_changes: Vec<(i64, Option<&str>, Option<(i32, i32)>)> = Vec::new();
+                let mut m_extra_events: Vec<(i64, &str, &str)> = Vec::new();
                 if vi == 0 {
                     fn push_ic<'a>(
                         list: &mut Vec<(i64, Option<&'a str>, Option<(i32, i32)>)>,
@@ -5184,6 +5308,11 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                         }
                                     }
                                 }
+                                "tempo" | "dir" | "reh" | "pedal" | "nav" | "dynamic" | "hairpin" | "ottava" => {
+                                    if !te.value.trim().is_empty() {
+                                        m_extra_events.push((tick, te.kind.as_str(), te.value.as_str()));
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -5198,9 +5327,43 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         });
                     }
                     m_inst_changes.sort_by_key(|&(off, _, _)| off);
+                    m_extra_events.sort_by_key(|&(off, _, _)| off);
+                    {
+                        let mut seen_e: std::collections::HashSet<(i64, &str, &str)> =
+                            std::collections::HashSet::new();
+                        m_extra_events.retain(|&ev| seen_e.insert(ev));
+                    }
                 }
                 let mut hi = 0usize;
                 let mut ici = 0usize;
+                let mut exi = 0usize;
+
+                fn write_mscx_extra_event(out: &mut String, kind: &str, val: &str) {
+                    match kind {
+                        "tempo" => {
+                            out.push_str("          <Tempo>\n            <text>");
+                            write_escaped_xml(out, val);
+                            out.push_str("</text>\n            </Tempo>\n");
+                        }
+                        "reh" => {
+                            out.push_str("          <RehearsalMark>\n            <text>");
+                            write_escaped_xml(out, val);
+                            out.push_str("</text>\n            </RehearsalMark>\n");
+                        }
+                        "dynamic" => {
+                            let sub = val.strip_prefix("dyn-").unwrap_or(val);
+                            out.push_str("          <Dynamic>\n            <subtype>");
+                            write_escaped_xml(out, sub);
+                            out.push_str("</subtype>\n            </Dynamic>\n");
+                        }
+                        "dir" | "pedal" | "nav" | "hairpin" | "ottava" => {
+                            out.push_str("          <StaffText>\n            <text>");
+                            write_escaped_xml(out, val);
+                            out.push_str("</text>\n            </StaffText>\n");
+                        }
+                        _ => {}
+                    }
+                }
 
                 // Track open <Tuplet> state: (actual, normal, written_acc, target_written).
                 let mut open_tuplet: Option<(u32, u32, i64, i64)> = None;
@@ -5215,6 +5378,11 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             let (_, nm, tr) = m_inst_changes[ici];
                             write_mscx_instrument_change_xml(&mut out, &part.name, nm, tr);
                             ici += 1;
+                        }
+                        while exi < m_extra_events.len() && m_extra_events[exi].0 <= item.off_ticks {
+                            let (_, ek, ev) = m_extra_events[exi];
+                            write_mscx_extra_event(&mut out, ek, ev);
+                            exi += 1;
                         }
                     }
                     let is_measure_rest =
@@ -5376,9 +5544,43 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         let _ = writeln!(out, "            <staffMove>{shift}</staffMove>");
                     }
                     if item.grace {
-                        out.push_str("            <appoggiatura/>\n");
+                        let is_acciaccatura = item
+                            .members
+                            .iter()
+                            .any(|s| s.note.full.as_deref().is_some_and(|f| f.grace_slash));
+                        if is_acciaccatura {
+                            out.push_str("            <acciaccatura/>\n");
+                        } else {
+                            out.push_str("            <appoggiatura/>\n");
+                        }
                     }
-                    if let Some(ly) = item.members.iter().find_map(|s| s.note.lyric.as_deref()) {
+                    let full_lyrics: Vec<(u32, &str)> = item
+                        .members
+                        .iter()
+                        .find_map(|s| {
+                            s.note
+                                .full
+                                .as_deref()
+                                .filter(|f| !f.lyrics.is_empty())
+                                .map(|f| {
+                                    f.lyrics
+                                        .iter()
+                                        .map(|(v, _, txt, _)| (*v, txt.as_str()))
+                                        .collect::<Vec<_>>()
+                                })
+                        })
+                        .unwrap_or_default();
+                    if !full_lyrics.is_empty() {
+                        for (verse, txt) in full_lyrics {
+                            out.push_str("            <Lyrics>\n");
+                            if verse > 1 {
+                                let _ = writeln!(out, "              <no>{}</no>", verse - 1);
+                            }
+                            out.push_str("              <text>");
+                            write_escaped_xml(&mut out, txt);
+                            out.push_str("</text>\n              </Lyrics>\n");
+                        }
+                    } else if let Some(ly) = item.members.iter().find_map(|s| s.note.lyric.as_deref()) {
                         out.push_str("            <Lyrics>\n              <text>");
                         write_escaped_xml(&mut out, ly);
                         out.push_str("</text>\n              </Lyrics>\n");
@@ -5411,13 +5613,30 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         out.push_str("                </next>\n");
                         out.push_str("              </Spanner>\n");
                     }
-                    let mut emitted_arts = 0u8;
+                    let mut emitted_arts = 0u32;
+                    let mut emitted_tremolo = false;
+                    let mut emitted_arpeggio = false;
                     for s in &item.members {
                         for a in &s.note.articulations {
+                            if !emitted_tremolo && a.contains("tremolo") {
+                                emitted_tremolo = true;
+                                out.push_str("            <Tremolo>\n              <subtype>r16</subtype>\n              </Tremolo>\n");
+                                continue;
+                            }
+                            if !emitted_arpeggio && (a.contains("arpeggiate") || a.starts_with("arp-")) {
+                                emitted_arpeggio = true;
+                                out.push_str("            <Arpeggio>\n              <subtype>0</subtype>\n              </Arpeggio>\n");
+                                continue;
+                            }
                             let (bit, sub) = match a.as_str() {
-                                "stacc" => (1u8 << 0, "articStaccatoAbove"),
-                                "accent" => (1u8 << 1, "articAccentAbove"),
-                                "tenuto" => (1u8 << 2, "articTenutoAbove"),
+                                "stacc" => (1u32 << 0, "articStaccatoAbove"),
+                                "accent" => (1u32 << 1, "articAccentAbove"),
+                                "tenuto" => (1u32 << 2, "articTenutoAbove"),
+                                "marcato" | "art-marcato" | "art-strong-accent" => (1u32 << 3, "articMarcatoAbove"),
+                                "staccatissimo" | "art-staccatissimo" => (1u32 << 4, "articStaccatissimoAbove"),
+                                "trill" | "art-trill" => (1u32 << 5, "ornamentTrill"),
+                                "mordent" | "art-mordent" | "mordent-up" | "mordent-lo" => (1u32 << 6, "ornamentMordent"),
+                                "turn" | "art-turn" => (1u32 << 7, "ornamentTurn"),
                                 _ => continue,
                             };
                             if emitted_arts & bit == 0 {
@@ -5500,6 +5719,11 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         write_mscx_instrument_change_xml(&mut out, &part.name, nm, tr);
                         ici += 1;
                     }
+                    while exi < m_extra_events.len() {
+                        let (_, ek, ev) = m_extra_events[exi];
+                        write_mscx_extra_event(&mut out, ek, ev);
+                        exi += 1;
+                    }
                     if let Some(stops) = hp_stop_end.get(&m) {
                         for &(dm, df) in stops {
                             out.push_str("          <Spanner type=\"HairPin\">\n");
@@ -5560,6 +5784,13 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     }
                 }
                 out.push_str("          </voice>\n");
+            }
+            if i == 0 {
+                let next_new_sys = measure_attr(score, (m + 2) as u32)
+                    .is_some_and(|a| a.new_system);
+                if next_new_sys {
+                    out.push_str("        <LayoutBreak>\n          <subtype>line</subtype>\n          </LayoutBreak>\n");
+                }
             }
             out.push_str("        </Measure>\n");
         }

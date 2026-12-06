@@ -2967,6 +2967,13 @@ fn parse_note(s: &str) -> NoteEv {
         "square" => Some("nh-square".to_string()),
         _ => None,
     });
+    // Canonicalize rhythm-slash `<notehead>slash</notehead>` events so pitched
+    // accidentals never leak into `nh-slash` (VARIANCE.md v5 hygiene gate).
+    let (pitch, unpitched) = if notehead.as_deref() == Some("nh-slash") {
+        (Some(('B', 0, 4)), true)
+    } else {
+        (pitch, unpitched)
+    };
     let instrument_id = s.find("<instrument").and_then(|p| {
         let t = &s[p..];
         let e = t.find('>').map(|q| q + 1).unwrap_or(t.len());

@@ -1710,6 +1710,10 @@ fn decode_inner(
         (u32, Option<usize>, usize, f64),
     > = std::collections::BTreeMap::new();
     let mut in_txt = false;
+    // Tracks an underfilled bar ending on `bar-repeat-right` or `bar-double`
+    // `(measure_1based, actual_beats, expected_barlen)` so a complementary
+    // immediately-following mid-piece anacrusis bar is recovered as a split-repeat pickup.
+    let mut prev_split_repeat: Option<(u32, f64, f64)> = None;
     // Open tie chain: ((step, octave, alter), seg, onset, dur_acc,
     // marks). Only used when `merge_ties` is set.
     let mut pending_tie: PendingTies = std::collections::BTreeMap::new();
@@ -1999,12 +2003,46 @@ fn decode_inner(
                         || tk == "rest"
                         || tk == "bar-rest"
                 });
-            if (explicit_pickup || implicit_pickup) && actual > 1e-6 && actual < barlen {
+            let mid_split_pickup = if lenient
+                && !explicit_pickup
+                && measure > 0
+                && actual > 1e-6
+                && actual < barlen - 1e-6
+            {
+                if let Some((prev_m1, prev_act, prev_bl)) = prev_split_repeat {
+                    if (prev_bl - barlen).abs() < 1e-3 && ((prev_act + actual) - barlen).abs() < 0.05
+                    {
+                        // Mark the preceding half-bar as pickup too!
+                        let pf = attr_for(&mut measure_attrs, prev_m1)
+                            .full
+                            .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                        pf.pickup = true;
+                        pf.pickup_beats = Some(prev_act);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if (explicit_pickup || implicit_pickup || mid_split_pickup)
+                && actual > 1e-6
+                && actual < barlen
+            {
                 let f = attr_for(&mut measure_attrs, measure + 1)
                     .full
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
                 f.pickup = true;
                 f.pickup_beats = Some(actual);
+            }
+            let is_split_barline = matches!(t, "bar-repeat-right" | "bar-double");
+            if lenient && is_split_barline && actual > 1e-6 && actual < barlen - 1e-6 {
+                prev_split_repeat = Some((measure + 1, actual, barlen));
+            } else {
+                prev_split_repeat = None;
             }
             // Keep post-pickup measures snapped to the nominal time-signature grid
             // so decoded onsets match `score_input_from_musicxml` and `eval-harness`;

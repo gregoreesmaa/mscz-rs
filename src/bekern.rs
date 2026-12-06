@@ -1269,10 +1269,20 @@ fn to_bekern_inner(
         }
         if v2 {
             if let Some(v) = skipped_volta.remove(&e.measure) {
-                out.push(v);
+                let norm = if v == "volta-1" || v.starts_with("volta-1,") {
+                    "volta-1"
+                } else {
+                    "volta-2"
+                };
+                out.push(norm.to_string());
             }
             if let Some(v) = &e.volta {
-                out.push(v.clone());
+                let norm = if v == "volta-1" || v.starts_with("volta-1,") {
+                    "volta-1"
+                } else {
+                    "volta-2"
+                };
+                out.push(norm.to_string());
             }
             if full {
                 let mut emitted_pickup = false;
