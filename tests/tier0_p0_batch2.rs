@@ -296,3 +296,118 @@ fn rw23_parse_score_auto_voice_split_preserves_overlapping_notes() {
     assert_eq!(sc3.parts[0].voices, vec![1]);
     assert!(l3.entries.iter().any(|e| e.kind == "note-dropped-overlap"));
 }
+
+#[test]
+fn mscx_sanitizes_incomplete_tuplets_and_enforces_exact_measure_capacity() {
+    use mscz::{FullMeasureExt, MeasureAttr, NoteInput, ScoreInput, TimeSig, parse_score, to_mscx};
+
+    // 1. Lone degenerate 16th-triplet (like Soolo_Trumpet m43) + valid 3:2 eighth-triplet
+    //    in the next measure: the lone incomplete tuplet must NOT emit `<Tuplet>` (which
+    //    causes MuseScore 4 `[2009] Incomplete measure`), while the complete 3:2 eighth
+    //    triplet in measure 2 MUST still emit `<Tuplet>...</Tuplet>...<endTuplet/>`.
+    let mut lone_tup = NoteInput::note("C5", 0.0, 1.0 / 6.0);
+    lone_tup.tuplet = Some((3, 2));
+    let mut t1 = NoteInput::note("D5", 4.0, 1.0 / 3.0);
+    t1.tuplet = Some((3, 2));
+    let mut t2 = NoteInput::note("E5", 4.0 + 1.0 / 3.0, 1.0 / 3.0);
+    t2.tuplet = Some((3, 2));
+    let mut t3 = NoteInput::note("F5", 4.0 + 2.0 / 3.0, 1.0 / 3.0);
+    t3.tuplet = Some((3, 2));
+
+    let input = ScoreInput {
+        divisions: 48,
+        time: Some(TimeSig { beats: 4, beat_type: 4 }),
+        notes: vec![
+            lone_tup,
+            NoteInput::note("G4", 1.0 / 6.0, 3.0),
+            NoteInput::note("A4", 3.0 + 1.0 / 6.0, 0.5),
+            NoteInput::note("B4", 3.5 + 1.0 / 6.0, 1.0 / 3.0),
+            t1,
+            t2,
+            t3,
+            NoteInput::note("G5", 5.0, 3.0),
+        ],
+        ..Default::default()
+    };
+    let (score, mut losses) = parse_score(&input).expect("parse_score tuplets");
+    let mscx = to_mscx(&score, &mut losses);
+
+    let measures: Vec<&str> = mscx.split("<Measure").skip(1).collect();
+    assert_eq!(measures.len(), 2, "expected 2 measures, got:\n{mscx}");
+    assert!(
+        !measures[0].contains("<Tuplet>"),
+        "incomplete lone 16th-triplet must be unwrapped without <Tuplet>:\n{}",
+        measures[0]
+    );
+    assert_eq!(
+        measures[1].matches("<Tuplet>").count(),
+        1,
+        "complete 3:2 eighth-triplet in measure 2 must still emit <Tuplet>:\n{}",
+        measures[1]
+    );
+    assert_eq!(
+        measures[1].matches("<endTuplet/>").count(),
+        1,
+        "complete <Tuplet> must close with <endTuplet/>:\n{}",
+        measures[1]
+    );
+
+    // 2. Short voice 0 (only 2 beats in a 4/4 measure) must be padded to exact 4/4,
+    //    and overflowing notes in voice 2 must never exceed the 4/4 measure capacity.
+    let mut v2_a = NoteInput::note("C3", 0.0, 3.0);
+    v2_a.voice = 2;
+    let mut v2_b = NoteInput::note("D3", 3.0, 2.0); // overflows m1 into m2 if unsplit, or tests exact 4/4
+    v2_b.voice = 2;
+    let input_pad = ScoreInput {
+        divisions: 48,
+        time: Some(TimeSig { beats: 4, beat_type: 4 }),
+        notes: vec![
+            NoteInput::note("E4", 0.0, 2.0),
+            v2_a,
+            v2_b,
+        ],
+        ..Default::default()
+    };
+    let (score_pad, mut losses_pad) = parse_score(&input_pad).expect("parse_score pad");
+    let mscx_pad = to_mscx(&score_pad, &mut losses_pad);
+    let m_pad: Vec<&str> = mscx_pad.split("<Measure").skip(1).collect();
+    assert!(!m_pad.is_empty());
+    // Voice 0 of measure 1 has a half note + padded half rest = exact 4/4.
+    let v0_m1 = m_pad[0].split("<voice>").nth(1).expect("voice 0 in m1");
+    assert!(
+        v0_m1.contains("<Rest>") && v0_m1.contains("<durationType>half</durationType>"),
+        "short voice 0 must be padded with exact half rest:\n{v0_m1}"
+    );
+    assert_eq!(
+        mscx_pad.matches("<Tuplet>").count(),
+        mscx_pad.matches("<endTuplet/>").count(),
+        "every <Tuplet> must match an <endTuplet/>"
+    );
+
+    // 3. Irregular pickup measure (`1/4` before a `4/4` bar) emits `<Measure len="1/4">`
+    //    with `<irregular>1</irregular>` and exact `1/4` voice duration.
+    let mut pickup_score = ScoreInput {
+        divisions: 48,
+        time: Some(TimeSig { beats: 4, beat_type: 4 }),
+        notes: vec![
+            NoteInput::note("C5", 0.0, 1.0),
+            NoteInput::note("D5", 1.0, 4.0),
+        ],
+        ..Default::default()
+    };
+    pickup_score.measure_attrs.push(MeasureAttr {
+        measure: 1,
+        full: Some(Box::new(FullMeasureExt {
+            pickup: true,
+            pickup_beats: Some(1.0),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let (sc_pick, mut l_pick) = parse_score(&pickup_score).expect("parse_score pickup");
+    let mscx_pick = to_mscx(&sc_pick, &mut l_pick);
+    assert!(
+        mscx_pick.contains("<Measure len=\"1/4\">") && mscx_pick.contains("<irregular>1</irregular>"),
+        "pickup measure must emit <Measure len=\"1/4\"> + <irregular>1</irregular>:\n{mscx_pick}"
+    );
+}

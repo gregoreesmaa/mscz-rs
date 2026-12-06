@@ -947,20 +947,6 @@ fn tuplet_duration(
     None
 }
 
-/// Undotted base duration name and tick count for a MuseScore `<Tuplet><baseNote>`.
-fn undotted_base_note(base_ticks: i64, dots: u8, divisions: u32) -> (&'static str, i64) {
-    if dots == 0 {
-        let (name, _, val) = quantize_duration(base_ticks, divisions);
-        return (name, val);
-    }
-    // Strip dots: base_ticks = undotted * (2^(dots+1) - 1) / 2^dots
-    let num = (1i64 << (dots + 1)) - 1;
-    let den = 1i64 << dots;
-    let undotted = (base_ticks * den + num / 2) / num;
-    let (name, _, val) = quantize_duration(undotted, divisions);
-    (name, val)
-}
-
 // ---------------------------------------------------------------------------
 // Score assembly
 // ---------------------------------------------------------------------------
@@ -4530,6 +4516,317 @@ fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
     a.max(1)
 }
 
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Exact reduced rational fraction of a whole note (`1/1` = whole, `1/4` = quarter).
+/// Used by `to_mscx()` to enforce MuseScore 4's exact measure-tick invariant
+/// (`Score::sanityCheckLocal()`, error `[2009] Incomplete measure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MscxFrac {
+    num: i128,
+    den: i128,
+}
+
+impl MscxFrac {
+    const ZERO: Self = Self { num: 0, den: 1 };
+
+    fn new(mut num: i128, mut den: i128) -> Self {
+        if den == 0 {
+            return Self::ZERO;
+        }
+        if den < 0 {
+            num = -num;
+            den = -den;
+        }
+        if num == 0 {
+            return Self::ZERO;
+        }
+        let g = gcd_i128(num, den);
+        Self {
+            num: num / g,
+            den: den / g,
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        self.num == 0
+    }
+
+    fn is_positive(self) -> bool {
+        self.num > 0
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self::new(
+            self.num.saturating_mul(other.den).saturating_add(other.num.saturating_mul(self.den)),
+            self.den.saturating_mul(other.den),
+        )
+    }
+
+    fn sub(self, other: Self) -> Self {
+        Self::new(
+            self.num.saturating_mul(other.den).saturating_sub(other.num.saturating_mul(self.den)),
+            self.den.saturating_mul(other.den),
+        )
+    }
+
+    fn mul_u32(self, k: u32) -> Self {
+        Self::new(self.num.saturating_mul(k as i128), self.den)
+    }
+
+    fn div_u32(self, k: u32) -> Self {
+        if k == 0 {
+            return Self::ZERO;
+        }
+        Self::new(self.num, self.den.saturating_mul(k as i128))
+    }
+
+    /// True when `den` is a power of two `<= 128` (exact MuseScore standard rest grid).
+    fn is_dyadic_le_128(self) -> bool {
+        self.den > 0 && self.den <= 128 && (self.den & (self.den - 1)) == 0
+    }
+}
+
+impl Ord for MscxFrac {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let lhs = self.num.saturating_mul(other.den);
+        let rhs = other.num.saturating_mul(self.den);
+        lhs.cmp(&rhs)
+    }
+}
+
+impl PartialOrd for MscxFrac {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Exact whole-note fraction of a MuseScore `<durationType>` + `<dots>`.
+fn mscx_type_frac(name: &str, dots: u8) -> MscxFrac {
+    let (bnum, bden): (i128, i128) = match name {
+        "breve" => (2, 1),
+        "whole" => (1, 1),
+        "half" => (1, 2),
+        "quarter" => (1, 4),
+        "eighth" => (1, 8),
+        "16th" => (1, 16),
+        "32nd" => (1, 32),
+        "64th" => (1, 64),
+        "128th" => (1, 128),
+        "256th" => (1, 256),
+        _ => (1, 64),
+    };
+    let d = dots.min(3);
+    let mult_num = (1i128 << (d + 1)) - 1;
+    let mult_den = 1i128 << d;
+    MscxFrac::new(bnum * mult_num, bden * mult_den)
+}
+
+/// Ensure a `(durationType, dots)` pair stays on the exact `1/128` dyadic grid
+/// so any remaining measure space is always decomposable into standard rests.
+fn mscx_clamp_dots_grid(name: &'static str, mut dots: u8) -> (&'static str, u8, MscxFrac) {
+    dots = dots.min(3);
+    while dots > 0 && !mscx_type_frac(name, dots).is_dyadic_le_128() {
+        dots -= 1;
+    }
+    let f = mscx_type_frac(name, dots);
+    if f.is_dyadic_le_128() {
+        (name, dots, f)
+    } else {
+        ("128th", 0, MscxFrac::new(1, 128))
+    }
+}
+
+/// Exact undotted MuseScore `<baseNote>` name for a whole-note fraction, if any.
+fn mscx_undotted_base_from_frac(f: MscxFrac) -> Option<&'static str> {
+    match (f.num, f.den) {
+        (2, 1) => Some("breve"),
+        (1, 1) => Some("whole"),
+        (1, 2) => Some("half"),
+        (1, 4) => Some("quarter"),
+        (1, 8) => Some("eighth"),
+        (1, 16) => Some("16th"),
+        (1, 32) => Some("32nd"),
+        (1, 64) => Some("64th"),
+        (1, 128) => Some("128th"),
+        _ => None,
+    }
+}
+
+/// Snap a positive fraction to the nearest positive multiple of `1/128`
+/// (only used for irregular `<Measure len="N/D">` whose denominator is non-dyadic).
+fn mscx_snap_dyadic_128(f: MscxFrac) -> MscxFrac {
+    if f.is_dyadic_le_128() && f.is_positive() {
+        return f;
+    }
+    let units = ((f.num.saturating_mul(128) + f.den / 2) / f.den.max(1)).max(1);
+    MscxFrac::new(units, 128)
+}
+
+/// Largest standard MuseScore `(durationType, dots, frac)` with `frac <= max_frac`
+/// on the `1/128` grid (for clamping overflowing trailing events inside a measure).
+fn mscx_largest_fit_duration(max_frac: MscxFrac) -> Option<(&'static str, u8, MscxFrac)> {
+    const NAMES: [&str; 9] = [
+        "breve", "whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th",
+    ];
+    let mut best: Option<(&'static str, u8, MscxFrac)> = None;
+    for name in NAMES {
+        for dots in 0u8..=2 {
+            let f = mscx_type_frac(name, dots);
+            if !f.is_dyadic_le_128() || f > max_frac {
+                continue;
+            }
+            match best {
+                None => best = Some((name, dots, f)),
+                Some((_, bd, bf)) => {
+                    if f > bf || (f == bf && dots < bd) {
+                        best = Some((name, dots, f));
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Decompose a positive dyadic fraction (`den <= 128`) into standard MuseScore
+/// `<Rest>` durations summing **exactly** to `rem`.
+fn mscx_decompose_rests(mut rem: MscxFrac) -> Vec<(&'static str, u8)> {
+    const TABLE: [(&str, u8); 12] = [
+        ("breve", 0),
+        ("whole", 0),
+        ("half", 1),
+        ("half", 0),
+        ("quarter", 1),
+        ("quarter", 0),
+        ("eighth", 1),
+        ("eighth", 0),
+        ("16th", 0),
+        ("32nd", 0),
+        ("64th", 0),
+        ("128th", 0),
+    ];
+    let mut out = Vec::new();
+    let mut guard = 0usize;
+    while rem.is_positive() && guard < 32 {
+        guard += 1;
+        let mut matched = false;
+        for &(name, dots) in &TABLE {
+            let f = mscx_type_frac(name, dots);
+            if f <= rem {
+                out.push((name, dots));
+                rem = rem.sub(f);
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    out
+}
+
+/// A mathematically complete `<Tuplet>` span verified before emission:
+/// `sum(written_fracs) == actual * base_frac`, so its musical duration
+/// `actual_frac == normal * base_frac` is guaranteed dyadic.
+#[derive(Debug, Clone, Copy)]
+struct PlannedMscxTuplet {
+    end_idx: usize,
+    actual: u32,
+    normal: u32,
+    base_name: &'static str,
+    actual_frac: MscxFrac,
+}
+
+/// Pre-plan valid `<Tuplet>` spans across a voice's items in one measure.
+/// Any incomplete/degenerate tuplet run whose written durations do not sum to
+/// an exact `actual * baseNote` is intentionally NOT planned (so its items are
+/// emitted as plain notes/rests, never triggering MuseScore 4 `[2009]` errors).
+fn plan_mscx_tuplets(
+    items: &[MscxItem<'_>],
+    divisions: u32,
+    mlen: i64,
+) -> std::collections::BTreeMap<usize, PlannedMscxTuplet> {
+    let mut planned = std::collections::BTreeMap::new();
+    let mut ii = 0usize;
+    while ii < items.len() {
+        let item = &items[ii];
+        let is_measure_rest =
+            item.is_rest && !item.grace && items.len() == 1 && item.dur_ticks == mlen;
+        if item.grace || is_measure_rest {
+            ii += 1;
+            continue;
+        }
+        let Some((_, _, _, actual, normal)) = resolve_mscx_tuplet(item, divisions) else {
+            ii += 1;
+            continue;
+        };
+        if actual == 0 || normal == 0 {
+            ii += 1;
+            continue;
+        }
+        let mut acc_frac = MscxFrac::ZERO;
+        let mut count = 0usize;
+        let mut matched: Option<(usize, &'static str, MscxFrac)> = None;
+        for (j, next_item) in items.iter().enumerate().skip(ii) {
+            if next_item.grace {
+                continue;
+            }
+            let Some((nn_name, nn_dots, _, na, nn)) = resolve_mscx_tuplet(next_item, divisions)
+            else {
+                break;
+            };
+            if (na, nn) != (actual, normal) {
+                break;
+            }
+            let (_, _, wf) = mscx_clamp_dots_grid(nn_name, nn_dots);
+            acc_frac = acc_frac.add(wf);
+            count += 1;
+            let cand_unit = acc_frac.div_u32(actual);
+            if let Some(base_name) = mscx_undotted_base_from_frac(cand_unit) {
+                let actual_frac = cand_unit.mul_u32(normal);
+                if actual_frac.is_dyadic_le_128() && actual_frac.is_positive() {
+                    if count >= 2 {
+                        matched = Some((j, base_name, actual_frac));
+                        break;
+                    } else if count == 1 {
+                        // Keep scanning in case a multi-note group follows,
+                        // but record the valid 1-item exact span as fallback.
+                        matched = Some((j, base_name, actual_frac));
+                    }
+                }
+            }
+        }
+        if let Some((end_idx, base_name, actual_frac)) = matched {
+            planned.insert(
+                ii,
+                PlannedMscxTuplet {
+                    end_idx,
+                    actual,
+                    normal,
+                    base_name,
+                    actual_frac,
+                },
+            );
+            ii = end_idx + 1;
+        } else {
+            // Incomplete / degenerate tuplet: unwrap `items[ii]` as plain event.
+            ii += 1;
+        }
+    }
+    planned
+}
+
 /// Write a MuseScore 4 `<location>` element from a measure delta and a
 /// tick offset delta directly into `out` (fractions are relative to one whole
 /// note = 4 * divisions).
@@ -5093,11 +5390,17 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 / cur_sig.1.max(1) as i128)
                 .max(1) as i64;
             let whole_ticks = (score.divisions as i64).saturating_mul(4).max(1);
-            let mlen_gcd = gcd_i64(mlen.max(1), whole_ticks);
-            let mlen_num = mlen.max(1) / mlen_gcd;
-            let mlen_den = whole_ticks / mlen_gcd;
+            let sig_frac = MscxFrac::new(cur_sig.0 as i128, cur_sig.1.max(1) as i128);
+            let measure_len_frac = if mlen != sig_ticks {
+                mscx_snap_dyadic_128(MscxFrac::new(mlen.max(1) as i128, whole_ticks as i128))
+            } else {
+                sig_frac
+            };
+            let is_irregular_measure = measure_len_frac != sig_frac;
+            let mlen_num = measure_len_frac.num;
+            let mlen_den = measure_len_frac.den;
 
-            if mlen != sig_ticks {
+            if is_irregular_measure {
                 let _ = writeln!(out, "      <Measure len=\"{mlen_num}/{mlen_den}\">");
                 out.push_str("        <irregular>1</irregular>\n");
             } else {
@@ -5445,8 +5748,12 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     }
                 }
 
-                // Track open <Tuplet> state: (actual, normal, written_acc, target_written).
-                let mut open_tuplet: Option<(u32, u32, i64, i64)> = None;
+                // Pre-plan only mathematically complete `<Tuplet>` spans so incomplete /
+                // degenerate tuplets never desync MuseScore 4's measure tick counter
+                // (`[2009] Incomplete measure`).
+                let planned_tuplets = plan_mscx_tuplets(items, score.divisions, mlen);
+                let mut active_tuplet_end: Option<usize> = None;
+                let mut emitted_frac = MscxFrac::ZERO;
 
                 for (ii, item) in items.iter().enumerate() {
                     if vi == 0 {
@@ -5465,87 +5772,99 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             exi += 1;
                         }
                     }
-                    let is_measure_rest =
-                        item.is_rest && !item.grace && items.len() == 1 && item.dur_ticks == mlen;
-                    let tup = if !item.grace && !is_measure_rest {
-                        resolve_mscx_tuplet(item, score.divisions)
-                    } else {
-                        None
-                    };
 
-                    if let Some((t_name, t_dots, t_base, actual, normal)) = tup {
-                        if let Some((oa, on, _, _)) = open_tuplet {
-                            if (oa, on) != (actual, normal) {
-                                out.push_str("          <endTuplet/>\n");
-                                open_tuplet = None;
+                    let rem = measure_len_frac.sub(emitted_frac);
+
+                    // Open a pre-validated `<Tuplet>` only if its full musical duration fits
+                    // cleanly within the remaining measure budget.
+                    if active_tuplet_end.is_none() {
+                        if let Some(pt) = planned_tuplets.get(&ii) {
+                            if pt.actual_frac <= rem {
+                                out.push_str("          <Tuplet>\n");
+                                let _ = writeln!(out, "            <normalNotes>{}</normalNotes>", pt.normal);
+                                let _ = writeln!(out, "            <actualNotes>{}</actualNotes>", pt.actual);
+                                let _ = writeln!(out, "            <baseNote>{}</baseNote>", pt.base_name);
+                                out.push_str("            </Tuplet>\n");
+                                active_tuplet_end = Some(pt.end_idx);
+                                emitted_frac = emitted_frac.add(pt.actual_frac);
                             }
                         }
-                        if open_tuplet.is_none() {
-                            // Look ahead across consecutive same-ratio items to pick the
-                            // undotted baseNote and total written span `actual * unit_base`.
-                            // For mixed-subdivision tuplets (e.g. `[quarter, 16th, 16th]`
-                            // in a 3:2 eighth-triplet), derive `unit_base = acc / actual`
-                            // once `acc` divides evenly into an exact undotted duration,
-                            // rather than shrinking `unit_base` to the smallest member.
-                            let (mut unit_name, mut unit_base) =
-                                undotted_base_note(t_base, t_dots, score.divisions);
-                            let mut acc = 0i128;
-                            let mut count = 0usize;
-                            let mut matched_span: Option<(&'static str, i64)> = None;
-                            for next_item in &items[ii..] {
-                                if next_item.grace {
-                                    continue;
-                                }
-                                let Some((_, nd, nb, na, nn)) =
-                                    resolve_mscx_tuplet(next_item, score.divisions)
-                                else {
-                                    break;
-                                };
-                                if (na, nn) != (actual, normal) {
-                                    break;
-                                }
-                                let (un, ub) = undotted_base_note(nb, nd, score.divisions);
-                                if ub < unit_base {
-                                    unit_base = ub;
-                                    unit_name = un;
-                                }
-                                acc += nb as i128;
-                                count += 1;
-                                if count >= 2 && acc % (actual as i128) == 0 {
-                                    let cand_unit = (acc / actual as i128) as i64;
-                                    let (cn, cd, cv) =
-                                        quantize_duration(cand_unit, score.divisions);
-                                    if cd == 0 && cv == cand_unit {
-                                        matched_span = Some((cn, cand_unit));
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some((cn, cu)) = matched_span {
-                                unit_name = cn;
-                                unit_base = cu;
-                            } else if count == 1 && acc % (actual as i128) == 0 {
-                                let cand_unit = (acc / actual as i128) as i64;
-                                let (cn, cd, cv) = quantize_duration(cand_unit, score.divisions);
-                                if cd == 0 && cv == cand_unit {
-                                    unit_name = cn;
-                                    unit_base = cand_unit;
-                                }
-                            }
-                            let target_written = ((actual as i128) * (unit_base as i128))
-                                .min(i64::MAX as i128) as i64;
-                            out.push_str("          <Tuplet>\n");
-                            let _ = writeln!(out, "            <normalNotes>{normal}</normalNotes>");
-                            let _ = writeln!(out, "            <actualNotes>{actual}</actualNotes>");
-                            let _ = writeln!(out, "            <baseNote>{unit_name}</baseNote>");
-                            out.push_str("            </Tuplet>\n");
-                            open_tuplet = Some((actual, normal, 0, target_written));
-                        }
-                        let _ = t_name;
-                    } else if !item.grace && open_tuplet.is_some() {
-                        out.push_str("          <endTuplet/>\n");
-                        open_tuplet = None;
                     }
+
+                    let in_tuplet = active_tuplet_end.is_some();
+                    let is_measure_rest = !in_tuplet
+                        && emitted_frac.is_zero()
+                        && item.is_rest
+                        && !item.grace
+                        && items.len() == 1
+                        && item.dur_ticks == mlen;
+
+                    if item.grace {
+                        if item.is_rest {
+                            // MuseScore does not support grace rests; skip.
+                            continue;
+                        }
+                        if !in_tuplet && !rem.is_positive() {
+                            // Do not emit orphan grace notes after a measure is already full.
+                            continue;
+                        }
+                    } else if !in_tuplet && !is_measure_rest && !rem.is_positive() {
+                        // Measure is already full; drop excess trailing events rather than
+                        // overflowing MuseScore 4's measure capacity.
+                        continue;
+                    }
+
+                    // Determine exact `(dtype, dots)` for this item (and advance `emitted_frac`
+                    // for non-tuplet non-grace items, clamping to `rem` if needed).
+                    let (dtype, dots) = if item.grace {
+                        let (raw_dt, raw_dots) = mscx_duration_type(item.dur_ticks, score.divisions);
+                        let (dt, ds, _) = mscx_clamp_dots_grid(raw_dt, raw_dots);
+                        (dt, ds)
+                    } else if is_measure_rest {
+                        emitted_frac = measure_len_frac;
+                        ("measure", 0)
+                    } else if in_tuplet {
+                        let (tn, td) = resolve_mscx_tuplet(item, score.divisions)
+                            .map(|(n, d, _, _, _)| (n, d))
+                            .unwrap_or_else(|| mscx_duration_type(item.dur_ticks, score.divisions));
+                        let (dt, ds, _) = mscx_clamp_dots_grid(tn, td);
+                        (dt, ds)
+                    } else {
+                        let (raw_dt, raw_dots) = mscx_duration_type(item.dur_ticks, score.divisions);
+                        let (dt, ds, item_frac) = mscx_clamp_dots_grid(raw_dt, raw_dots);
+                        if item_frac <= rem {
+                            emitted_frac = emitted_frac.add(item_frac);
+                            (dt, ds)
+                        } else if item.is_rest {
+                            // Split overflowing rest cleanly into exact remaining rests.
+                            let has_fermata = item
+                                .members
+                                .iter()
+                                .any(|s| s.note.articulations.iter().any(|a| a == "fermata"));
+                            if has_fermata {
+                                out.push_str("          <Fermata>\n");
+                                out.push_str("            <subtype>fermataAbove</subtype>\n");
+                                out.push_str("            </Fermata>\n");
+                            }
+                            for (rdt, rdots) in mscx_decompose_rests(rem) {
+                                out.push_str("          <Rest>\n");
+                                if rdots > 0 {
+                                    let _ = writeln!(out, "            <dots>{rdots}</dots>");
+                                }
+                                let _ = writeln!(out, "            <durationType>{rdt}</durationType>");
+                                out.push_str("            </Rest>\n");
+                            }
+                            emitted_frac = measure_len_frac;
+                            continue;
+                        } else if let Some((fit_dt, fit_dots, fit_frac)) =
+                            mscx_largest_fit_duration(rem)
+                        {
+                            emitted_frac = emitted_frac.add(fit_frac);
+                            (fit_dt, fit_dots)
+                        } else {
+                            continue;
+                        }
+                    };
 
                     let has_fermata = item
                         .members
@@ -5558,14 +5877,10 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     }
 
                     if item.is_rest {
-                        if item.grace {
-                            // MuseScore does not support grace rests; skip.
-                            continue;
-                        }
                         out.push_str("          <Rest>\n");
                         if is_measure_rest {
                             out.push_str("            <durationType>measure</durationType>\n");
-                            if mlen != sig_ticks {
+                            if is_irregular_measure {
                                 let _ = writeln!(
                                     out,
                                     "            <duration>{mlen_num}/{mlen_den}</duration>"
@@ -5578,11 +5893,6 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                 );
                             }
                         } else {
-                            let (dtype, dots) = if let Some((tn, td, _, _, _)) = tup {
-                                (tn, td)
-                            } else {
-                                mscx_duration_type(item.dur_ticks, score.divisions)
-                            };
                             if dots > 0 {
                                 let _ = writeln!(out, "            <dots>{dots}</dots>");
                             }
@@ -5590,23 +5900,13 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                 writeln!(out, "            <durationType>{dtype}</durationType>");
                         }
                         out.push_str("            </Rest>\n");
-                        if let (Some((_, _, t_base, _, _)), Some((_, _, acc, target))) =
-                            (tup, open_tuplet.as_mut())
-                        {
-                            *acc += t_base;
-                            if *acc >= *target {
-                                out.push_str("          <endTuplet/>\n");
-                                open_tuplet = None;
-                            }
+                        if active_tuplet_end == Some(ii) {
+                            out.push_str("          <endTuplet/>\n");
+                            active_tuplet_end = None;
                         }
                         continue;
                     }
 
-                    let (dtype, dots) = if let Some((tn, td, _, _, _)) = tup {
-                        (tn, td)
-                    } else {
-                        mscx_duration_type(item.dur_ticks, score.divisions)
-                    };
                     out.push_str("          <Chord>\n");
                     if dots > 0 {
                         let _ = writeln!(out, "            <dots>{dots}</dots>");
@@ -5775,18 +6075,45 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         out.push_str("              </Note>\n");
                     }
                     out.push_str("            </Chord>\n");
-                    if let (Some((_, _, t_base, _, _)), Some((_, _, acc, target))) =
-                        (tup, open_tuplet.as_mut())
-                    {
-                        *acc += t_base;
-                        if *acc >= *target {
-                            out.push_str("          <endTuplet/>\n");
-                            open_tuplet = None;
-                        }
+                    if active_tuplet_end == Some(ii) {
+                        out.push_str("          <endTuplet/>\n");
+                        active_tuplet_end = None;
                     }
                 }
-                if open_tuplet.is_some() {
+                if active_tuplet_end.is_some() {
                     out.push_str("          <endTuplet/>\n");
+                }
+                if vi == 0 {
+                    let rem = measure_len_frac.sub(emitted_frac);
+                    if rem.is_positive() {
+                        if emitted_frac.is_zero() {
+                            out.push_str("          <Rest>\n");
+                            out.push_str("            <durationType>measure</durationType>\n");
+                            if is_irregular_measure {
+                                let _ = writeln!(
+                                    out,
+                                    "            <duration>{mlen_num}/{mlen_den}</duration>"
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "            <duration>{}/{}</duration>",
+                                    cur_sig.0, cur_sig.1
+                                );
+                            }
+                            out.push_str("            </Rest>\n");
+                        } else {
+                            for (rdt, rdots) in mscx_decompose_rests(rem) {
+                                out.push_str("          <Rest>\n");
+                                if rdots > 0 {
+                                    let _ = writeln!(out, "            <dots>{rdots}</dots>");
+                                }
+                                let _ =
+                                    writeln!(out, "            <durationType>{rdt}</durationType>");
+                                out.push_str("            </Rest>\n");
+                            }
+                        }
+                    }
                 }
 
                 if vi == 0 {
