@@ -827,6 +827,54 @@ pub unsafe extern "C" fn stitch_pages_bekern(
     set_result(stitched.into_bytes())
 }
 
+/// Compile a UTF-8 MusicXML 3.1 `<score-partwise>` document (and optional title)
+/// directly into a native MuseScore 4 `.mscz` archive.
+pub fn compile_musicxml_to_mscz(xml: &str, title: Option<&str>) -> Result<Vec<u8>, String> {
+    if xml.trim().is_empty() {
+        return Err("empty MusicXML input".to_string());
+    }
+    let mut input = crate::musicxml_import::score_input_from_musicxml(xml)?;
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        input.title = Some(t.to_string());
+    }
+    if is_empty_score_input(&input) {
+        let t = input.title.as_deref().unwrap_or("Untitled");
+        let mscx = to_empty_mscx(t);
+        return pack_mscz_for_title(t, &mscx);
+    }
+    let (score, _warnings) = parse_score(&input)?;
+    let mut losses = crate::LossTable::default();
+    let mscx = to_mscx(&score, &mut losses);
+    pack_mscz(&score, &mscx)
+}
+
+/// Convert UTF-8 MusicXML 3.1 text (and optional UTF-8 `title`) into native `.mscz` bytes.
+/// Returns the output byte length on success, or `0` on error.
+///
+/// # Safety
+/// Input pointers must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn musicxml_to_mscz(
+    xml_ptr: *const u8,
+    xml_len: usize,
+    title_ptr: *const u8,
+    title_len: usize,
+) -> usize {
+    let xml = match read_utf8_arg(xml_ptr, xml_len) {
+        Ok(s) => s,
+        Err(e) => return set_error(e),
+    };
+    let title = match read_utf8_arg(title_ptr, title_len) {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return set_error(e),
+    };
+    match compile_musicxml_to_mscz(xml, title) {
+        Ok(bytes) => set_result(bytes),
+        Err(e) => set_error(e),
+    }
+}
+
 /// Pointer to the most recent successful output buffer.
 #[no_mangle]
 pub extern "C" fn wasm_result_ptr() -> *const u8 {
@@ -1068,5 +1116,48 @@ mod tests {
             1,
             "word `bar` inside text span prematurely broke out and corrupted active_keys: {stitched_word_bar}"
         );
+    }
+
+    #[test]
+    fn compile_musicxml_to_mscz_packs_multipart_with_piano() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <work><work-title>Combined</work-title></work>
+  <part-list>
+    <score-part id="P1"><part-name>Vocal</part-name></score-part>
+    <score-part id="P2"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>480</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>1920</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>480</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>1920</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>1920</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>1920</duration><voice>5</voice><type>whole</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let bytes = compile_musicxml_to_mscz(xml, Some("My Combined Score"))
+            .expect("compile_musicxml_to_mscz should succeed");
+        assert!(bytes.len() > 100 && &bytes[0..2] == b"PK", "expected valid ZIP/.mscz");
+        let issues = crate::validate_mscz(&bytes);
+        assert!(issues.is_empty(), "unexpected mscz issues: {issues:?}");
     }
 }
