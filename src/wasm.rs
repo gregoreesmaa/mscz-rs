@@ -482,6 +482,38 @@ pub fn compile_bekern_to_mscz_and_musicxml(
     Ok((mscz, xml))
 }
 
+/// Lenient counterpart to [`compile_bekern_to_mscz_and_musicxml`]: tries strict
+/// `decode_bekern_unmerged` first, and if strict decode fails falls back to
+/// `decode_bekern_unmerged_lenient` (matching `assembly-serialize bekern2musicxml --lenient`).
+pub fn compile_bekern_to_mscz_and_musicxml_lenient(
+    bekern_text: &str,
+    title: Option<&str>,
+) -> Result<(Vec<u8>, String), String> {
+    let cleaned = stitch_uni_bekern(bekern_text);
+    if cleaned.is_empty() {
+        return Err("empty bekern token stream".to_string());
+    }
+    let mut decoded = match decode::decode_bekern_unmerged(&cleaned) {
+        Ok(d) => d,
+        Err(_) => decode::decode_bekern_unmerged_lenient(&cleaned).map(|(d, _)| d)?,
+    };
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        decoded.title = Some(t.to_string());
+    }
+    if is_empty_score_input(&decoded) {
+        let title_str = decoded.title.as_deref().unwrap_or("Untitled");
+        let mscx = to_empty_mscx(title_str);
+        let mscz = pack_mscz_for_title(title_str, &mscx)?;
+        let xml = to_empty_musicxml(title_str);
+        return Ok((mscz, xml));
+    }
+    let (score, mut losses) = parse_score(&decoded)?;
+    let mscx = to_mscx(&score, &mut losses);
+    let mscz = pack_mscz(&score, &mscx)?;
+    let xml = to_musicxml(&score, &mut losses);
+    Ok((mscz, xml))
+}
+
 /// Validate `bekern+` syntax by running `stitch_uni_bekern`,
 /// `decode_bekern_unmerged`, and `parse_score` without XML or ZIP serialization.
 pub fn validate_bekern_syntax_str(bekern_text: &str) -> Result<(), String> {
@@ -758,6 +790,44 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml(
         Err(e) => return set_error(e),
     };
     match compile_bekern_to_mscz_and_musicxml(bekern, title) {
+        Ok((mscz, xml)) => {
+            let mscz_len = match u32::try_from(mscz.len()) {
+                Ok(n) => n,
+                Err(_) => return set_error("mscz output exceeds u32 length".to_string()),
+            };
+            let xml_bytes = xml.into_bytes();
+            let mut framed = Vec::with_capacity(4 + mscz.len() + xml_bytes.len());
+            framed.extend_from_slice(&mscz_len.to_le_bytes());
+            framed.extend_from_slice(&mscz);
+            framed.extend_from_slice(&xml_bytes);
+            set_result(framed)
+        }
+        Err(e) => set_error(e),
+    }
+}
+
+/// Lenient single-pass `bekern+` -> framed `(mscz_len_le_u32 || mscz_bytes || musicxml_utf8)`.
+/// Mirrors `assembly-serialize bekern2musicxml --lenient`.
+///
+/// # Safety
+/// Input pointers must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_lenient(
+    bekern_ptr: *const u8,
+    bekern_len: usize,
+    title_ptr: *const u8,
+    title_len: usize,
+) -> usize {
+    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+        Ok(s) => s,
+        Err(e) => return set_error(e),
+    };
+    let title = match read_utf8_arg(title_ptr, title_len) {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return set_error(e),
+    };
+    match compile_bekern_to_mscz_and_musicxml_lenient(bekern, title) {
         Ok((mscz, xml)) => {
             let mscz_len = match u32::try_from(mscz.len()) {
                 Ok(n) => n,
@@ -1159,5 +1229,19 @@ mod tests {
         assert!(bytes.len() > 100 && &bytes[0..2] == b"PK", "expected valid ZIP/.mscz");
         let issues = crate::validate_mscz(&bytes);
         assert!(issues.is_empty(), "unexpected mscz issues: {issues:?}");
+    }
+
+    #[test]
+    fn compile_bekern_lenient_recovers_orphan_accidental() {
+        // Strict compile rejects stray `a-1` before a note; lenient skips it cleanly.
+        let bekern = "clef-G-2 key+0 time-4-4 a-1 quarter C 4 half D 4 quarter E 4 bar-light-heavy";
+        assert!(
+            compile_bekern_to_mscz_and_musicxml(bekern, Some("Strict")).is_err(),
+            "strict compile should reject stray a-1"
+        );
+        let (mscz, xml) = compile_bekern_to_mscz_and_musicxml_lenient(bekern, Some("Lenient"))
+            .expect("lenient compile should succeed");
+        assert!(mscz.len() > 100 && &mscz[0..2] == b"PK");
+        assert!(xml.contains("<step>C</step>"));
     }
 }
