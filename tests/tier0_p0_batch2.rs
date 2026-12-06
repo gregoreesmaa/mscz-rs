@@ -157,3 +157,142 @@ fn rw15_rw20_nh_slash_canonical_and_volta3_normalized() {
     assert!(!toks.iter().any(|t| t == "volta-3"), "OOV volta-3 must never be emitted: {toks:?}");
     let _ = LossTable::default();
 }
+
+#[test]
+fn rw23_unstack_system0_double_and_triple_merged_systems_zero_false_positives() {
+    use mscz::decode::{decode_bekern, decode_bekern_lenient};
+
+    let q_hdr = "<schema:full> \
+        <part> <staff-def> clef-G-2 key+0 time-4-4 \
+        <part> <staff-def> clef-G-2 key+0 time-4-4 \
+        <part> <staff-def> clef-C-3 key+0 time-4-4 \
+        <part> <staff-def> clef-F-4 key+0 time-4-4";
+    let bar4 = "whole C 5 <staff> whole G 4 <staff> whole E 4 <staff> whole C 3 bar";
+    let bar8 = "whole C 5 <staff> whole G 4 <staff> whole E 4 <staff> whole C 3 \
+                <staff> whole D 5 <staff> whole A 4 <staff> whole F 4 <staff> whole D 3 bar";
+    let bar12 = "whole C 5 <staff> whole G 4 <staff> whole E 4 <staff> whole C 3 \
+                 <staff> whole D 5 <staff> whole A 4 <staff> whole F 4 <staff> whole D 3 \
+                 <staff> whole E 5 <staff> whole B 4 <staff> whole G 4 <staff> whole E 3 bar";
+
+    // 1. System 0 double-merged (2*K = 8 staves, NO <sys> at all) -> unstacks to 4 parts x 4 measures.
+    let sys0_2k = format!("{q_hdr} {bar8} {bar8}");
+    let (inp, _) = decode_bekern_lenient(&sys0_2k).expect("sys0 2*K lenient");
+    let (sc, _) = parse_score(&inp).expect("parse sys0 2*K");
+    let xml = to_musicxml(&sc, &mut LossTable::default());
+    assert_eq!(sc.parts.len(), 4, "sys0 2*K must unstack to 4 parts");
+    assert_eq!(xml.matches("<measure ").count(), 16, "sys0 2*K must yield 4x4=16 measures");
+    // Strict mode must not alter.
+    let (strict_sc, _) = parse_score(&decode_bekern(&sys0_2k).expect("strict")).expect("parse strict");
+    assert_eq!(strict_sc.parts.len(), 8);
+
+    // 2. System 0 triple-merged (3*K = 6 staves for 2-staff piano, NO <sys>) -> 1 grand-staff part x 6 measures.
+    let p_hdr = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 time-4-4";
+    let bar6 = "whole C 5 <staff> whole C 3 \
+                <staff> whole D 5 <staff> whole D 3 \
+                <staff> whole E 5 <staff> whole E 3 bar";
+    let sys0_3k = format!("{p_hdr} {bar6} {bar6}");
+    let (inp_p, _) = decode_bekern_lenient(&sys0_3k).expect("sys0 3*K lenient");
+    let (sc_p, _) = parse_score(&inp_p).expect("parse sys0 3*K");
+    let xml_p = to_musicxml(&sc_p, &mut LossTable::default());
+    assert_eq!(sc_p.parts.len(), 2, "piano sys0 3*K must unstack to 2 staves");
+    assert_eq!(xml_p.matches("<part id=").count(), 1, "grand-staff piano must emit 1 <part>");
+    assert_eq!(xml_p.matches("<measure ").count(), 6, "piano sys0 3*K must yield 6 measures");
+
+    // 3. Later system triple-merged (3*K = 12 staves) -> 4 parts x (2 + 6) = 32 measures.
+    let later_3k = format!("{q_hdr} {bar4} {bar4} <sys> {bar12} {bar12}");
+    let (inp_l3, _) = decode_bekern_lenient(&later_3k).expect("later 3*K lenient");
+    let (sc_l3, _) = parse_score(&inp_l3).expect("parse later 3*K");
+    let xml_l3 = to_musicxml(&sc_l3, &mut LossTable::default());
+    assert_eq!(sc_l3.parts.len(), 4, "later 3*K must unstack to 4 parts");
+    assert_eq!(xml_l3.matches("<measure ").count(), 32, "later 3*K must yield 4x8=32 measures");
+
+    // 4. Zero false positives: omitted-header non-multiple (2 header clefs, 3 staves/bar) stays 3 staves.
+    let non_mult = "clef-G-2 clef-F-4 key+0 time-4-4 \
+        whole C 5 <staff> whole G 4 <staff> whole C 3 bar \
+        whole D 5 <staff> whole A 4 <staff> whole D 3 bar";
+    let (inp_nm, _) = decode_bekern_lenient(non_mult).expect("non-multiple lenient");
+    let (sc_nm, _) = parse_score(&inp_nm).expect("parse non-multiple");
+    assert_eq!(sc_nm.parts.len(), 3, "non-multiple 3 staves with 2 header clefs must remain untouched");
+
+    // 5. Zero false positives: valid 4-part score stays 4 parts x 4 measures = 16.
+    let valid_4 = format!("{q_hdr} {bar4} {bar4} <sys> {bar4} {bar4}");
+    let (inp_v4, _) = decode_bekern_lenient(&valid_4).expect("valid 4-part");
+    let (sc_v4, _) = parse_score(&inp_v4).expect("parse valid 4-part");
+    let xml_v4 = to_musicxml(&sc_v4, &mut LossTable::default());
+    assert_eq!(sc_v4.parts.len(), 4);
+    assert_eq!(xml_v4.matches("<measure ").count(), 16);
+}
+
+#[test]
+fn rw23_parse_score_auto_voice_split_preserves_overlapping_notes() {
+    use mscz::{has_errors, validate_musicxml, NoteInput, ScoreInput};
+
+    // 1. Held whole note + 4 quarter notes in same voice 1 -> auto-split to voice 2, 0 dropped notes!
+    let input = ScoreInput {
+        notes: vec![
+            NoteInput::note("C4", 0.0, 4.0),
+            NoteInput::note("E4", 0.0, 1.0),
+            NoteInput::note("F4", 1.0, 1.0),
+            NoteInput::note("G4", 2.0, 1.0),
+            NoteInput::note("A4", 3.0, 1.0),
+        ],
+        ..Default::default()
+    };
+    let (score, mut losses) = parse_score(&input).expect("parse_score");
+    assert!(
+        !losses.entries.iter().any(|e| e.kind == "note-dropped-overlap"),
+        "pitched overlapping notes must not be dropped: {:?}",
+        losses.entries
+    );
+    assert_eq!(
+        losses.entries.iter().filter(|e| e.kind == "voice-auto-split").count(),
+        4,
+        "all 4 overlapping quarter notes should record voice-auto-split info"
+    );
+    assert_eq!(score.parts[0].voices, vec![1, 2], "sequential quarter notes should reuse one split voice");
+    let total_notes: usize = score.parts[0].groups.iter().map(|g| g.members.len()).sum();
+    assert_eq!(total_notes, 5, "all 5 notes must be preserved");
+    let xml = to_musicxml(&score, &mut losses);
+    let issues = validate_musicxml(&xml);
+    assert!(!has_errors(&issues), "MusicXML validation failed: {issues:?}");
+
+    // 2. Overlapping chord (E4+G4) interleaved between whole-note chord (C4+C5), with existing voice 2 (A3).
+    //    E4+G4 must land together as a chord in voice 3 (never colliding with declared voice 2),
+    //    and C4+C5 must remain a single whole-note chord in voice 1!
+    let mut n_v2 = NoteInput::note("A3", 0.0, 4.0);
+    n_v2.voice = 2;
+    let input2 = ScoreInput {
+        notes: vec![
+            NoteInput::note("C4", 0.0, 4.0),
+            NoteInput::note("E4", 0.0, 1.0),
+            NoteInput::note("G4", 0.0, 1.0),
+            NoteInput::note("C5", 0.0, 4.0),
+            n_v2,
+        ],
+        ..Default::default()
+    };
+    let (sc2, l2) = parse_score(&input2).expect("parse_score chord+v2");
+    assert!(!l2.entries.iter().any(|e| e.kind == "note-dropped-overlap"));
+    assert_eq!(sc2.parts[0].voices, vec![1, 2, 3]);
+    let v1_groups: Vec<_> = sc2.parts[0].groups.iter().filter(|g| g.voice == 1).collect();
+    let v2_groups: Vec<_> = sc2.parts[0].groups.iter().filter(|g| g.voice == 2).collect();
+    let v3_groups: Vec<_> = sc2.parts[0].groups.iter().filter(|g| g.voice == 3).collect();
+    assert_eq!(v1_groups.len(), 1);
+    assert_eq!(v1_groups[0].members.len(), 2, "C4+C5 must merge into voice-1 chord");
+    assert_eq!(v2_groups.len(), 1);
+    assert_eq!(v2_groups[0].members.len(), 1, "declared voice-2 A3 must remain isolated");
+    assert_eq!(v3_groups.len(), 1);
+    assert_eq!(v3_groups[0].members.len(), 2, "E4+G4 must merge into voice-3 chord");
+
+    // 3. Fully covered redundant rest still drops with note-dropped-overlap (no phantom rest voice).
+    let input3 = ScoreInput {
+        notes: vec![
+            NoteInput::note("C4", 0.0, 4.0),
+            NoteInput::rest(0.0, 1.0),
+        ],
+        ..Default::default()
+    };
+    let (sc3, l3) = parse_score(&input3).expect("parse_score covered rest");
+    assert_eq!(sc3.parts[0].voices, vec![1]);
+    assert!(l3.entries.iter().any(|e| e.kind == "note-dropped-overlap"));
+}

@@ -1233,13 +1233,16 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
             )
         });
 
-        // Group simultaneous same-voice notes into chords; clamp overlaps.
+        // Group simultaneous same-voice notes into chords; resolve overlaps.
         // Grace notes are zero-width: they never clamp, drop, or advance
         // the voice cursor, and chord-merge only with matching grace-ness
         // and grace_group (sequential grace notes carry distinct `Some(id)`
         // groups; legacy `None` merges by onset+duration as before).
         let mut groups: Vec<ChordGroup> = Vec::new();
         let mut cursor: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut max_voice: u32 = tick_notes.iter().map(|(_, n)| n.voice).max().unwrap_or(1);
+        let mut auto_split_voices: Vec<u32> = Vec::new();
+        const MAX_AUTO_SPLIT_VOICES: usize = 64;
         for (idx, mut n) in tick_notes {
             if n.grace {
                 let merge = match groups.last() {
@@ -1265,49 +1268,126 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
                 }
                 continue;
             }
-            // Chord check first: a note starting exactly with the previous
-            // group in the same voice extends the chord, it is not overlap.
+            // Chord check first: a note starting at the same onset and duration
+            // as an existing group in the same voice extends that chord, it is
+            // not an overlap. Scan backward across the current onset so an
+            // interleaved shorter auto-split note does not block chord merging.
             if !n.rest {
-                if let Some(g) = groups.last() {
-                    if !g.members[0].rest
-                        && !g.members[0].grace
-                        && g.voice == n.voice
-                        && g.start_ticks == n.start_ticks
-                        && g.dur_ticks == n.dur_ticks
-                    {
-                        groups.last_mut().unwrap().members.push(n.clone());
-                        continue;
-                    }
+                if let Some(g) = groups
+                    .iter_mut()
+                    .rev()
+                    .take_while(|g| g.start_ticks == n.start_ticks)
+                    .find(|g| {
+                        !g.members[0].rest
+                            && !g.members[0].grace
+                            && g.voice == n.voice
+                            && g.dur_ticks == n.dur_ticks
+                    })
+                {
+                    g.members.push(n);
+                    continue;
                 }
             }
             let cur = *cursor.get(&n.voice).unwrap_or(&0);
             if n.start_ticks < cur {
                 let shift = cur - n.start_ticks;
                 if n.dur_ticks <= shift {
+                    if !n.rest {
+                        let orig_voice = n.voice;
+                        // 1. Reuse an existing auto-split voice chord at the same onset+duration.
+                        if let Some(g) = groups
+                            .iter_mut()
+                            .rev()
+                            .take_while(|g| g.start_ticks == n.start_ticks)
+                            .find(|g| {
+                                !g.members[0].rest
+                                    && !g.members[0].grace
+                                    && auto_split_voices.contains(&g.voice)
+                                    && g.dur_ticks == n.dur_ticks
+                            })
+                        {
+                            n.voice = g.voice;
+                            losses.push(
+                                "info",
+                                "voice-auto-split",
+                                format!(
+                                    "note overlapping voice-{orig_voice} routed to voice-{}",
+                                    n.voice
+                                ),
+                                Some(pname.clone()),
+                                Some(idx),
+                            );
+                            g.members.push(n);
+                            continue;
+                        }
+                        // 2. Reuse the first auto-split voice whose cursor is free at `n.start_ticks`,
+                        //    or allocate a fresh voice ID above all declared voices.
+                        let free_voice = auto_split_voices
+                            .iter()
+                            .copied()
+                            .find(|&v| *cursor.get(&v).unwrap_or(&0) <= n.start_ticks)
+                            .or_else(|| {
+                                if auto_split_voices.len() < MAX_AUTO_SPLIT_VOICES
+                                    && max_voice < u32::MAX
+                                {
+                                    max_voice += 1;
+                                    auto_split_voices.push(max_voice);
+                                    Some(max_voice)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(target_v) = free_voice {
+                            n.voice = target_v;
+                            losses.push(
+                                "info",
+                                "voice-auto-split",
+                                format!(
+                                    "note overlapping voice-{orig_voice} routed to voice-{target_v}"
+                                ),
+                                Some(pname.clone()),
+                                Some(idx),
+                            );
+                        } else {
+                            losses.push(
+                                "loss",
+                                "note-dropped-overlap",
+                                format!(
+                                    "note fully covered by an earlier voice-{} note; dropped",
+                                    n.voice
+                                ),
+                                Some(pname.clone()),
+                                Some(idx),
+                            );
+                            continue;
+                        }
+                    } else {
+                        losses.push(
+                            "loss",
+                            "note-dropped-overlap",
+                            format!(
+                                "rest fully covered by an earlier voice-{} note; dropped",
+                                n.voice
+                            ),
+                            Some(pname.clone()),
+                            Some(idx),
+                        );
+                        continue;
+                    }
+                } else {
                     losses.push(
                         "loss",
-                        "note-dropped-overlap",
+                        "overlap-clamped",
                         format!(
-                            "note fully covered by an earlier voice-{} note; dropped",
+                            "onset moved +{shift} ticks to resolve voice-{} overlap",
                             n.voice
                         ),
                         Some(pname.clone()),
                         Some(idx),
                     );
-                    continue;
+                    n.start_ticks = cur;
+                    n.dur_ticks -= shift;
                 }
-                losses.push(
-                    "loss",
-                    "overlap-clamped",
-                    format!(
-                        "onset moved +{shift} ticks to resolve voice-{} overlap",
-                        n.voice
-                    ),
-                    Some(pname.clone()),
-                    Some(idx),
-                );
-                n.start_ticks = cur;
-                n.dur_ticks -= shift;
             }
             let end = n.start_ticks + n.dur_ticks;
             cursor.insert(n.voice, end);

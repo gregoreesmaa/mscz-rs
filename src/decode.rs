@@ -956,14 +956,23 @@ fn detect_isolated_overflow_modal_staves(
     None
 }
 
-/// Detect and unstack a missed-`<sys>` merged double system in lenient mode.
+/// Detect and unstack missed-`<sys>` merged double (`2*K`) or triple (`3*K`)
+/// systems in lenient mode.
 ///
 /// When a multi-staff score declares `K = hdr_staves >= 2` parts in its leading
-/// header (e.g., 4-part string quartet `G2, G2, C3, F4`), System 0 has `<= K`
-/// staves per bar, and a later system `s >= 1` stacks two `K`-staff systems
-/// vertically into the same bars (`>= 2` bars with `> K` staves, `max_staves >= K + 2`,
-/// and `max_staves <= 2 * K`), split each bar's `<staff>` chunks into `chunks[..K]`
-/// (top system) followed by `<sys>` and `chunks[K..]` (bottom system).
+/// header (e.g., 4-part string quartet `G2, G2, C3, F4`):
+/// - System 0 is accepted when either `sys0_max <= K` (normal), OR
+///   `sys0_max == m * K` (`m` in `{2, 3}`) with `>= 2` bars exceeding
+///   `(m - 1) * K` staves (exact multiple guard avoids false positives on
+///   omitted-header scores with non-multiple extra staves).
+/// - Any later system `s >= 1` is unstacked into:
+///   - `m = 3` layers when `>= 2` bars have `> 2 * K` staves and
+///     `2 * K + 2 <= max_st <= 3 * K`, or
+///   - `m = 2` layers when `>= 2` bars have `> K` staves and
+///     `K + 2 <= max_st <= 2 * K`.
+///
+/// Each stacked system is split by `<staff>` chunks into `K`-staff slices
+/// (`chunks[layer*K .. (layer+1)*K]`) separated by `<sys>`.
 ///
 /// Returns `None` when no system needs unstacking (zero allocation fast path).
 fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Option<Vec<&'a str>> {
@@ -1000,9 +1009,6 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
         }
     }
     systems.push(&active[sys_start..]);
-    if systems.len() < 2 {
-        return None;
-    }
 
     // Helper: split one system slice into bars `(staff_chunks, trailing_barline)`.
     let split_bars = |sys: &[&'a str]| -> Vec<(Vec<Vec<&'a str>>, Option<&'a str>)> {
@@ -1045,36 +1051,74 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
         bars
     };
 
-    // System 0 must stay within declared header staves (never touch omitted-header scores).
+    // System 0 must either stay within declared header staves OR be an exact
+    // 2*K / 3*K merged stack across >= 2 bars (never touch omitted-header
+    // scores with non-multiple extra staves or single-bar anomalies).
     let sys0_bars = split_bars(systems[0]);
     let sys0_max = sys0_bars.iter().map(|(st, _)| st.len()).max().unwrap_or(0);
-    if sys0_max == 0 || sys0_max > hdr_staves {
+    let sys0_layers: usize = if sys0_max == 0 {
         return None;
-    }
+    } else if sys0_max <= hdr_staves {
+        1
+    } else if sys0_max == 2 * hdr_staves {
+        let n_over = sys0_bars
+            .iter()
+            .filter(|(st, _)| st.len() > hdr_staves)
+            .count();
+        if n_over >= 2 {
+            2
+        } else {
+            return None;
+        }
+    } else if sys0_max == 3 * hdr_staves {
+        let n_over_2k = sys0_bars
+            .iter()
+            .filter(|(st, _)| st.len() > 2 * hdr_staves)
+            .count();
+        if n_over_2k >= 2 {
+            3
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
 
-    // Check if any later system `s >= 1` is a merged double system.
-    let mut parsed_systems: Vec<(Vec<(Vec<Vec<&'a str>>, Option<&'a str>)>, bool)> =
+    // Check System 0 and any later system `s >= 1` for merged double/triple stacks.
+    let mut parsed_systems: Vec<(Vec<(Vec<Vec<&'a str>>, Option<&'a str>)>, usize)> =
         Vec::with_capacity(systems.len());
-    parsed_systems.push((sys0_bars, false));
-    let mut any_unstacked = false;
+    let mut any_unstacked = sys0_layers > 1;
+    parsed_systems.push((sys0_bars, sys0_layers));
 
     for &sys in &systems[1..] {
         let bars = split_bars(sys);
         let max_st = bars.iter().map(|(st, _)| st.len()).max().unwrap_or(0);
-        let n_over = bars.iter().filter(|(st, _)| st.len() > hdr_staves).count();
-        let is_merged_double =
-            n_over >= 2 && max_st >= hdr_staves + 2 && max_st <= 2 * hdr_staves;
-        if is_merged_double {
+        let n_over_1k = bars.iter().filter(|(st, _)| st.len() > hdr_staves).count();
+        let n_over_2k = bars
+            .iter()
+            .filter(|(st, _)| st.len() > 2 * hdr_staves)
+            .count();
+        let layers = if n_over_2k >= 2
+            && max_st >= 2 * hdr_staves + 2
+            && max_st <= 3 * hdr_staves
+        {
+            3
+        } else if n_over_1k >= 2 && max_st >= hdr_staves + 2 && max_st <= 2 * hdr_staves {
+            2
+        } else {
+            1
+        };
+        if layers > 1 {
             any_unstacked = true;
         }
-        parsed_systems.push((bars, is_merged_double));
+        parsed_systems.push((bars, layers));
     }
 
     if !any_unstacked {
         return None;
     }
 
-    let mut out: Vec<&'a str> = Vec::with_capacity(body.len() + 8);
+    let mut out: Vec<&'a str> = Vec::with_capacity(body.len() + 16);
     let emit_bar = |dst: &mut Vec<&'a str>, chunks: &[Vec<&'a str>], bl: Option<&'a str>| {
         for (si, st) in chunks.iter().enumerate() {
             if si > 0 {
@@ -1087,25 +1131,29 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
         }
     };
 
-    for (sys_idx, (bars, do_split)) in parsed_systems.into_iter().enumerate() {
+    for (sys_idx, (bars, layers)) in parsed_systems.into_iter().enumerate() {
         if sys_idx > 0 {
             out.push("<sys>");
         }
-        if !do_split {
+        if layers <= 1 {
             for (staves, bl) in bars {
                 emit_bar(&mut out, &staves, bl);
             }
         } else {
-            // Top half: staves 0..hdr_staves
-            for (staves, bl) in &bars {
-                let top_end = staves.len().min(hdr_staves);
-                emit_bar(&mut out, &staves[..top_end], *bl);
-            }
-            // Bottom half: staves hdr_staves.. (inserted as next system)
-            out.push("<sys>");
-            for (staves, bl) in &bars {
-                if staves.len() > hdr_staves {
-                    emit_bar(&mut out, &staves[hdr_staves..], *bl);
+            for layer in 0..layers {
+                if layer > 0 {
+                    out.push("<sys>");
+                }
+                let start = layer * hdr_staves;
+                let end = (layer + 1) * hdr_staves;
+                for (staves, bl) in &bars {
+                    if layer == 0 {
+                        let top_end = staves.len().min(end);
+                        emit_bar(&mut out, &staves[..top_end], *bl);
+                    } else if staves.len() > start {
+                        let slice_end = staves.len().min(end);
+                        emit_bar(&mut out, &staves[start..slice_end], *bl);
+                    }
                 }
             }
         }
