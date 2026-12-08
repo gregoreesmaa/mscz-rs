@@ -3646,6 +3646,13 @@ fn parse_direction(s: &str) -> DirEv {
                 text_spans.push(("<tempo>".to_string(), format!("{bu}{dots}={pm}")));
             }
         }
+        for odb in blocks_inclusive(dt, "other-direction") {
+            if let Some(od) = tag_text(odb, "other-direction") {
+                if od.trim().eq_ignore_ascii_case("inst-change") {
+                    inst_change = Some("inst-change".to_string());
+                }
+            }
+        }
         for wb in blocks_inclusive(dt, "words") {
             if is_hidden_element(wb) {
                 continue;

@@ -2606,7 +2606,7 @@ fn write_midbar_attr_xml(out: &mut String, kind: &str, value: &str, staff_num: O
                         resolve_transpose_components(Some((dia, chr)), None)
                             .unwrap_or((0, 0, None, 0, 0));
                     out.push_str("      <attributes>\n");
-                    write_transpose_xml(out, rem_dia, rem_chr, oct);
+                    write_transpose_xml(out, rem_dia, rem_chr, oct, staff_num);
                     out.push_str("      </attributes>\n");
                 }
             }
@@ -2887,7 +2887,7 @@ fn format_tempo_bpm(bpm: f64) -> String {
     }
 }
 
-fn write_figured_bass_xml(out: &mut String, raw: &str) {
+fn write_figured_bass_xml(out: &mut String, raw: &str, staff_num: Option<u32>) {
     let mut figs: Vec<(Option<&'static str>, String, Option<&'static str>)> = Vec::new();
     for part in raw.split('/') {
         let trimmed = part.trim();
@@ -2941,6 +2941,9 @@ fn write_figured_bass_xml(out: &mut String, raw: &str) {
             let _ = write!(out, "<suffix>{sf}</suffix>");
         }
         out.push_str("</figure>");
+    }
+    if let Some(st) = staff_num.filter(|&s| s > 1) {
+        let _ = write!(out, "<staff>{st}</staff>");
     }
     out.push_str("</figured-bass>\n");
 }
@@ -3120,10 +3123,10 @@ fn write_timed_event_xml(
             out.push_str("</direction>\n");
         }
         "fb" => {
-            write_figured_bass_xml(out, &ev.value);
+            write_figured_bass_xml(out, &ev.value, staff_num);
         }
         "inst-change" => {
-            out.push_str("      <direction placement=\"above\"><direction-type><words print-object=\"no\">inst-change</words></direction-type>");
+            out.push_str("      <direction placement=\"above\"><direction-type><other-direction print-object=\"no\">inst-change</other-direction></direction-type>");
             if let Some(off) = offset_ticks.filter(|&o| o != 0) {
                 let _ = write!(out, "<offset>{off}</offset>");
             }
@@ -3446,11 +3449,24 @@ fn effective_part_transpose(pf: &FullPartExt) -> Option<(i32, i32, Option<i32>, 
     resolve_transpose_components(pf.transpose, pf.transpose_octave)
 }
 
-fn write_transpose_xml(out: &mut String, dia: i32, chr: i32, oct: Option<i32>) {
-    let _ = write!(
-        out,
-        "        <transpose><diatonic>{dia}</diatonic><chromatic>{chr}</chromatic>"
-    );
+fn write_transpose_xml(
+    out: &mut String,
+    dia: i32,
+    chr: i32,
+    oct: Option<i32>,
+    staff_num: Option<u32>,
+) {
+    if let Some(st) = staff_num {
+        let _ = write!(
+            out,
+            "        <transpose number=\"{st}\"><diatonic>{dia}</diatonic><chromatic>{chr}</chromatic>"
+        );
+    } else {
+        let _ = write!(
+            out,
+            "        <transpose><diatonic>{dia}</diatonic><chromatic>{chr}</chromatic>"
+        );
+    }
     if let Some(o) = oct.filter(|&o| o != 0) {
         let _ = write!(out, "<octave-change>{o}</octave-change>");
     }
@@ -3640,7 +3656,7 @@ pub fn to_musicxml_version(
                         );
                     }
                     if let Some((dia, chr, oct, _, _)) = effective_part_transpose(pf) {
-                        write_transpose_xml(&mut out, dia, chr, oct);
+                        write_transpose_xml(&mut out, dia, chr, oct, None);
                     }
                 }
                 if let Some(mf) = m_full {
@@ -3715,7 +3731,7 @@ pub fn to_musicxml_version(
                         active_clef_sign = new_sign;
                     }
                     if let Some((dia, chr, oct, _, _)) = mid_transpose {
-                        write_transpose_xml(&mut out, dia, chr, oct);
+                        write_transpose_xml(&mut out, dia, chr, oct, None);
                     }
                     if stop_mrep {
                         out.push_str("        <measure-style><measure-repeat type=\"stop\"/></measure-style>\n");
@@ -3740,7 +3756,7 @@ pub fn to_musicxml_version(
             }
             if let Some(mf) = m_full {
                 if mf.inst_change {
-                    out.push_str("      <direction placement=\"above\"><direction-type><words print-object=\"no\">inst-change</words></direction-type></direction>\n");
+                    out.push_str("      <direction placement=\"above\"><direction-type><other-direction print-object=\"no\">inst-change</other-direction></direction-type></direction>\n");
                 }
                 for nav in &mf.navigation {
                     match nav.as_str() {
@@ -4014,7 +4030,7 @@ pub fn to_musicxml_version(
                     .and_then(effective_part_transpose)
                     .or_else(|| part_lo.full.as_deref().and_then(effective_part_transpose))
                 {
-                    write_transpose_xml(&mut out, dia, chr, oct);
+                    write_transpose_xml(&mut out, dia, chr, oct, None);
                 }
                 if let Some(mf) = m_full {
                     if let Some(mr) = mf.multirest {
@@ -4092,7 +4108,7 @@ pub fn to_musicxml_version(
                         active_clef_lo = new_sign;
                     }
                     if let Some((dia, chr, oct, _, _)) = mid_transpose {
-                        write_transpose_xml(&mut out, dia, chr, oct);
+                        write_transpose_xml(&mut out, dia, chr, oct, None);
                     }
                     if stop_mrep {
                         out.push_str("        <measure-style><measure-repeat type=\"stop\"/></measure-style>\n");
@@ -4117,7 +4133,7 @@ pub fn to_musicxml_version(
             }
             if let Some(mf) = m_full {
                 if mf.inst_change {
-                    out.push_str("      <direction placement=\"above\"><direction-type><words print-object=\"no\">inst-change</words></direction-type></direction>\n");
+                    out.push_str("      <direction placement=\"above\"><direction-type><other-direction print-object=\"no\">inst-change</other-direction></direction-type></direction>\n");
                 }
                 for nav in &mf.navigation {
                     match nav.as_str() {
@@ -8031,8 +8047,9 @@ mod tests {
         assert!(xml.contains("<words>tre corde</words>"));
         assert!(!xml.contains("type=\"sostenuto\""));
 
-        // 4. <inst-change> has print-object="no".
-        assert!(xml.contains("<words print-object=\"no\">inst-change</words>"));
+        // 4. <inst-change> uses <other-direction print-object="no"> (never pollutes <words>).
+        assert!(xml.contains("<other-direction print-object=\"no\">inst-change</other-direction>"));
+        assert!(!xml.contains("<words print-object=\"no\">inst-change</words>"));
 
         // 5. Harmonies: N.C. + base quality prefixes (not "other").
         assert!(xml.contains("<harmony><root><root-step text=\"\">C</root-step></root><kind text=\"N.C.\">none</kind></harmony>"));
@@ -8472,5 +8489,171 @@ mod tests {
         assert!(xml.contains("<kind>major-seventh</kind>") || xml.contains("major-seventh"), "missing major-seventh kind:\n{xml}");
         let issues = validate_musicxml(&xml);
         assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+    }
+
+    #[test]
+    fn inst_change_uses_other_direction_and_roundtrips_without_words_pollution() {
+        let input = ScoreInput {
+            title: Some("InstChange OtherDirection".to_string()),
+            divisions: 4,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            key_fifths: 0,
+            notes: vec![
+                NoteInput {
+                    pitch: Some("C4".to_string()),
+                    onset: 0.0,
+                    dur: 2.0,
+                    voice: 1,
+                    ..Default::default()
+                },
+                NoteInput {
+                    pitch: Some("D4".to_string()),
+                    onset: 2.0,
+                    dur: 2.0,
+                    voice: 1,
+                    ..Default::default()
+                },
+                NoteInput {
+                    pitch: Some("E4".to_string()),
+                    onset: 4.0,
+                    dur: 4.0,
+                    voice: 1,
+                    ..Default::default()
+                },
+            ],
+            measure_attrs: vec![
+                MeasureAttr {
+                    measure: 1,
+                    timed_events: vec![TimedEvent {
+                        onset_beats: 2.0,
+                        kind: "inst-change".to_string(),
+                        value: "inst-change".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                MeasureAttr {
+                    measure: 2,
+                    full: Some(Box::new(FullMeasureExt {
+                        inst_change: true,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (score, _) = parse_score(&input).expect("parse inst-change score");
+        let mut losses = LossTable::default();
+        let xml = to_musicxml(&score, &mut losses);
+        assert_eq!(
+            xml.matches("<other-direction print-object=\"no\">inst-change</other-direction>")
+                .count(),
+            2,
+            "expected both timed and bar-head inst-change as <other-direction>:\n{xml}"
+        );
+        assert!(
+            !xml.contains("<words"),
+            "inst-change must never emit <words>:\n{xml}"
+        );
+
+        #[cfg(feature = "bekern")]
+        {
+            let events = crate::musicxml_import::bekern_events(&xml).expect("import inst-change xml");
+            let headers = crate::musicxml_import::staff_headers(&xml).expect("headers");
+            let (toks, _) = crate::bekern::to_bekern_full(&events, &headers).expect("bekern");
+            assert_eq!(
+                toks.iter().filter(|t| t.as_str() == "<inst-change>").count(),
+                2,
+                "expected 2 round-tripped <inst-change> tokens: {toks:?}"
+            );
+            assert!(
+                !toks.iter().any(|t| t.as_str() == "<dir>"),
+                "inst-change must not round-trip as <dir>: {toks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multistaff_midbar_transpose_and_figured_bass_preserve_staff_scoping() {
+        let input = ScoreInput {
+            title: Some("Multi-Staff Scoping".to_string()),
+            divisions: 4,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            key_fifths: 0,
+            parts: vec![
+                PartInput {
+                    name: "Piano".to_string(),
+                    clef_sign: Some('G'),
+                    clef_line: Some(2),
+                    notes: vec![
+                        NoteInput::note("C5", 0.0, 2.0),
+                        NoteInput::note("D5", 2.0, 2.0),
+                    ],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        timed_events: vec![TimedEvent {
+                            onset_beats: 0.0,
+                            kind: "fb".to_string(),
+                            value: "6/4".to_string(),
+                        }],
+                        ..Default::default()
+                    }],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Piano".to_string(),
+                    clef_sign: Some('F'),
+                    clef_line: Some(4),
+                    notes: vec![
+                        NoteInput::note("C3", 0.0, 2.0),
+                        NoteInput::note("G2", 2.0, 2.0),
+                    ],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        timed_events: vec![
+                            TimedEvent {
+                                onset_beats: 0.0,
+                                kind: "fb".to_string(),
+                                value: "#6/4".to_string(),
+                            },
+                            TimedEvent {
+                                onset_beats: 2.0,
+                                kind: "transpose".to_string(),
+                                value: "-1:-2".to_string(),
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (score, _) = parse_score(&input).expect("parse grand staff");
+        let mut losses = LossTable::default();
+        let xml = to_musicxml(&score, &mut losses);
+
+        // Staff-2 mid-bar transpose carries number="2".
+        assert!(
+            xml.contains("<transpose number=\"2\"><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose>"),
+            "missing staff-scoped mid-bar <transpose number=\"2\">:\n{xml}"
+        );
+        // Staff-1 figured-bass omits <staff>; Staff-2 figured-bass emits <staff>2</staff>.
+        assert!(
+            xml.contains("<figured-bass><figure><figure-number>6</figure-number></figure><figure><figure-number>4</figure-number></figure></figured-bass>"),
+            "staff-1 figured-bass should omit <staff>:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><prefix>sharp</prefix><figure-number>6</figure-number></figure><figure><figure-number>4</figure-number></figure><staff>2</staff></figured-bass>"),
+            "staff-2 figured-bass missing <staff>2</staff>:\n{xml}"
+        );
     }
 }

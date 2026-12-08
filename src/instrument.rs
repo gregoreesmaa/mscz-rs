@@ -1003,6 +1003,17 @@ pub static INSTRUMENT_REGISTRY: &[InstrumentSpec] = &[
         is_c_reference: true,
         aliases: &["baritone voice", "bariton", "baryton"],
     },
+    InstrumentSpec {
+        id: "bass-voice",
+        canonical_name: "Bass",
+        short_name: "B.",
+        musicxml_sound: "voice.bass",
+        midi_program: 53,
+        transpose: TransposeSpec::CONCERT,
+        is_unpitched: false,
+        is_c_reference: true,
+        aliases: &["bass voice", "vocal bass", "bass-baritone", "bass baritone"],
+    },
 ];
 
 /// Non-instrument score header phrases that should never match an instrument.
@@ -1357,11 +1368,30 @@ pub fn apply_part_names(score: &mut ScoreInput, csv_names: &str) {
 pub fn resolve_score_instruments(score: &mut ScoreInput, page_hints: &[&str]) -> ResolveSummary {
     let score_concert_override = page_hints.iter().any(|h| is_concert_pitch_hint(h));
 
-    let matched: Vec<Option<&'static InstrumentSpec>> = score
+    let mut matched: Vec<Option<&'static InstrumentSpec>> = score
         .parts
         .iter()
         .map(|p| match_instrument(&p.name))
         .collect();
+
+    // Disambiguate bare "bass" -> vocal `voice.bass` (CONCERT, zero transpose)
+    // ONLY when sibling parts in the score include vocal parts
+    // (soprano, alto, tenor, voice, choir, chorus).
+    if let Some(bass_voice_spec) = INSTRUMENT_REGISTRY
+        .iter()
+        .find(|s| s.musicxml_sound == "voice.bass")
+    {
+        for idx in 0..score.parts.len() {
+            if normalize_label(&score.parts[idx].name) == "bass" {
+                let has_vocal_sibling = matched.iter().enumerate().any(|(j, spec)| {
+                    j != idx && spec.is_some_and(|s| s.musicxml_sound.starts_with("voice."))
+                });
+                if has_vocal_sibling {
+                    matched[idx] = Some(bass_voice_spec);
+                }
+            }
+        }
+    }
 
     let part_keys: Vec<i32> = score
         .parts
@@ -1888,5 +1918,81 @@ mod tests {
         assert!(rt_mscx.contains("<transposeChromatic>-14</transposeChromatic>"));
         assert!(rt_mscx.contains("<transposeDiatonic>-12</transposeDiatonic>"));
         assert!(rt_mscx.contains("<transposeChromatic>-21</transposeChromatic>"));
+    }
+
+    #[test]
+    fn vocal_bass_disambiguation_only_with_vocal_siblings() {
+        // 1. SATB choir: bare "Bass" -> vocal `voice.bass` (CONCERT, zero transpose).
+        let mut satb = ScoreInput {
+            title: Some("SATB".into()),
+            parts: vec![
+                dummy_part("Soprano", Some(0)),
+                dummy_part("Alto", Some(0)),
+                dummy_part("Tenor", Some(0)),
+                dummy_part("Bass", Some(0)),
+            ],
+            ..Default::default()
+        };
+        let summary = resolve_score_instruments(&mut satb, &[]);
+        assert_eq!(summary.matched_parts, 4);
+        let bass_ext = satb.parts[3].full.as_deref().unwrap();
+        assert_eq!(bass_ext.instrument_sound.as_deref(), Some("voice.bass"));
+        assert_eq!(bass_ext.midi_program, Some(53));
+        assert_eq!(bass_ext.transpose, None);
+        assert_eq!(bass_ext.transpose_octave, None);
+
+        // 2. Band with saxophones + bare "Bass": "Alto Sax" / "Tenor Sax" are NOT vocal siblings,
+        //    so "Bass" stays electric bass (`pluck.bass.electric`, -1 octave).
+        let mut band = ScoreInput {
+            title: Some("Jazz Band".into()),
+            parts: vec![
+                dummy_part("Piano", Some(0)),
+                dummy_part("Alto Sax", Some(3)),
+                dummy_part("Tenor Sax", Some(2)),
+                dummy_part("Bass", Some(0)),
+            ],
+            ..Default::default()
+        };
+        resolve_score_instruments(&mut band, &[]);
+        let band_bass = band.parts[3].full.as_deref().unwrap();
+        assert_eq!(band_bass.instrument_sound.as_deref(), Some("pluck.bass.electric"));
+        assert_eq!(band_bass.transpose_octave, Some(-1));
+
+        // 3. Choir + explicit "Bass Guitar" + "Contrabass": explicit names stay instrumental.
+        let mut choir_band = ScoreInput {
+            title: Some("Choir + Rhythm".into()),
+            parts: vec![
+                dummy_part("Choir", Some(0)),
+                dummy_part("Bass Guitar", Some(0)),
+                dummy_part("Contrabass", Some(0)),
+                dummy_part("Glockenspiel", Some(0)),
+            ],
+            ..Default::default()
+        };
+        resolve_score_instruments(&mut choir_band, &[]);
+        assert_eq!(
+            choir_band.parts[1].full.as_deref().unwrap().instrument_sound.as_deref(),
+            Some("pluck.bass.electric")
+        );
+        assert_eq!(choir_band.parts[1].full.as_deref().unwrap().transpose_octave, Some(-1));
+        assert_eq!(
+            choir_band.parts[2].full.as_deref().unwrap().instrument_sound.as_deref(),
+            Some("strings.contrabass")
+        );
+        assert_eq!(choir_band.parts[2].full.as_deref().unwrap().transpose_octave, Some(-1));
+        assert_eq!(choir_band.parts[3].full.as_deref().unwrap().transpose_octave, Some(2));
+
+        // 4. Solo bare "Bass" (no vocal siblings): stays electric bass (-1 octave).
+        let mut solo_bass = ScoreInput {
+            title: Some("Solo Bass".into()),
+            parts: vec![dummy_part("Bass", Some(0))],
+            ..Default::default()
+        };
+        resolve_score_instruments(&mut solo_bass, &[]);
+        assert_eq!(
+            solo_bass.parts[0].full.as_deref().unwrap().instrument_sound.as_deref(),
+            Some("pluck.bass.electric")
+        );
+        assert_eq!(solo_bass.parts[0].full.as_deref().unwrap().transpose_octave, Some(-1));
     }
 }
