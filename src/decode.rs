@@ -893,6 +893,18 @@ fn detect_isolated_overflow_modal_staves(
         .collect();
     let n_pop = pop_counts.len();
     if n_pop < 4 {
+        // Fast path 3: short stream (1–3 bars) with a single extreme runaway
+        // `<staff>` spike above declared header clefs (e.g., 1 header clef and
+        // 1 bar with 25 undeclared `<staff>` blocks -> fold back to header).
+        if leading_clefs_len >= 1
+            && raw_max_staves >= 8
+            && raw_max_staves > leading_clefs_len.saturating_mul(3)
+        {
+            let over_bars = pop_counts.iter().filter(|&&c| c > leading_clefs_len).count();
+            if over_bars == 1 {
+                return Some(leading_clefs_len);
+            }
+        }
         return None;
     }
 
@@ -931,9 +943,10 @@ fn detect_isolated_overflow_modal_staves(
     }
 
     // Fast path 2: isolated multi-staff overflow above declared header clefs
-    // (e.g., 7 header clefs with [7, 7, 7, 7, 11, 6, 6] where one isolated bar
-    // overflows past `leading_clefs_len` while >= 65% of bars stay within header).
-    if leading_clefs_len >= 2 && raw_max_staves > leading_clefs_len {
+    // (e.g., 7 header clefs with [7, 7, 7, 7, 11, 6, 6], or 1 header clef with
+    // [1, 1, 1, 25, 1], where an isolated bar overflows past `leading_clefs_len`
+    // while >= 65% of bars stay within header).
+    if leading_clefs_len >= 1 && raw_max_staves > leading_clefs_len {
         let within_hdr = pop_counts.iter().filter(|&&c| c <= leading_clefs_len).count();
         if within_hdr * 100 >= n_pop * 65 {
             let mut has_overflow = false;
@@ -7557,6 +7570,48 @@ mod tests {
             dec.parts.len(),
             7,
             "isolated 11-staff overflow bar must fold to 7 header staves"
+        );
+    }
+
+    #[test]
+    fn runaway_undeclared_staff_blocks_in_single_measure_fold_to_header_staves() {
+        use super::decode_bekern_unmerged_lenient;
+
+        let mk_bar = |n: usize| -> String {
+            let mut s = String::from("voice-1 ");
+            for idx in 0..n {
+                if idx > 0 {
+                    s.push_str("<staff> ");
+                }
+                s.push_str("whole G 4 ");
+            }
+            s.push_str("bar ");
+            s
+        };
+
+        // 1. Single-staff stream (1 header clef) with [1, 1, 1, 25, 1] -> must fold to 1 part.
+        let stream_multi = format!(
+            "clef-G-2 key+0 time-4-4 {}{}{}",
+            mk_bar(1).repeat(3),
+            mk_bar(25),
+            mk_bar(1)
+        );
+        let (dec_multi, _w1) =
+            decode_bekern_unmerged_lenient(&stream_multi).expect("single-staff runaway decodes");
+        assert_eq!(
+            dec_multi.parts.len(),
+            1,
+            "single-staff stream with 25 runaway <staff> blocks must fold to 1 part"
+        );
+
+        // 2. Single-measure stream (1 header clef) with [25] -> must fold to 1 part.
+        let stream_one = format!("clef-G-2 key+0 time-4-4 {}", mk_bar(25));
+        let (dec_one, _w2) =
+            decode_bekern_unmerged_lenient(&stream_one).expect("1-bar runaway decodes");
+        assert_eq!(
+            dec_one.parts.len(),
+            1,
+            "single-measure stream with 25 runaway <staff> blocks must fold to 1 part"
         );
     }
 

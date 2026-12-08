@@ -1591,14 +1591,20 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             None
                         };
                         let xstaff_abs = if local != home_staff { Some(local) } else { None };
-                        if let Some(inst_id) = n.instrument_id.as_deref() {
-                            if let Some(prev_id) = cur_instrument.as_deref() {
-                                if prev_id != inst_id {
-                                    pend_inst_change = Some(inst_id.to_string());
+                        let is_unpitched = n.full.as_deref().is_some_and(|f| f.unpitched);
+                        let is_perc_clef = cur_clefs
+                            .get(&local)
+                            .is_some_and(|&(sign, _, _)| matches!(sign, 'p' | 'P' | 'X'));
+                        if !is_unpitched && !is_perc_clef {
+                            if let Some(inst_id) = n.instrument_id.as_deref() {
+                                if let Some(prev_id) = cur_instrument.as_deref() {
+                                    if prev_id != inst_id {
+                                        pend_inst_change = Some(inst_id.to_string());
+                                        cur_instrument = Some(inst_id.to_string());
+                                    }
+                                } else {
                                     cur_instrument = Some(inst_id.to_string());
                                 }
-                            } else {
-                                cur_instrument = Some(inst_id.to_string());
                             }
                         }
                         let mut full_ext = n.full;
@@ -4706,6 +4712,118 @@ mod tests {
         assert_eq!(events[0].pitch, Some(('F', 4, 0)));
         assert_eq!(events[1].pitch, Some(('G', 5, 0)));
         assert_eq!(events[2].pitch, Some(('E', 5, 0)));
+    }
+
+    #[test]
+    fn drumset_unpitched_percussion_suppresses_inst_change_while_pitched_preserves_it() {
+        let drum_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1">
+      <part-name>Drumset</part-name>
+      <score-instrument id="P1-I36"><instrument-name>Bass Drum</instrument-name></score-instrument>
+      <score-instrument id="P1-I38"><instrument-name>Acoustic Snare</instrument-name></score-instrument>
+      <score-instrument id="P1-I42"><instrument-name>Closed Hi-Hat</instrument-name></score-instrument>
+    </score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>percussion</sign><line>2</line></clef>
+      </attributes>
+      <note>
+        <unpitched><display-step>F</display-step><display-octave>4</display-octave></unpitched>
+        <duration>4</duration><instrument id="P1-I36"/><voice>1</voice><type>quarter</type>
+      </note>
+      <note>
+        <unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched>
+        <duration>4</duration><instrument id="P1-I38"/><voice>1</voice><type>quarter</type>
+      </note>
+      <note>
+        <unpitched><display-step>G</display-step><display-octave>5</display-octave></unpitched>
+        <duration>4</duration><instrument id="P1-I42"/><voice>1</voice><type>quarter</type>
+      </note>
+      <note>
+        <unpitched><display-step>F</display-step><display-octave>4</display-octave></unpitched>
+        <duration>4</duration><instrument id="P1-I36"/><voice>1</voice><type>quarter</type>
+      </note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let drum_events = bekern_events(drum_xml).unwrap();
+        assert!(
+            drum_events
+                .iter()
+                .all(|e| e.full.as_deref().and_then(|f| f.inst_change.as_deref()).is_none()),
+            "unpitched percussion drumkit instrument IDs must not emit inst_change"
+        );
+        #[cfg(feature = "bekern")]
+        {
+            let drum_headers = staff_headers(drum_xml).unwrap();
+            let (drum_toks, _) =
+                crate::bekern::to_bekern_full(&drum_events, &drum_headers).unwrap();
+            let inst_changes = drum_toks
+                .iter()
+                .filter(|t| t.as_str() == "<inst-change>")
+                .count();
+            assert_eq!(
+                inst_changes, 0,
+                "drumset MusicXML must emit 0 <inst-change> tokens, got {inst_changes}: {drum_toks:?}"
+            );
+        }
+
+        let pitched_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1">
+      <part-name>Flute / Piccolo</part-name>
+      <score-instrument id="P1-I1"><instrument-name>Flute</instrument-name></score-instrument>
+      <score-instrument id="P1-I2"><instrument-name>Piccolo</instrument-name></score-instrument>
+    </score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch>
+        <duration>8</duration><instrument id="P1-I1"/><voice>1</voice><type>half</type>
+      </note>
+      <note>
+        <pitch><step>G</step><octave>5</octave></pitch>
+        <duration>8</duration><instrument id="P1-I2"/><voice>1</voice><type>half</type>
+      </note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let pitched_events = bekern_events(pitched_xml).unwrap();
+        assert_eq!(
+            pitched_events
+                .iter()
+                .filter(|e| e.full.as_deref().and_then(|f| f.inst_change.as_deref()).is_some())
+                .count(),
+            1,
+            "pitched instrument change must still set inst_change"
+        );
+        #[cfg(feature = "bekern")]
+        {
+            let pitched_headers = staff_headers(pitched_xml).unwrap();
+            let (pitched_toks, _) =
+                crate::bekern::to_bekern_full(&pitched_events, &pitched_headers).unwrap();
+            let inst_changes = pitched_toks
+                .iter()
+                .filter(|t| t.as_str() == "<inst-change>")
+                .count();
+            assert_eq!(
+                inst_changes, 1,
+                "pitched instrument switch must still emit 1 <inst-change> token: {pitched_toks:?}"
+            );
+        }
     }
 
     #[test]
