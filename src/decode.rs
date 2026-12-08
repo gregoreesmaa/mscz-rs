@@ -969,6 +969,70 @@ fn detect_isolated_overflow_modal_staves(
     None
 }
 
+/// Detect contiguous multi-bar runaway `<staff>` overflow above declared
+/// header clefs in lenient mode (e.g., `[7,7,7,7,7,7,7, 24,24,24]` or
+/// `[4,4,4,4,4,4, 12,18,25,25]`, where autoregressive `<staff>` chatter in a
+/// late system inflates the score to 15–25 mostly-empty phantom parts).
+///
+/// Returns `Some(leading_clefs_len)` when:
+/// - `leading_clefs_len >= 2` and no later `<sys>` header declares more staves
+///   (`max_header_staves <= leading_clefs_len`, protecting cutaway scores where
+///   System 1 has fewer staves than System 2),
+/// - `raw_max_staves > leading_clefs_len` and is a runaway spike
+///   (`raw_max_staves >= leading_clefs_len * 2` or `raw_max_staves >= 15`),
+/// - There are `>= 4` populated measures and `>= 40%` stay within
+///   `leading_clefs_len` (or `>= 30%` with `>= 3` bars within header when
+///   extreme runaway `raw_max_staves >= 15 && raw_max_staves >= 3 * leading_clefs_len`),
+/// - Overflow staves (`idx >= leading_clefs_len`) are sparse/phantom: average
+///   pitched notes per `(overflow_staff x populated_measure)` is `<= 2.5`.
+fn detect_contiguous_runaway_overflow_staves(
+    measure_staff_counts: &[usize],
+    populated: &[bool],
+    leading_clefs_len: usize,
+    max_header_staves: usize,
+    raw_max_staves: usize,
+    overflow_pitched_notes: usize,
+) -> Option<usize> {
+    if leading_clefs_len < 2
+        || max_header_staves > leading_clefs_len
+        || raw_max_staves <= leading_clefs_len
+    {
+        return None;
+    }
+    let is_runaway =
+        raw_max_staves >= leading_clefs_len.saturating_mul(2) || raw_max_staves >= 15;
+    if !is_runaway {
+        return None;
+    }
+    let pop_counts: Vec<usize> = measure_staff_counts
+        .iter()
+        .zip(populated.iter())
+        .filter_map(|(&cnt, &is_pop)| is_pop.then_some(cnt))
+        .collect();
+    let n_pop = pop_counts.len();
+    if n_pop < 4 {
+        return None;
+    }
+    let within_hdr = pop_counts.iter().filter(|&&c| c <= leading_clefs_len).count();
+    let extreme_runaway =
+        raw_max_staves >= 15 && raw_max_staves >= leading_clefs_len.saturating_mul(3);
+    let enough_within_hdr = within_hdr * 100 >= n_pop * 40
+        || (extreme_runaway && within_hdr >= 3 && within_hdr * 100 >= n_pop * 30);
+    if !enough_within_hdr {
+        return None;
+    }
+    let n_overflow_staves = raw_max_staves - leading_clefs_len;
+    let overflow_staff_bars = n_overflow_staves.saturating_mul(n_pop);
+    if overflow_staff_bars == 0 {
+        return None;
+    }
+    // Average pitched notes per (overflow staff x populated bar) <= 2.5.
+    if overflow_pitched_notes.saturating_mul(2) <= overflow_staff_bars.saturating_mul(5) {
+        return Some(leading_clefs_len);
+    }
+    None
+}
+
 /// Detect and unstack missed-`<sys>` merged double (`2*K`) or triple (`3*K`)
 /// systems in lenient mode.
 ///
@@ -1702,6 +1766,7 @@ fn decode_inner(
     };
 
     let mut tagged_notes: Vec<(u32, usize, usize, NoteInput)> = Vec::new();
+    let mut max_header_staves: usize = leading_clefs.len();
     let mut measure_attrs: Vec<MeasureAttr> = Vec::new();
     let mut seg_clefs: Vec<(u32, Option<usize>, usize, char, u32, Option<i32>)> = Vec::new();
     let mut seg_keys: Vec<(u32, Option<usize>, usize, i32)> = Vec::new();
@@ -2794,6 +2859,7 @@ fn decode_inner(
             if parsed_groups.len() >= 2
                 && (parsed_groups.len() <= n_staves || stream_has_explicit_staff)
             {
+                max_header_staves = max_header_staves.max(parsed_groups.len());
                 let mut run_keys: Vec<(usize, i32)> = Vec::new();
                 let mut run_time: Option<TimeSig> = None;
                 for (staff_slot, (clef_tok, key_tok, time_tok, tr_tok)) in
@@ -4153,7 +4219,29 @@ fn decode_inner(
             &populated,
             leading_clefs.len(),
             raw_max_staves,
-        );
+        )
+        .or_else(|| {
+            if !lenient || leading_clefs.len() < 2 {
+                return None;
+            }
+            let hdr_k = leading_clefs.len();
+            let overflow_pitched_notes = tagged_notes
+                .iter()
+                .filter(|&&(m, st_idx, _, ref n)| {
+                    !n.rest
+                        && st_idx >= hdr_k
+                        && populated.get(m as usize).copied().unwrap_or(false)
+                })
+                .count();
+            detect_contiguous_runaway_overflow_staves(
+                &measure_staff_counts,
+                &populated,
+                hdr_k,
+                max_header_staves,
+                raw_max_staves,
+                overflow_pitched_notes,
+            )
+        });
         if let Some(modal_m) = overflow_modal {
             let target_st = modal_m - 1;
             let mut target_max_voice: std::collections::HashMap<u32, u32> =
@@ -8556,5 +8644,68 @@ mod tests {
         let xml = crate::to_musicxml(&score, &mut crate::LossTable::default());
         assert_eq!(score.parts.len(), 4);
         assert_eq!(xml.matches("<measure ").count(), 16);
+    }
+
+    #[test]
+    fn contiguous_runaway_overflow_folds_to_header_staves_and_preserves_cutaway() {
+        use super::decode_bekern_unmerged_lenient;
+
+        let mk_bar = |n: usize| -> String {
+            let mut s = String::from("voice-1 ");
+            for idx in 0..n {
+                if idx > 0 {
+                    s.push_str("<staff> ");
+                }
+                s.push_str("whole G 4 ");
+            }
+            s.push_str("bar ");
+            s
+        };
+
+        // 1. Contiguous 3-bar runaway overflow: [7,7,7,7,7,7,7, 24,24,24] -> folds to 7 parts.
+        let hdr7 = "clef-G-2 key+1 time-4-4 ".repeat(7);
+        let stream7 = format!("{hdr7}{}{}", mk_bar(7).repeat(7), mk_bar(24).repeat(3));
+        let (dec7, _w7) =
+            decode_bekern_unmerged_lenient(&stream7).expect("contiguous 24-staff overflow decodes");
+        assert_eq!(
+            dec7.parts.len(),
+            7,
+            "contiguous [7x7, 24x3] runaway overflow must fold back to 7 header parts"
+        );
+
+        // 2. Contiguous escalating runaway overflow: [4,4,4,4,4,4, 12,18,25,25] -> folds to 4 parts.
+        let hdr4 = "clef-G-2 key+0 time-4-4 ".repeat(4);
+        let stream4 = format!(
+            "{hdr4}{}{}{}{}{}",
+            mk_bar(4).repeat(6),
+            mk_bar(12),
+            mk_bar(18),
+            mk_bar(25),
+            mk_bar(25)
+        );
+        let (dec4, _w4) = decode_bekern_unmerged_lenient(&stream4)
+            .expect("contiguous [4x6, 12,18,25,25] overflow decodes");
+        assert_eq!(
+            dec4.parts.len(),
+            4,
+            "contiguous [4x6, 12,18,25,25] runaway overflow must fold back to 4 header parts"
+        );
+
+        // 3. Legitimate cutaway score where System 1 declares 3 staves and System 2
+        // declares 7 header clefs (max_header_staves = 7 > leading_clefs_len = 3):
+        // must NOT fold back to 3 parts.
+        let hdr3 = "clef-G-2 key+0 time-4-4 ".repeat(3);
+        let cutaway_growing = format!(
+            "{hdr3}{} <sys> {hdr7}{}",
+            mk_bar(3).repeat(4),
+            mk_bar(7).repeat(4)
+        );
+        let (dec_cut, _w_cut) = decode_bekern_unmerged_lenient(&cutaway_growing)
+            .expect("growing cutaway score decodes");
+        assert_eq!(
+            dec_cut.parts.len(),
+            7,
+            "legitimate cutaway score with 7-clef System 2 header must keep all 7 parts"
+        );
     }
 }
