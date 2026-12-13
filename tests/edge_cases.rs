@@ -1211,3 +1211,227 @@ fn alternating_dual_meter_and_cross_page_partial_bar_at_remap() {
     let (sc, _) = mscz::parse_score(&dec).unwrap();
     assert_eq!(sc.measure_count(), 2);
 }
+
+#[cfg(feature = "bekern")]
+#[test]
+fn lenient_mode_uses_nominal_rest_padding_and_voice_wrap_while_opt_in_preserves_errata() {
+    // Underfill (3.5 beats in 4/4) with sibling bar-rest:
+    // default lenient must NOT emit printed_meter_mismatch or poison sibling with <forward>.
+    let underfill = "<schema:full> clef-G-2 time-4-4 clef-F-4 time-4-4 half C 4 dot eighth D 4 <staff> bar-rest bar whole C 4 <staff> bar-rest bar";
+    let (len_in, _) = mscz::decode::decode_bekern_unmerged_lenient(underfill).unwrap();
+    let (len_score, _) = mscz::parse_score(&len_in).unwrap();
+    let len_wins = len_score.measure_windows();
+    assert_eq!(len_wins.len(), 2);
+    assert!(((len_wins[0].1 - len_wins[0].0) as f64 / len_score.divisions as f64 - 4.0).abs() < 1e-6);
+    let mut losses = mscz::LossTable::default();
+    let len_xml = mscz::to_musicxml(&len_score, &mut losses);
+    assert!(
+        !len_xml.contains("printed_meter_mismatch"),
+        "default lenient decode must not emit printed_meter_mismatch: {len_xml}"
+    );
+    assert!(
+        !len_xml.contains("<forward>"),
+        "default lenient decode must not poison sibling staves with <forward>: {len_xml}"
+    );
+    assert!(!mscz::has_errors(&mscz::validate_musicxml(&len_xml)));
+
+    // Opt-in preserve_errata=true in lenient mode preserves literal errata isolation.
+    let (err_in, _) = mscz::decode::decode_bekern_with_errata(underfill, false, true, true).unwrap();
+    let (err_score, _) = mscz::parse_score(&err_in).unwrap();
+    let err_wins = err_score.measure_windows();
+    assert!(((err_wins[0].1 - err_wins[0].0) as f64 / err_score.divisions as f64 - 3.5).abs() < 1e-6);
+    let mut err_losses = mscz::LossTable::default();
+    let err_xml = mscz::to_musicxml(&err_score, &mut err_losses);
+    assert!(err_xml.contains("printed_meter_mismatch"));
+    assert!(!mscz::has_errors(&mscz::validate_musicxml(&err_xml)));
+
+    // Overfill (5.0 beats in 4/4) in default lenient mode wraps onto a fresh voice at beat 0
+    // and keeps nominal 4.0-beat measure windows without printed_meter_mismatch.
+    let overfill = "<schema:full> clef-G-2 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 quarter G 4 bar whole A 4 bar";
+    let (ov_in, _) = mscz::decode::decode_bekern_unmerged_lenient(overfill).unwrap();
+    let (ov_score, _) = mscz::parse_score(&ov_in).unwrap();
+    let ov_wins = ov_score.measure_windows();
+    assert_eq!(ov_wins.len(), 2);
+    assert!(((ov_wins[0].1 - ov_wins[0].0) as f64 / ov_score.divisions as f64 - 4.0).abs() < 1e-6);
+    let mut ov_losses = mscz::LossTable::default();
+    let ov_xml = mscz::to_musicxml(&ov_score, &mut ov_losses);
+    assert!(!ov_xml.contains("printed_meter_mismatch"));
+    assert!(!mscz::has_errors(&mscz::validate_musicxml(&ov_xml)));
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn split_repeat_half_bar_syncs_bar_start_and_measure_windows_without_wiped_notes_or_shift() {
+    // 4/4 score:
+    //   m1: 4.0 beats (C4)
+    //   m2 (split half 1): 3.5 beats (D4 + E4) followed by `bar-repeat-right`
+    //   m3 (split half 2): 0.5 beats (F4) followed by `bar`
+    //   m4: 4.0 beats (G4)
+    //   m5: 4.0 beats (A4)
+    let bekern = "<schema:full> clef-G-2 time-4-4 \
+        whole C 4 bar \
+        half D 4 dot eighth E 4 bar-repeat-right \
+        eighth F 4 bar \
+        whole G 4 bar \
+        whole A 4 bar";
+
+    for (label, input) in [
+        (
+            "lenient-default",
+            mscz::decode::decode_bekern_unmerged_lenient(bekern)
+                .unwrap()
+                .0,
+        ),
+        (
+            "lenient-preserve-errata",
+            mscz::decode::decode_bekern_with_errata(bekern, false, true, true)
+                .unwrap()
+                .0,
+        ),
+        (
+            "strict",
+            mscz::decode::decode_bekern_unmerged(bekern).unwrap(),
+        ),
+    ] {
+        let (score, _) = mscz::parse_score(&input).unwrap();
+        let wins = score.measure_windows();
+        assert_eq!(wins.len(), 5, "{label}: expected 5 measures, got {wins:?}");
+        let mut losses = mscz::LossTable::default();
+        let xml = mscz::to_musicxml(&score, &mut losses);
+        assert!(
+            !mscz::has_errors(&mscz::validate_musicxml(&xml)),
+            "{label}: validation failed: {:?}",
+            mscz::validate_musicxml(&xml)
+        );
+        // Half 2's F4 must NOT be wiped into a measure rest, and m4/m5 must keep G4/A4!
+        let measures: Vec<&str> = xml.split("<measure ").skip(1).collect();
+        assert_eq!(measures.len(), 5, "{label}: expected 5 XML measures");
+        assert!(measures[0].contains("<step>C</step>"), "{label}: m1 missing C4");
+        assert!(
+            measures[1].contains("<step>D</step>") && measures[1].contains("<step>E</step>"),
+            "{label}: m2 missing D4/E4"
+        );
+        assert!(
+            measures[2].contains("<step>F</step>"),
+            "{label}: m3 (split half 2) wiped! xml={}",
+            measures[2]
+        );
+        assert!(
+            !measures[2].contains("measure=\"yes\""),
+            "{label}: m3 must not be a measure rest! xml={}",
+            measures[2]
+        );
+        assert!(
+            measures[3].contains("<step>G</step>"),
+            "{label}: m4 shifted/missing G4! xml={}",
+            measures[3]
+        );
+        assert!(
+            measures[4].contains("<step>A</step>"),
+            "{label}: m5 shifted/missing A4! xml={}",
+            measures[4]
+        );
+    }
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn resume1_preserves_full_page_sixth_staff_but_folds_mid_system_overflow() {
+    // rwp-beach-prayer pattern: <part> tokens, K=5 declared clefs, genuine 6th staff
+    // (Piano LH missing its leading clef) starting at m0 and present in >= 50% of bars.
+    let beach_prayer = "<schema:full> \
+        <part> <staff-def> clef-G-2 time-4-4 \
+        <part> <staff-def> clef-G-2 time-4-4 \
+        <part> <staff-def> clef-C-3 time-4-4 \
+        <part> <staff-def> clef-F-4 time-4-4 \
+        <part> <staff-def> clef-G-2 time-4-4 \
+        whole C 5 <staff> whole G 4 <staff> whole E 4 <staff> whole C 3 <staff> whole E 4 <staff> whole C 2 bar \
+        whole D 5 <staff> whole A 4 <staff> whole F 4 <staff> whole D 3 <staff> whole F 4 <staff> whole D 2 bar \
+        whole E 5 <staff> whole B 4 <staff> whole G 4 <staff> whole E 3 <staff> whole G 4 <staff> whole E 2 bar \
+        whole F 5 <staff> whole C 5 <staff> whole A 4 <staff> whole F 3 <staff> whole A 4 <staff> whole F 2 bar";
+    let (bp_in, _) = mscz::decode::decode_bekern_unmerged_lenient(beach_prayer).unwrap();
+    assert_eq!(
+        bp_in.parts.len(),
+        6,
+        "genuine 6th staff present from m0 across >=50% of measures must be preserved, got {} parts",
+        bp_in.parts.len()
+    );
+
+    // debussy-berceuse-heroique pattern: K=2 declared clefs, mid-system voice-split overflow
+    // starting at m5 (first_over_m = 4 > 0, not a system break) must still fold onto K-1.
+    let berceuse = "<schema:full> clef-G-2 time-4-4 clef-F-4 time-4-4 \
+        whole C 4 <staff> whole C 3 bar \
+        whole D 4 <staff> whole D 3 bar \
+        whole E 4 <staff> whole E 3 bar \
+        whole F 4 <staff> whole F 3 bar \
+        whole G 4 <staff> whole G 3 <staff> whole B 2 bar \
+        whole A 4 <staff> whole A 3 <staff> whole C 3 bar";
+    let (bh_in, _) = mscz::decode::decode_bekern_unmerged_lenient(berceuse).unwrap();
+    assert_eq!(
+        bh_in.parts.len(),
+        2,
+        "mid-system overflow starting at m5 must fold into K=2 parts, got {} parts",
+        bh_in.parts.len()
+    );
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn duplicate_verse_text_lyrics_on_same_notehead_are_deduplicated_in_export() {
+    // bekern path: identical (verse=1, text="boom") emitted twice on @0 plus distinct verse 2.
+    let bekern = "<schema:full> clef-G-2 time-4-4 whole C 4 bar \
+        <sys_lyr> v=1 @0 boom </text_span> \
+        <sys_lyr> v=1 @0 boom </text_span> \
+        <sys_lyr> v=2 @0 tap </text_span>";
+    let (dec, _) = mscz::decode::decode_bekern_unmerged_lenient(bekern).unwrap();
+    let (score, _) = mscz::parse_score(&dec).unwrap();
+    let mut losses = mscz::LossTable::default();
+    let xml = mscz::to_musicxml(&score, &mut losses);
+    assert_eq!(
+        xml.matches("<text>boom</text>").count(),
+        1,
+        "duplicate (verse=1, boom) must be deduplicated in MusicXML: {xml}"
+    );
+    assert_eq!(
+        xml.matches("<text>tap</text>").count(),
+        1,
+        "distinct verse 2 lyric must be preserved in MusicXML: {xml}"
+    );
+    let mscx = mscz::to_mscx(&score, &mut losses);
+    assert_eq!(
+        mscx.matches("<text>boom</text>").count(),
+        1,
+        "duplicate (verse=1, boom) must be deduplicated in MSCX: {mscx}"
+    );
+    assert_eq!(
+        mscx.matches("<text>tap</text>").count(),
+        1,
+        "distinct verse 2 lyric must be preserved in MSCX: {mscx}"
+    );
+
+    // Direct ScoreInput path: manually duplicated entries in FullNoteExt::lyrics.
+    let mut direct = dec.clone();
+    if let Some(p) = direct.parts.first_mut() {
+        if let Some(n) = p.notes.first_mut() {
+            let f = n
+                .full
+                .get_or_insert_with(|| Box::new(mscz::FullNoteExt::default()));
+            f.lyrics.push((1, Some("single".to_string()), "boom".to_string(), false));
+            f.lyrics.push((1, None, "boom".to_string(), false));
+        }
+    }
+    let (d_score, _) = mscz::parse_score(&direct).unwrap();
+    let mut d_losses = mscz::LossTable::default();
+    let d_xml = mscz::to_musicxml(&d_score, &mut d_losses);
+    assert_eq!(
+        d_xml.matches("<text>boom</text>").count(),
+        1,
+        "direct ScoreInput duplicate (verse, text) must be deduplicated in MusicXML: {d_xml}"
+    );
+    let d_mscx = mscz::to_mscx(&d_score, &mut d_losses);
+    assert_eq!(
+        d_mscx.matches("<text>boom</text>").count(),
+        1,
+        "direct ScoreInput duplicate (verse, text) must be deduplicated in MSCX: {d_mscx}"
+    );
+}

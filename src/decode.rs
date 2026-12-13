@@ -115,7 +115,7 @@ impl NoteMods {
                     }
                 }
                 for l in &b.lyrics {
-                    if !m.lyrics.contains(l) {
+                    if !m.lyrics.iter().any(|(v, _, txt, _)| *v == l.0 && txt == &l.2) {
                         m.lyrics.push(l.clone());
                     }
                 }
@@ -1443,7 +1443,7 @@ impl DecodeWarnings {
 /// order per measure); a stream with missing markers degrades to
 /// single-segment accumulation.
 pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
-    decode_inner(tokens, true, false).map(|(s, _)| s)
+    decode_inner(tokens, true, false, true).map(|(s, _)| s)
 }
 
 /// Decode a bekern page to a single-part [`ScoreInput`] preserving
@@ -1452,7 +1452,7 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
 /// duration only). Used by `bekern2musicxml`, whose strict-xml oracle
 /// compares tie segments rather than merged notes.
 pub fn decode_bekern_unmerged(tokens: &str) -> Result<ScoreInput, String> {
-    decode_inner(tokens, false, false).map(|(s, _)| s)
+    decode_inner(tokens, false, false, true).map(|(s, _)| s)
 }
 
 /// Loss-tolerant recovery decoder (merged ties): never fails a whole page on a
@@ -1460,8 +1460,13 @@ pub fn decode_bekern_unmerged(tokens: &str) -> Result<ScoreInput, String> {
 /// `hairpin-*`, and `<txt>` spans at `bar`/`<sys>`/`<eos>`, drops orphan closers,
 /// falls back malformed header tokens to valid defaults, and skips unknown tokens
 /// while returning structured [`DecodeWarnings`] counts.
+///
+/// Uses nominal-bar rest padding + voice-wrap (`preserve_errata = false`) so
+/// noisy OMR duration slips do not emit `printed_meter_mismatch` or poison
+/// sibling staves with `<forward>` padding. Use [`decode_bekern_with_errata`]
+/// with `preserve_errata = true` for `bar_kv_rewind`-verified literal errata.
 pub fn decode_bekern_lenient(tokens: &str) -> Result<(ScoreInput, DecodeWarnings), String> {
-    decode_inner(tokens, true, true)
+    decode_inner(tokens, true, true, false)
 }
 
 /// Loss-tolerant recovery decoder preserving every tie link as its own note
@@ -1469,7 +1474,7 @@ pub fn decode_bekern_lenient(tokens: &str) -> Result<(ScoreInput, DecodeWarnings
 pub fn decode_bekern_unmerged_lenient(
     tokens: &str,
 ) -> Result<(ScoreInput, DecodeWarnings), String> {
-    decode_inner(tokens, false, true)
+    decode_inner(tokens, false, true, false)
 }
 
 /// Configurable decoder entrypoint supporting explicit `merge_ties` and
@@ -1479,16 +1484,33 @@ pub fn decode_bekern_with_options(
     merge_ties: bool,
     lenient: bool,
 ) -> Result<(ScoreInput, DecodeWarnings), String> {
-    decode_inner(tokens, merge_ties, lenient)
+    decode_inner(tokens, merge_ties, lenient, !lenient)
+}
+
+/// Configurable decoder entrypoint supporting explicit `merge_ties`,
+/// `lenient`, and `preserve_errata` flags. When `preserve_errata` is true,
+/// literal irregular measures isolate `actual_beats` and emit
+/// `printed_meter_mismatch`; when false, ordinary OMR duration deficits and
+/// overfills use nominal-bar rest padding and voice-wrap.
+pub fn decode_bekern_with_errata(
+    tokens: &str,
+    merge_ties: bool,
+    lenient: bool,
+    preserve_errata: bool,
+) -> Result<(ScoreInput, DecodeWarnings), String> {
+    decode_inner(tokens, merge_ties, lenient, preserve_errata)
 }
 
 /// Shared decode core: `merge_ties` selects the note-list semantics
 /// ([`decode_bekern`]) vs the notation-faithful semantics
-/// ([`decode_bekern_unmerged`]); `lenient` enables loss-tolerant recovery.
+/// ([`decode_bekern_unmerged`]); `lenient` enables loss-tolerant recovery;
+/// `preserve_errata` controls whether irregular measure durations isolate
+/// `actual_beats` instead of nominal rest padding + voice-wrap.
 fn decode_inner(
     tokens: &str,
     merge_ties: bool,
     lenient: bool,
+    preserve_errata: bool,
 ) -> Result<(ScoreInput, DecodeWarnings), String> {
     let toks: Vec<&str> = tokens.split_whitespace().collect();
     let mut warnings = DecodeWarnings::default();
@@ -2087,7 +2109,8 @@ fn decode_inner(
                 if cur_staff_has_non_barrest {
                     measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
                 }
-                let raw_actual = if schema_full
+                let raw_actual = if preserve_errata
+                    && schema_full
                     && measure_non_barrest_max > 1e-6
                     && measure_non_barrest_max < barlen - 1e-6
                 {
@@ -2110,8 +2133,10 @@ fn decode_inner(
                     .is_some_and(|f| f.pickup);
                 let step_beats = if !is_pickup
                     && actual > 1e-6
-                    && (actual > barlen + 1e-6
-                        || ((schema_full || partial_bar_measure) && actual < barlen - 1e-6))
+                    && ((preserve_errata
+                        && (actual > barlen + 1e-6
+                            || (schema_full && actual < barlen - 1e-6)))
+                        || (partial_bar_measure && actual < barlen - 1e-6))
                 {
                     attr_for(&mut measure_attrs, measure + 1)
                         .full
@@ -2295,7 +2320,8 @@ fn decode_inner(
             if cur_staff_has_non_barrest {
                 measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
             }
-            let raw_actual = if schema_full
+            let raw_actual = if preserve_errata
+                && schema_full
                 && measure_non_barrest_max > 1e-6
                 && measure_non_barrest_max < barlen - 1e-6
             {
@@ -2376,8 +2402,9 @@ fn decode_inner(
             }
             let step_beats = if !is_pickup
                 && actual > 1e-6
-                && (actual > barlen + 1e-6
-                    || ((schema_full || partial_bar_measure) && actual < barlen - 1e-6))
+                && ((preserve_errata
+                    && (actual > barlen + 1e-6 || (schema_full && actual < barlen - 1e-6)))
+                    || (partial_bar_measure && actual < barlen - 1e-6))
             {
                 attr_for(&mut measure_attrs, measure + 1)
                     .full
@@ -2723,10 +2750,16 @@ fn decode_inner(
                                 if verse == 1 && note.lyric.is_none() {
                                     note.lyric = Some(text.clone());
                                 }
-                                note.full
-                                    .get_or_insert_with(|| Box::new(FullNoteExt::default()))
+                                let f = note
+                                    .full
+                                    .get_or_insert_with(|| Box::new(FullNoteExt::default()));
+                                if !f
                                     .lyrics
-                                    .push((verse, syl.map(str::to_string), text, ext));
+                                    .iter()
+                                    .any(|(v, _, txt, _)| *v == verse && txt == &text)
+                                {
+                                    f.lyrics.push((verse, syl.map(str::to_string), text, ext));
+                                }
                             }
                         }
                     }
@@ -4192,13 +4225,21 @@ fn decode_inner(
             warnings.skipped_tokens += 1;
             chord = false;
         }
-        if !chord && !is_grace && lenient && !schema_full && barlen > 1e-6 && voices[seg] >= barlen - 1e-6 {
+        if !chord
+            && !is_grace
+            && lenient
+            && !(preserve_errata && schema_full)
+            && barlen > 1e-6
+            && voices[seg] >= barlen - 1e-6
+        {
             // Lenient overflow wrap: when a voice cursor reaches or exceeds `barlen`
             // within an explicit measure (e.g., Piano RH+LH concatenated without `<staff>`
-            // in legacy `<schema:v1>` `beach-prayer`), wrap onto a fresh non-colliding voice
-            // at beat 0 of the same bar rather than spilling notes into the next measure.
-            // Disabled strictly when `<schema:full>` is active so overfull errata measures
-            // preserve their literal `actual_beats`.
+            // in `beach-prayer` or ordinary OMR duration overfills), wrap onto a fresh
+            // non-colliding voice at beat 0 of the same bar rather than spilling notes
+            // into the next measure. Disabled only when `preserve_errata && schema_full`
+            // is active so verified overfull errata measures preserve their literal
+            // `actual_beats`.
+            measure_max_dur = measure_max_dur.max(voices[seg]);
             voices[seg] = 0.0;
             voice_wraps[seg] = voice_wraps[seg].saturating_add(1);
             last_onset[seg] = None;
@@ -4448,7 +4489,8 @@ fn decode_inner(
         if cur_staff_has_non_barrest {
             measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
         }
-        let raw_actual = if schema_full
+        let raw_actual = if preserve_errata
+            && schema_full
             && measure_non_barrest_max > 1e-6
             && measure_non_barrest_max < barlen - 1e-6
         {
@@ -4471,8 +4513,9 @@ fn decode_inner(
             .is_some_and(|f| f.pickup);
         if !is_pickup
             && actual > 1e-6
-            && (actual > barlen + 1e-6
-                || ((schema_full || partial_bar_measure) && actual < barlen - 1e-6))
+            && ((preserve_errata
+                && (actual > barlen + 1e-6 || (schema_full && actual < barlen - 1e-6)))
+                || (partial_bar_measure && actual < barlen - 1e-6))
         {
             attr_for(&mut measure_attrs, measure + 1)
                 .full
@@ -4687,7 +4730,18 @@ fn decode_inner(
                     .iter()
                     .any(|&(_, est, _, _, _, _)| est == Some(hdr_k));
                 if let Some(fom) = first_over_m {
+                    let pop_total = populated.iter().filter(|&&p| p).count();
+                    let over_count = measure_staff_counts
+                        .iter()
+                        .zip(populated.iter())
+                        .filter(|&(&cnt, &is_pop)| is_pop && cnt > hdr_k)
+                        .count();
+                    // Never fold a genuine staff that starts at measure 0 and is
+                    // occupied across >= 50% of populated measures on the page
+                    // (e.g., Piano LH missing a leading clef in `rwp-beach-prayer`).
+                    let full_page_staff = fom == 0 && pop_total > 0 && over_count * 2 >= pop_total;
                     if !overflow_has_clef
+                        && !full_page_staff
                         && (seen_part_tok || fom > 0)
                         && !sys_break_measures.contains(&fom)
                     {

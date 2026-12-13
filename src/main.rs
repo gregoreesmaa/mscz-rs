@@ -9,8 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use mscz::{
     bekern::{to_bekern, to_bekern_full, to_bekern_v2},
     decode::{
-        decode_bekern, decode_bekern_lenient, decode_bekern_unmerged,
-        decode_bekern_unmerged_lenient,
+        decode_bekern, decode_bekern_unmerged, decode_bekern_with_errata,
     },
     example_input, has_errors,
     instrument::{apply_part_names, resolve_score_instruments},
@@ -207,6 +206,10 @@ struct BekernDecodeArgs {
     /// closers, fall back malformed headers, and skip unknown tokens.
     #[arg(long, default_value_t = false)]
     lenient: bool,
+    /// Opt-in literal errata isolation (`actual_beats` + `printed_meter_mismatch`)
+    /// when combined with `--lenient` (e.g. `bar_kv_rewind`-verified literal errata).
+    #[arg(long, default_value_t = false)]
+    preserve_errata: bool,
     /// Optional comma-separated part/instrument names applied in part order
     /// (enables opt-in instrument metadata & concert-pitch guard resolution).
     #[arg(long)]
@@ -239,6 +242,10 @@ struct Bekern2MusicxmlArgs {
     /// closers, fall back malformed headers, and skip unknown tokens.
     #[arg(long, default_value_t = false)]
     lenient: bool,
+    /// Opt-in literal errata isolation (`actual_beats` + `printed_meter_mismatch`)
+    /// when combined with `--lenient` (e.g. `bar_kv_rewind`-verified literal errata).
+    #[arg(long, default_value_t = false)]
+    preserve_errata: bool,
     /// Optional comma-separated part/instrument names applied in part order
     /// (enables opt-in instrument metadata & concert-pitch guard resolution).
     #[arg(long)]
@@ -483,7 +490,7 @@ fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
     // Link-faithful decode: the strict-xml oracle compares tie
     // segments, so every tie link must render as its own note.
     let mut input = if a.lenient {
-        let (decoded, warnings) = decode_bekern_unmerged_lenient(&text)
+        let (decoded, warnings) = decode_bekern_with_errata(&text, false, true, a.preserve_errata)
             .map_err(|e| format!("{}: {e}", a.input.display()))?;
         if !warnings.is_empty() {
             eprintln!(
@@ -784,7 +791,8 @@ fn cmd_bekern_decode(a: &BekernDecodeArgs) -> Result<(), Err> {
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
     let mut score = if a.lenient {
         let (decoded, warnings) =
-            decode_bekern_lenient(&text).map_err(|e| format!("{}: {e}", a.input.display()))?;
+            decode_bekern_with_errata(&text, true, true, a.preserve_errata)
+                .map_err(|e| format!("{}: {e}", a.input.display()))?;
         if !warnings.is_empty() {
             eprintln!(
                 "warning: lenient decode recovered {} issue(s) (malformed_headers={}, unclosed_spans={}, orphan_closers={}, skipped_tokens={})",
@@ -877,6 +885,7 @@ mod cli_tests {
             stem,
             lattice_in: None,
             lenient: false,
+            preserve_errata: false,
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
@@ -991,6 +1000,7 @@ mod cli_tests {
             stem: Some("page".to_string()),
             lattice_in: None,
             lenient: false,
+            preserve_errata: false,
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
@@ -1031,6 +1041,7 @@ mod cli_tests {
             stem: None,
             lattice_in: None,
             lenient: false,
+            preserve_errata: false,
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
@@ -1067,6 +1078,7 @@ mod cli_tests {
             stem: Some("page".to_string()),
             lattice_in: Some(lat),
             lenient: false,
+            preserve_errata: false,
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
@@ -1103,6 +1115,7 @@ mod cli_tests {
             stem: Some("page".to_string()),
             lattice_in: Some(lat),
             lenient: false,
+            preserve_errata: false,
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
@@ -1130,6 +1143,7 @@ mod cli_tests {
             stem: Some("blank".to_string()),
             lattice_in: None,
             lenient: false,
+            preserve_errata: false,
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
@@ -1157,6 +1171,7 @@ mod cli_tests {
             stem: Some("noisy".to_string()),
             lattice_in: None,
             lenient: true,
+            preserve_errata: false,
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,

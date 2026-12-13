@@ -652,14 +652,14 @@ impl Score {
                         .find_map(|p| part_measure_attr(p, m).and_then(|a| a.full.as_deref()))
                 });
             let step_ticks = match full_ext {
-                Some(f) if !f.pickup => match f.actual_beats {
+                Some(f) => match f.actual_beats {
                     Some(ab) if ab > 1e-6 => {
                         let ab_s = snap_actual_beats(ab);
                         ((ab_s * self.divisions as f64).round() as i64).max(1)
                     }
                     _ => nominal,
                 },
-                _ => nominal,
+                None => nominal,
             };
             let next_cur = cur as i128 + step_ticks as i128;
             if next_cur >= end as i128 || next_cur > i64::MAX as i128 {
@@ -711,7 +711,14 @@ impl Score {
                         }
                         _ => nominal,
                     };
-                    (ml, nominal)
+                    let adv = match f.actual_beats {
+                        Some(ab) if ab > 1e-6 => {
+                            let ab_s = snap_actual_beats(ab);
+                            ((ab_s * self.divisions as f64).round() as i64).max(1)
+                        }
+                        _ => nominal,
+                    };
+                    (ml, adv)
                 }
                 Some(f) => match f.actual_beats {
                     Some(ab) if ab > 1e-6 => {
@@ -2377,7 +2384,15 @@ fn push_note_xml(
     if !seg.note.rest {
         write_notations_xml(out, seg, tremolo_2n_open, tuplet_edge);
         if let Some(f) = full.filter(|f| !f.lyrics.is_empty()) {
+            let mut seen_lyrics: Vec<(u32, &str)> = Vec::new();
             for (verse, syl, text, ext) in &f.lyrics {
+                if seen_lyrics
+                    .iter()
+                    .any(|&(v, t)| v == *verse && t == text.as_str())
+                {
+                    continue;
+                }
+                seen_lyrics.push((*verse, text.as_str()));
                 let _ = write!(out, "        <lyric number=\"{verse}\">");
                 if let Some(s) = syl {
                     out.push_str("<syllabic>");
@@ -6233,22 +6248,20 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             out.push_str("            <appoggiatura/>\n");
                         }
                     }
-                    let full_lyrics: Vec<(u32, &str)> = item
-                        .members
-                        .iter()
-                        .find_map(|s| {
-                            s.note
-                                .full
-                                .as_deref()
-                                .filter(|f| !f.lyrics.is_empty())
-                                .map(|f| {
-                                    f.lyrics
-                                        .iter()
-                                        .map(|(v, _, txt, _)| (*v, txt.as_str()))
-                                        .collect::<Vec<_>>()
-                                })
-                        })
-                        .unwrap_or_default();
+                    let mut full_lyrics: Vec<(u32, &str)> = Vec::new();
+                    for s in &item.members {
+                        if let Some(f) = s.note.full.as_deref().filter(|f| !f.lyrics.is_empty()) {
+                            for (v, _, txt, _) in &f.lyrics {
+                                if !full_lyrics
+                                    .iter()
+                                    .any(|&(sv, st)| sv == *v && st == txt.as_str())
+                                {
+                                    full_lyrics.push((*v, txt.as_str()));
+                                }
+                            }
+                            break;
+                        }
+                    }
                     if !full_lyrics.is_empty() {
                         for (verse, txt) in full_lyrics {
                             out.push_str("            <Lyrics>\n");
