@@ -1507,13 +1507,30 @@ fn decode_inner(
     let mut cur_part_name: Option<String> = None;
     let mut cur_part_first_staff: usize = 0;
     let mut seen_part_tok = false;
+    let mut schema_full = false;
+    let mut alt_time_pair: Option<(TimeSig, TimeSig)> = None;
+    let mut alt_meter_parity: usize = 0;
     let mut pending_group_sym: Option<String> = None;
     let mut pending_staff_lines: Option<u32> = None;
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i];
         if matches!(t, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
+            if t == "<schema:full>" {
+                schema_full = true;
+            }
             i += 1;
+            continue;
+        }
+        if t == "<score_meta>" {
+            i += 1;
+            while i < toks.len() {
+                let p = toks[i];
+                i += 1;
+                if p == "</score_meta>" {
+                    break;
+                }
+            }
             continue;
         }
         if lenient && matches!(t, "<bos>" | "<pad>") {
@@ -1711,6 +1728,21 @@ fn decode_inner(
                     {
                         time = TimeSig { beats, beat_type };
                         time_set = true;
+                        // Optional 2nd consecutive `time-C-D` defines alternating dual meters.
+                        if let Some(rest2) = toks.get(i + 1).and_then(|s| s.strip_prefix("time-")) {
+                            let mut p2 = rest2.split('-');
+                            if let (Some(b2), Some(bt2), None) = (
+                                p2.next().and_then(|s| s.parse::<u32>().ok()),
+                                p2.next().and_then(|s| s.parse::<u32>().ok()),
+                                p2.next(),
+                            ) {
+                                if b2 > 0 && bt2 > 0 && (b2 != beats || bt2 != beat_type) {
+                                    alt_time_pair = Some((time, TimeSig { beats: b2, beat_type: bt2 }));
+                                    alt_meter_parity = 0;
+                                    i += 1;
+                                }
+                            }
+                        }
                     }
                     _ if lenient => {
                         warnings.malformed_headers += 1;
@@ -1809,6 +1841,13 @@ fn decode_inner(
     // Maximum voice duration seen across all staves in the current measure
     // (accurate even after `<staff>` resets `voices`).
     let mut measure_max_dur: f64 = 0.0;
+    let mut measure_non_barrest_max: f64 = 0.0;
+    let mut cur_staff_has_non_barrest = false;
+    let mut measure_bar_rest_indices: Vec<usize> = Vec::new();
+    let mut cur_measure_multirest: Option<u32> = None;
+    let mut cur_measure_has_any_event = false;
+    let mut partial_bar_measure = false;
+    let mut sys_staff_map: Option<Vec<usize>> = None;
     let mut seg = 0usize;
     // Last placed note onset per segment (for `chord` tones).
     let mut last_onset: Vec<Option<f64>> = vec![None];
@@ -2044,13 +2083,67 @@ fn decode_inner(
                 }
             }
             if voices.iter().any(|&v| v > 0.0) || measure_max_dur > 0.0 {
-                bar_start += barlen;
+                let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
+                if cur_staff_has_non_barrest {
+                    measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
+                }
+                let raw_actual = if schema_full
+                    && measure_non_barrest_max > 1e-6
+                    && measure_non_barrest_max < barlen - 1e-6
+                {
+                    let snapped = crate::snap_actual_beats(measure_non_barrest_max);
+                    for &br_idx in &measure_bar_rest_indices {
+                        if let Some(tn) = tagged_notes.get_mut(br_idx) {
+                            tn.3.dur = snapped;
+                        }
+                    }
+                    snapped
+                } else {
+                    measure_max_dur.max(cur_max)
+                };
+                let actual = crate::snap_actual_beats(raw_actual);
+                let is_pickup = measure_attrs
+                    .iter()
+                    .rev()
+                    .find(|a| a.measure == measure + 1)
+                    .and_then(|a| a.full.as_deref())
+                    .is_some_and(|f| f.pickup);
+                let step_beats = if !is_pickup
+                    && actual > 1e-6
+                    && (actual > barlen + 1e-6
+                        || ((schema_full || partial_bar_measure) && actual < barlen - 1e-6))
+                {
+                    attr_for(&mut measure_attrs, measure + 1)
+                        .full
+                        .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                        .actual_beats = Some(actual);
+                    if let Some(bl) = measure_barlens.get_mut(measure as usize) {
+                        *bl = actual;
+                    }
+                    actual
+                } else {
+                    barlen
+                };
+                bar_start += step_beats;
                 measure += 1;
+                if let Some((ts0, ts1)) = alt_time_pair {
+                    alt_meter_parity ^= 1;
+                    let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
+                    barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
+                    attr_for(&mut measure_attrs, measure + 1).time = Some(next_ts);
+                }
                 measure_bar_starts.push(bar_start);
                 measure_barlens.push(barlen);
                 measure_staff_counts.push(1);
             }
             measure_max_dur = 0.0;
+            measure_non_barrest_max = 0.0;
+            cur_staff_has_non_barrest = false;
+            measure_bar_rest_indices.clear();
+            cur_measure_multirest = None;
+            cur_measure_has_any_event = false;
+            partial_bar_measure = false;
+            sys_staff_map = None;
             sys_break_measures.insert(measure);
             cur_staff_idx = 0;
             voices.clear();
@@ -2105,12 +2198,123 @@ fn decode_inner(
                     pending_spans.clear();
                 }
             }
+            if let Some(mr) = cur_measure_multirest.take() {
+                if mr >= 2 && !cur_measure_has_any_event {
+                    // Disambiguated collapsed W3C `<multirest> multirest-N <closing_barline>`:
+                    // expand `N` backing whole-measure rest bars across `0..n_staves`.
+                    let n_st = leading_clefs.len().max(max_staff_idx + 1).max(1);
+                    if n_st > 1 {
+                        has_explicit_staff = true;
+                        max_staff_idx = max_staff_idx.max(n_st - 1);
+                    }
+                    for off in 0..mr {
+                        let m_cur = measure + off;
+                        if off > 0 {
+                            bar_start += barlen;
+                            measure_bar_starts.push(bar_start);
+                            measure_barlens.push(barlen);
+                            measure_staff_counts.push(n_st);
+                        } else if let Some(cnt) = measure_staff_counts.get_mut(m_cur as usize) {
+                            *cnt = (*cnt).max(n_st);
+                        }
+                        for st in 0..n_st {
+                            let idx_before = tagged_notes.len();
+                            push_rest(
+                                &mut tagged_notes,
+                                m_cur,
+                                st,
+                                0,
+                                bar_start,
+                                barlen,
+                                1,
+                                &NoteMods::default(),
+                                false,
+                                None,
+                            );
+                            tagged_notes[idx_before]
+                                .3
+                                .full
+                                .get_or_insert_with(|| Box::new(crate::FullNoteExt::default()))
+                                .measure_rest = true;
+                            bar_rest_count += 1;
+                        }
+                        if let Some((ts0, ts1)) = alt_time_pair {
+                            if off + 1 < mr {
+                                alt_meter_parity ^= 1;
+                                let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
+                                barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
+                                attr_for(&mut measure_attrs, m_cur + 2).time = Some(next_ts);
+                            }
+                        }
+                    }
+                    if let Some(style) = barline_right_of(t) {
+                        attr_for(&mut measure_attrs, measure + mr).barline_right =
+                            Some(style.to_string());
+                    }
+                    bar_start += barlen;
+                    measure += mr;
+                    if let Some((ts0, ts1)) = alt_time_pair {
+                        alt_meter_parity ^= 1;
+                        let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
+                        barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
+                        attr_for(&mut measure_attrs, measure + 1).time = Some(next_ts);
+                    }
+                    measure_bar_starts.push(bar_start);
+                    measure_barlens.push(barlen);
+                    measure_staff_counts.push(1);
+                    cur_staff_idx = 0;
+                    measure_max_dur = 0.0;
+                    measure_non_barrest_max = 0.0;
+                    cur_staff_has_non_barrest = false;
+                    measure_bar_rest_indices.clear();
+                    cur_measure_has_any_event = false;
+                    partial_bar_measure = false;
+                    voices.clear();
+                    voices.push(0.0);
+                    voice_wraps.clear();
+                    voice_wraps.push(0);
+                    seg = 0;
+                    last_onset.clear();
+                    last_onset.push(None);
+                    for s in &mut spans {
+                        s.clear();
+                    }
+                    spans.truncate(1);
+                    if spans.is_empty() {
+                        spans.push(Vec::new());
+                    }
+                    grace_run = false;
+                    i += 1;
+                    continue;
+                }
+            }
             if let Some(style) = barline_right_of(t) {
                 attr_for(&mut measure_attrs, measure + 1).barline_right = Some(style.to_string());
             }
             let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
-            let actual = measure_max_dur.max(cur_max);
+            if cur_staff_has_non_barrest {
+                measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
+            }
+            let raw_actual = if schema_full
+                && measure_non_barrest_max > 1e-6
+                && measure_non_barrest_max < barlen - 1e-6
+            {
+                let snapped = crate::snap_actual_beats(measure_non_barrest_max);
+                for &br_idx in &measure_bar_rest_indices {
+                    if let Some(tn) = tagged_notes.get_mut(br_idx) {
+                        tn.3.dur = snapped;
+                    }
+                }
+                snapped
+            } else {
+                measure_max_dur.max(cur_max)
+            };
+            let actual = crate::snap_actual_beats(raw_actual);
             measure_max_dur = 0.0;
+            measure_non_barrest_max = 0.0;
+            cur_staff_has_non_barrest = false;
+            measure_bar_rest_indices.clear();
+            cur_measure_has_any_event = false;
             let explicit_pickup = measure_attrs
                 .iter()
                 .rev()
@@ -2154,10 +2358,10 @@ fn decode_inner(
             } else {
                 false
             };
-            if (explicit_pickup || implicit_pickup || mid_split_pickup)
+            let is_pickup = (explicit_pickup || implicit_pickup || mid_split_pickup)
                 && actual > 1e-6
-                && actual < barlen
-            {
+                && actual < barlen;
+            if is_pickup {
                 let f = attr_for(&mut measure_attrs, measure + 1)
                     .full
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
@@ -2170,12 +2374,31 @@ fn decode_inner(
             } else {
                 prev_split_repeat = None;
             }
-            // Keep post-pickup measures snapped to the nominal time-signature grid
-            // so decoded onsets match `score_input_from_musicxml` and `eval-harness`;
-            // `measure_windows()` uses `pickup_beats` for the pickup measure's own
-            // `[cur, cur + mlen)` span while advancing `cur` by `nominal`.
-            bar_start += barlen;
+            let step_beats = if !is_pickup
+                && actual > 1e-6
+                && (actual > barlen + 1e-6
+                    || ((schema_full || partial_bar_measure) && actual < barlen - 1e-6))
+            {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                    .actual_beats = Some(actual);
+                if let Some(bl) = measure_barlens.get_mut(measure as usize) {
+                    *bl = actual;
+                }
+                actual
+            } else {
+                barlen
+            };
+            partial_bar_measure = false;
+            bar_start += step_beats;
             measure += 1;
+            if let Some((ts0, ts1)) = alt_time_pair {
+                alt_meter_parity ^= 1;
+                let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
+                barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
+                attr_for(&mut measure_attrs, measure + 1).time = Some(next_ts);
+            }
             measure_bar_starts.push(bar_start);
             measure_barlens.push(barlen);
             measure_staff_counts.push(1);
@@ -2223,6 +2446,10 @@ fn decode_inner(
                 }
             }
             let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
+            if cur_staff_has_non_barrest {
+                measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
+            }
+            cur_staff_has_non_barrest = false;
             measure_max_dur = measure_max_dur.max(cur_max);
             has_explicit_staff = true;
             cur_staff_idx += 1;
@@ -2268,6 +2495,18 @@ fn decode_inner(
             i += 1;
             continue;
         }
+        if t == "<partial_bar>" {
+            if measure == 0 {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                    .pickup = true;
+            } else {
+                partial_bar_measure = true;
+            }
+            i += 1;
+            continue;
+        }
         if t == "<multirest>" {
             if let Some(n) = toks
                 .get(i + 1)
@@ -2275,6 +2514,7 @@ fn decode_inner(
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|&n| n >= 1)
             {
+                cur_measure_multirest = Some(n);
                 attr_for(&mut measure_attrs, measure + 1)
                     .full
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
@@ -2403,7 +2643,21 @@ fn decode_inner(
             continue;
         }
         if matches!(t, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
+            if t == "<schema:full>" {
+                schema_full = true;
+            }
             i += 1;
+            continue;
+        }
+        if t == "<score_meta>" {
+            i += 1;
+            while i < toks.len() {
+                let p = toks[i];
+                i += 1;
+                if p == "</score_meta>" {
+                    break;
+                }
+            }
             continue;
         }
         if t == "</text_span>" {
@@ -2653,7 +2907,7 @@ fn decode_inner(
                     // when `@0` landed on a lower staff or later measure while staff 0 rested
                     // at the start of the system).
                     if matches!(kind, "tempo" | "reh") {
-                        if anchor == Some(0) && (st_idx > 0 || m > sys_start_measure) {
+                        if anchor == Some(0) && st_idx > 0 {
                             let staff0_rested_at_sys_start = tagged_notes.iter().any(|(tm, tst, _, tn)| {
                                 *tm == sys_start_measure && *tst == 0 && tn.rest
                             });
@@ -2781,10 +3035,17 @@ fn decode_inner(
             && voices.iter().all(|&v| v <= 1e-6)
         {
             let mut scan = i;
-            let mut parsed_groups: Vec<(&str, Option<&str>, Option<&str>, Option<(i32, i32)>)> =
-                Vec::new();
+            let mut parsed_groups: Vec<(
+                &str,
+                Option<&str>,
+                Option<&str>,
+                Option<&str>,
+                Option<(i32, i32)>,
+                Option<String>,
+            )> = Vec::new();
             while let Some(&tok) = toks.get(scan) {
                 let mut g = scan;
+                let mut grp_part_name: Option<String> = None;
                 if tok == "<group>" {
                     g += 1;
                     if toks
@@ -2798,6 +3059,7 @@ fn decode_inner(
                     g += 1;
                     if toks.get(g) == Some(&"<part_name>") {
                         g += 1;
+                        let mut pwords: Vec<&str> = Vec::new();
                         while let Some(&ptk) = toks.get(g) {
                             g += 1;
                             if ptk == "</text_span>" {
@@ -2810,6 +3072,10 @@ fn decode_inner(
                                 g -= 1;
                                 break;
                             }
+                            pwords.push(ptk);
+                        }
+                        if !pwords.is_empty() {
+                            grp_part_name = Some(pwords.join(" "));
                         }
                     }
                 }
@@ -2838,6 +3104,19 @@ fn decode_inner(
                 } else {
                     None
                 };
+                let time_tok2 = if let (Some(tt1), Some(&tt2)) = (
+                    time_tok,
+                    toks.get(g).filter(|s| s.starts_with("time-")),
+                ) {
+                    if tt2 != tt1 {
+                        g += 1;
+                        Some(tt2)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let tr_tok = if toks.get(g) == Some(&"<transpose>") {
                     if let (Some(dia), Some(chr)) = (
                         toks.get(g + 1).and_then(|s| s.parse::<i32>().ok()),
@@ -2852,19 +3131,75 @@ fn decode_inner(
                 } else {
                     None
                 };
-                parsed_groups.push((clef_tok, key_tok, time_tok, tr_tok));
+                parsed_groups.push((clef_tok, key_tok, time_tok, time_tok2, tr_tok, grp_part_name));
                 scan = g;
             }
             let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
-            if parsed_groups.len() >= 2
+            if parsed_groups.len() >= 1
+                && (seen_part_tok || parsed_groups.len() >= 2)
                 && (parsed_groups.len() <= n_staves || stream_has_explicit_staff)
             {
                 max_header_staves = max_header_staves.max(parsed_groups.len());
+                // Align reduced-staff cutaway headers via `<part_name>` / clef+key+transpose
+                // when explicit `<part_name>`s are present; for unnamed multi-staff cutaway
+                // headers, preserve raw slot order so the downstream rest-skippable DP
+                // (`align_cutaway_staves`) aligns both headers and notes cleanly.
+                let has_named_cutaway = parsed_groups.len() < n_staves
+                    && !leading_clefs.is_empty()
+                    && parsed_groups.iter().any(|g| g.5.is_some());
+                let slot_map: Vec<usize> = if has_named_cutaway {
+                    let mut used = vec![false; leading_clefs.len()];
+                    let mut mapped = Vec::with_capacity(parsed_groups.len());
+                    for (clef_tok, key_tok, _, _, tr_tok, pname_opt) in &parsed_groups {
+                        let parsed_clef = parse_clef_token(clef_tok).ok();
+                        let parsed_key = key_tok
+                            .and_then(|k| k.strip_prefix("key"))
+                            .and_then(|r| r.parse::<i32>().ok());
+                        let chosen = pname_opt
+                            .as_deref()
+                            .and_then(|pn| {
+                                (0..leading_clefs.len()).find(|&s| {
+                                    !used[s]
+                                        && leading_part_names
+                                            .get(s)
+                                            .and_then(|x| x.as_deref())
+                                            .is_some_and(|lp| lp.eq_ignore_ascii_case(pn))
+                                })
+                            })
+                            .or_else(|| {
+                                (0..leading_clefs.len()).find(|&s| {
+                                    !used[s]
+                                        && parsed_clef == Some(leading_clefs[s])
+                                        && (parsed_key.is_none()
+                                            || leading_keys.get(s).copied().flatten() == parsed_key)
+                                        && (tr_tok.is_none()
+                                            || active_transposes.get(s).copied().flatten() == *tr_tok)
+                                })
+                            })
+                            .or_else(|| {
+                                (0..leading_clefs.len())
+                                    .find(|&s| !used[s] && parsed_clef == Some(leading_clefs[s]))
+                            })
+                            .or_else(|| (0..leading_clefs.len()).find(|&s| !used[s]))
+                            .unwrap_or(mapped.len());
+                        if chosen < used.len() {
+                            used[chosen] = true;
+                        }
+                        mapped.push(chosen);
+                    }
+                    sys_staff_map = Some(mapped.clone());
+                    mapped
+                } else {
+                    sys_staff_map = None;
+                    (0..parsed_groups.len()).collect()
+                };
                 let mut run_keys: Vec<(usize, i32)> = Vec::new();
                 let mut run_time: Option<TimeSig> = None;
-                for (staff_slot, (clef_tok, key_tok, time_tok, tr_tok)) in
+                let mut run_time2: Option<TimeSig> = None;
+                for (grp_idx, (clef_tok, key_tok, time_tok, time_tok2, tr_tok, _pname)) in
                     parsed_groups.into_iter().enumerate()
                 {
+                    let staff_slot = slot_map[grp_idx];
                     match parse_clef_token(clef_tok) {
                         Ok((s, l, o)) => {
                             seg_clefs.push((measure, Some(staff_slot), staff_slot, s, l, o));
@@ -2909,6 +3244,20 @@ fn decode_inner(
                             }
                         }
                     }
+                    if let Some(tt2) = time_tok2 {
+                        if run_time2.is_none() {
+                            if let Some(rest) = tt2.strip_prefix("time-") {
+                                let mut parts = rest.split('-');
+                                let b = parts.next().and_then(|s| s.parse::<u32>().ok());
+                                let bt = parts.next().and_then(|s| s.parse::<u32>().ok());
+                                if let (Some(beats), Some(beat_type)) = (b, bt) {
+                                    if beats > 0 && beat_type > 0 {
+                                        run_time2 = Some(TimeSig { beats, beat_type });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some((dia, chr)) = tr_tok {
                         if active_transposes.len() <= staff_slot {
                             active_transposes.resize(staff_slot + 1, None);
@@ -2935,6 +3284,12 @@ fn decode_inner(
                     }
                 }
                 if let Some(ts) = run_time {
+                    if let Some(ts2) = run_time2.filter(|&t2| t2 != ts) {
+                        alt_time_pair = Some((ts, ts2));
+                        alt_meter_parity = 0;
+                    } else {
+                        alt_time_pair = None;
+                    }
                     attr_for(&mut measure_attrs, measure + 1).time = Some(ts);
                     barlen = ts.beats as f64 * 4.0 / ts.beat_type.max(1) as f64;
                     if let Some(bl) = measure_barlens.get_mut(measure as usize) {
@@ -3124,7 +3479,28 @@ fn decode_inner(
                         value: format!("{beats}-{beat_type}"),
                     });
             } else {
-                attr_for(&mut measure_attrs, measure + 1).time = Some(TimeSig { beats, beat_type });
+                let ts1 = TimeSig { beats, beat_type };
+                if let Some(rest2) = toks.get(i + 1).and_then(|s| s.strip_prefix("time-")) {
+                    let mut p2 = rest2.split('-');
+                    if let (Some(b2), Some(bt2), None) = (
+                        p2.next().and_then(|s| s.parse::<u32>().ok()),
+                        p2.next().and_then(|s| s.parse::<u32>().ok()),
+                        p2.next(),
+                    ) {
+                        if b2 > 0 && bt2 > 0 && (b2 != beats || bt2 != beat_type) {
+                            alt_time_pair = Some((ts1, TimeSig { beats: b2, beat_type: bt2 }));
+                            alt_meter_parity = 0;
+                            i += 1;
+                        } else {
+                            alt_time_pair = None;
+                        }
+                    } else {
+                        alt_time_pair = None;
+                    }
+                } else {
+                    alt_time_pair = None;
+                }
+                attr_for(&mut measure_attrs, measure + 1).time = Some(ts1);
                 barlen = beats as f64 * 4.0 / beat_type.max(1) as f64;
                 if let Some(bl) = measure_barlens.get_mut(measure as usize) {
                     *bl = barlen;
@@ -3451,15 +3827,21 @@ fn decode_inner(
         }
         if t == "tup-open" {
             let raw_a = toks.get(i + 1).and_then(|s| s.parse::<u32>().ok());
-            let raw_n = toks.get(i + 2).and_then(|s| s.parse::<u32>().ok());
+            let has_colon = toks.get(i + 2) == Some(&":");
+            let n_offset = if has_colon { 3 } else { 2 };
+            let raw_n = toks.get(i + n_offset).and_then(|s| s.parse::<u32>().ok());
             let a = raw_a.filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v));
             let n = raw_n.filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v));
             if let (Some(a), Some(n)) = (a, n) {
                 pending_spans.push((a, n));
-                i += 3;
+                i += n_offset + 1;
             } else if lenient {
                 warnings.skipped_tokens += 1;
-                i += if raw_a.is_some() && raw_n.is_some() { 3 } else { 1 };
+                i += if raw_a.is_some() && raw_n.is_some() {
+                    n_offset + 1
+                } else {
+                    1
+                };
             } else {
                 return Err(format!("bad tup-open in measure {measure}: expected A N"));
             }
@@ -3546,11 +3928,16 @@ fn decode_inner(
             }
             // Whole-bar rest: emit with full-bar duration (unscored),
             // jump this voice to the bar end.
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
             let onset = bar_start + voices[seg];
+            let br_idx = tagged_notes.len();
             push_rest(
                 &mut tagged_notes,
                 measure,
-                cur_staff_idx,
+                eff_st,
                 seg,
                 onset,
                 barlen,
@@ -3559,6 +3946,13 @@ fn decode_inner(
                 false,
                 None,
             );
+            tagged_notes[br_idx]
+                .3
+                .full
+                .get_or_insert_with(|| Box::new(crate::FullNoteExt::default()))
+                .measure_rest = true;
+            measure_bar_rest_indices.push(br_idx);
+            cur_measure_has_any_event = true;
             bar_rest_count += 1;
             voices[seg] = barlen;
             last_onset[seg] = None;
@@ -3798,16 +4192,23 @@ fn decode_inner(
             warnings.skipped_tokens += 1;
             chord = false;
         }
-        if !chord && !is_grace && lenient && barlen > 1e-6 && voices[seg] >= barlen - 1e-6 {
+        if !chord && !is_grace && lenient && !schema_full && barlen > 1e-6 && voices[seg] >= barlen - 1e-6 {
             // Lenient overflow wrap: when a voice cursor reaches or exceeds `barlen`
             // within an explicit measure (e.g., Piano RH+LH concatenated without `<staff>`
-            // in `beach-prayer`), wrap onto a fresh non-colliding voice at beat 0 of the
-            // same bar rather than spilling notes into the next measure or creating a
-            // spurious trailing measure.
+            // in legacy `<schema:v1>` `beach-prayer`), wrap onto a fresh non-colliding voice
+            // at beat 0 of the same bar rather than spilling notes into the next measure.
+            // Disabled strictly when `<schema:full>` is active so overfull errata measures
+            // preserve their literal `actual_beats`.
             voices[seg] = 0.0;
             voice_wraps[seg] = voice_wraps[seg].saturating_add(1);
             last_onset[seg] = None;
         }
+        cur_staff_has_non_barrest = true;
+        cur_measure_has_any_event = true;
+        let eff_st = sys_staff_map
+            .as_ref()
+            .and_then(|m| m.get(cur_staff_idx).copied())
+            .unwrap_or(cur_staff_idx);
         let eff_voice = (seg as u32 + 1).saturating_add(voice_wraps[seg].saturating_mul(4));
         if chord {
             let onset = last_onset[seg]
@@ -3875,7 +4276,7 @@ fn decode_inner(
                     note.tuplet = None;
                 }
                 emitted_note_indices.push(Some(tagged_notes.len()));
-                tagged_notes.push((measure, cur_staff_idx, seg, note));
+                tagged_notes.push((measure, eff_st, seg, note));
             }
             // Chord tones never advance the cursor.
         } else {
@@ -3902,7 +4303,7 @@ fn decode_inner(
                             performed,
                             eff_voice,
                             measure,
-                            cur_staff_idx,
+                            eff_st,
                             seg,
                             tie_start,
                             tie_stop,
@@ -3945,7 +4346,7 @@ fn decode_inner(
                         note.tuplet = None;
                     }
                     emitted_note_indices.push(Some(tagged_notes.len()));
-                    tagged_notes.push((measure, cur_staff_idx, seg, note));
+                    tagged_notes.push((measure, eff_st, seg, note));
                     last_onset[seg] = Some(onset);
                 }
             } else if merge_ties && is_grace {
@@ -3954,7 +4355,7 @@ fn decode_inner(
                 push_rest(
                     &mut tagged_notes,
                     measure,
-                    cur_staff_idx,
+                    eff_st,
                     seg,
                     onset,
                     if is_grace { dur_written } else { performed },
@@ -4038,6 +4439,50 @@ fn decode_inner(
             }
         }
     }
+    // Explicit EOF measure-flush for un-barred trailing/partial measures:
+    // snap `actual` identically to `bar` / `<sys>` so trailing overfull or
+    // `<schema:full>` underfull measures record exact `actual_beats` without
+    // truncating or leaving an un-isolated window.
+    if voices.iter().any(|&v| v > 0.0) || measure_max_dur > 0.0 {
+        let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
+        if cur_staff_has_non_barrest {
+            measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
+        }
+        let raw_actual = if schema_full
+            && measure_non_barrest_max > 1e-6
+            && measure_non_barrest_max < barlen - 1e-6
+        {
+            let snapped = crate::snap_actual_beats(measure_non_barrest_max);
+            for &br_idx in &measure_bar_rest_indices {
+                if let Some(tn) = tagged_notes.get_mut(br_idx) {
+                    tn.3.dur = snapped;
+                }
+            }
+            snapped
+        } else {
+            measure_max_dur.max(cur_max)
+        };
+        let actual = crate::snap_actual_beats(raw_actual);
+        let is_pickup = measure_attrs
+            .iter()
+            .rev()
+            .find(|a| a.measure == measure + 1)
+            .and_then(|a| a.full.as_deref())
+            .is_some_and(|f| f.pickup);
+        if !is_pickup
+            && actual > 1e-6
+            && (actual > barlen + 1e-6
+                || ((schema_full || partial_bar_measure) && actual < barlen - 1e-6))
+        {
+            attr_for(&mut measure_attrs, measure + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .actual_beats = Some(actual);
+            if let Some(bl) = measure_barlens.get_mut(measure as usize) {
+                *bl = actual;
+            }
+        }
+    }
     for ((s, o, a), stack) in pending_tie {
         for pt in stack {
             let pitch = format!("{s}{}{}", alter_suffix(a)?, o);
@@ -4061,7 +4506,10 @@ fn decode_inner(
     let has_pitched = tagged_notes
         .iter()
         .any(|(_, _, _, n)| !n.rest && n.pitch.is_some());
-    if !has_pitched && (tagged_notes.is_empty() || bar_rest_count == tagged_notes.len()) {
+    let has_multirest = measure_attrs
+        .iter()
+        .any(|a| a.full.as_deref().and_then(|f| f.multirest).is_some());
+    if !has_pitched && !has_multirest && (tagged_notes.is_empty() || bar_rest_count == tagged_notes.len()) {
         tagged_notes.clear();
         measure_attrs.clear();
         seg_clefs.clear();
@@ -4220,6 +4668,35 @@ fn decode_inner(
             leading_clefs.len(),
             raw_max_staves,
         )
+        .or_else(|| {
+            // Resume-1: fold contiguous +1 clefless `<staff>` overflow onto
+            // `target_st = K - 1` as secondary voice <= 4 in both strict and
+            // lenient modes whenever `K >= 1`, `max_header_staves <= K`,
+            // overflow slot `st == K` carries zero explicit `seg_clefs`, and
+            // `(seen_part_tok || first_over_m > 0) && !sys_break_measures.contains(&first_over_m)`.
+            let hdr_k = leading_clefs.len();
+            if hdr_k >= 1 && max_header_staves <= hdr_k && raw_max_staves == hdr_k + 1 {
+                let first_over_m = measure_staff_counts
+                    .iter()
+                    .enumerate()
+                    .zip(populated.iter())
+                    .find_map(|((m_idx, &cnt), &is_pop)| {
+                        (is_pop && cnt > hdr_k).then_some(m_idx as u32)
+                    });
+                let overflow_has_clef = seg_clefs
+                    .iter()
+                    .any(|&(_, est, _, _, _, _)| est == Some(hdr_k));
+                if let Some(fom) = first_over_m {
+                    if !overflow_has_clef
+                        && (seen_part_tok || fom > 0)
+                        && !sys_break_measures.contains(&fom)
+                    {
+                        return Some(hdr_k);
+                    }
+                }
+            }
+            None
+        })
         .or_else(|| {
             if !lenient || leading_clefs.len() < 2 {
                 return None;
@@ -5045,7 +5522,7 @@ fn decode_inner(
     // tuplets (e.g. 7:4, 9:8, 11:8, 13:8) convert to exact integer ticks
     // without rounding drift or overlap clamping. Stays 480 whenever all
     // tuplets already divide 480 (straight, 3:2, 5:4, 6:4, 4:3, 2:3).
-    const MAX_AUTO_DIVISIONS: u64 = 480_480;
+    const MAX_AUTO_DIVISIONS: u64 = 8_168_160;
     let gcd_u64 = |mut a: u64, mut b: u64| -> u64 {
         while b != 0 {
             let t = a % b;

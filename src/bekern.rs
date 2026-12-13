@@ -121,6 +121,7 @@ fn is_header_tok(tok: &str) -> bool {
             "<schema:full>"
                 | "<schema:v1>"
                 | "<schema:v2a>"
+                | "<score_meta>"
                 | "<group>"
                 | "<part>"
                 | "<part_name>"
@@ -154,21 +155,461 @@ fn is_text_span_stop(tok: &str) -> bool {
         || is_text_span_start(tok)
 }
 
+fn is_at_anchor(tok: &str) -> Option<usize> {
+    tok.strip_prefix('@')
+        .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|r| r.parse::<usize>().ok())
+}
+
+fn is_dur_head_tok(tok: &str) -> bool {
+    matches!(
+        tok,
+        "breve"
+            | "whole"
+            | "half"
+            | "quarter"
+            | "eighth"
+            | "16th"
+            | "32nd"
+            | "64th"
+            | "128th"
+    )
+}
+
+/// Count pitched/unpitched noteheads (matching `decode.rs` `emitted_note_indices`
+/// / `sys_note_idx` anchors: excludes `rest`, `bar-rest`, and `grace` notes).
+fn count_noteheads_in_slice(toks: &[String]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let mut in_grace = false;
+    while i < toks.len() {
+        let t = toks[i].as_str();
+        if t == "<score_meta>" {
+            i += 1;
+            while i < toks.len() {
+                let p = toks[i].as_str();
+                i += 1;
+                if p == "</score_meta>" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if is_text_span_start(t) {
+            i += 1;
+            while i < toks.len() {
+                let p = toks[i].as_str();
+                if p == "</text_span>" {
+                    i += 1;
+                    break;
+                }
+                if is_text_span_stop(p) {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if t == "grace" || t == "grace-slash" {
+            in_grace = true;
+            i += 1;
+            continue;
+        }
+        if t == "rest" || t == "bar-rest" {
+            in_grace = false;
+            i += 1;
+            if t == "rest" && i < toks.len() && is_dur_head_tok(toks[i].as_str()) {
+                i += 1;
+            }
+            continue;
+        }
+        if t == "unpitched" {
+            if !in_grace {
+                count += 1;
+            }
+            in_grace = false;
+            i += 1;
+            if i < toks.len() && is_dur_head_tok(toks[i].as_str()) {
+                i += 1;
+            }
+            continue;
+        }
+        if is_dur_head_tok(t) {
+            if !in_grace {
+                count += 1;
+            }
+            in_grace = false;
+            i += 1;
+            continue;
+        }
+        if t == "chord" || t == "<chord>" {
+            // Chord inherits `in_grace` from its root, wait: if previous was not grace,
+            // next dur/unpitched is counted.
+            i += 1;
+            continue;
+        }
+        if is_barline_tok(t) || t == "<staff>" || t == "<sys>" {
+            in_grace = false;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn split_sys_music_and_l3(sys: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
+    // End-of-system Layer-3 spans (`<sys_lyr*>`, `<tempo>`, `<dir>`, `<reh>`, `<harm>`, `<fb>`).
+    // Walk from the start, keeping header/music tokens in `music` and collecting trailing
+    // Layer-3 spans that occur at the tail of the system (after all music/barlines).
+    let mut last_music_end = 0usize;
+    let mut i = 0usize;
+    while i < sys.len() {
+        let t = sys[i].as_str();
+        if t == "<score_meta>" {
+            i += 1;
+            while i < sys.len() {
+                let p = sys[i].as_str();
+                i += 1;
+                if p == "</score_meta>" {
+                    break;
+                }
+            }
+            last_music_end = i;
+            continue;
+        }
+        if is_text_span_start(t) && t != "<part_name>" {
+            i += 1;
+            while i < sys.len() {
+                let p = sys[i].as_str();
+                if p == "</text_span>" {
+                    i += 1;
+                    break;
+                }
+                if is_text_span_stop(p) {
+                    break;
+                }
+                i += 1;
+            }
+            while i < sys.len() && is_at_anchor(sys[i].as_str()).is_some() {
+                i += 1;
+            }
+            continue;
+        }
+        if t == "<part_name>" {
+            i += 1;
+            while i < sys.len() {
+                let p = sys[i].as_str();
+                if p == "</text_span>" {
+                    i += 1;
+                    break;
+                }
+                if is_text_span_stop(p) {
+                    break;
+                }
+                i += 1;
+            }
+            last_music_end = i;
+            continue;
+        }
+        i += 1;
+        last_music_end = i;
+    }
+    let music = sys[..last_music_end].to_vec();
+    let mut spans: Vec<Vec<String>> = Vec::new();
+    let mut j = last_music_end;
+    while j < sys.len() {
+        let t = sys[j].as_str();
+        if is_text_span_start(t) && t != "<part_name>" {
+            let start = j;
+            j += 1;
+            while j < sys.len() {
+                let p = sys[j].as_str();
+                if p == "</text_span>" {
+                    j += 1;
+                    break;
+                }
+                if is_text_span_stop(p) {
+                    break;
+                }
+                j += 1;
+            }
+            while j < sys.len() && is_at_anchor(sys[j].as_str()).is_some() {
+                j += 1;
+            }
+            spans.push(sys[start..j].to_vec());
+        } else {
+            j += 1;
+        }
+    }
+    (music, spans)
+}
+
+fn header_end_of_sys(toks: &[String]) -> usize {
+    let mut idx = 0usize;
+    while idx < toks.len() && is_header_tok(toks[idx].as_str()) {
+        let t = toks[idx].as_str();
+        if t == "<score_meta>" {
+            idx += 1;
+            while idx < toks.len() {
+                let p = toks[idx].as_str();
+                idx += 1;
+                if p == "</score_meta>" {
+                    break;
+                }
+            }
+        } else if t == "<group>" {
+            idx += 1;
+            if toks
+                .get(idx)
+                .is_some_and(|s| matches!(s.as_str(), "brace" | "bracket" | "barline"))
+            {
+                idx += 1;
+            }
+        } else if t == "<part_name>" {
+            idx += 1;
+            while idx < toks.len() {
+                let p = toks[idx].as_str();
+                if p == "</text_span>" {
+                    idx += 1;
+                    break;
+                }
+                if matches!(
+                    p,
+                    "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>" | "<staff>"
+                ) || p.starts_with("clef-")
+                    || is_barline_tok(p)
+                {
+                    break;
+                }
+                idx += 1;
+            }
+        } else if t == "<staff-def>" {
+            idx += 1;
+            if toks.get(idx).is_some_and(|s| {
+                s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
+            }) {
+                idx += 1;
+            }
+        } else if t == "<transpose>" {
+            if idx + 2 < toks.len()
+                && toks[idx + 1].parse::<i32>().is_ok()
+                && toks[idx + 2].parse::<i32>().is_ok()
+            {
+                idx += 3;
+            } else {
+                idx += 1;
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    idx
+}
+
+fn try_merge_partial_bar(prev_page: &mut Vec<String>, next_page: &mut Vec<String>) -> bool {
+    // Find S_last in prev_page (after its last `<sys>`).
+    let prev_sys_start = prev_page
+        .iter()
+        .rposition(|t| t == "<sys>")
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let s_last_slice = &prev_page[prev_sys_start..];
+    let (s_last_music, s_last_l3) = split_sys_music_and_l3(s_last_slice);
+    // Find `<partial_bar>` after the last closing barline in `s_last_music`.
+    let last_bar_pos = s_last_music.iter().rposition(|t| is_barline_tok(t));
+    let tail_start = last_bar_pos.map(|p| p + 1).unwrap_or(header_end_of_sys(&s_last_music));
+    let Some(pb_rel) = s_last_music[tail_start..].iter().position(|t| t == "<partial_bar>") else {
+        return false;
+    };
+    let pb_pos = tail_start + pb_rel;
+
+    // Find S_1 in next_page (before its first `<sys>`).
+    let next_sys_end = next_page
+        .iter()
+        .position(|t| t == "<sys>")
+        .unwrap_or(next_page.len());
+    let s1_slice = &next_page[..next_sys_end];
+    let (s1_music, s1_l3) = split_sys_music_and_l3(s1_slice);
+    let s1_hdr_end = header_end_of_sys(&s1_music);
+    if s1_music.get(s1_hdr_end).map(String::as_str) != Some("<partial_bar>") {
+        return false;
+    }
+    let s1_pb_start = s1_hdr_end + 1;
+    let s1_close_rel = s1_music[s1_pb_start..]
+        .iter()
+        .position(|t| is_barline_tok(t));
+    let (s1_pb_end, s1_close_bar, s1_rest_start) = match s1_close_rel {
+        Some(rel) => (
+            s1_pb_start + rel,
+            s1_music[s1_pb_start + rel].clone(),
+            s1_pb_start + rel + 1,
+        ),
+        None => (s1_music.len(), "bar".to_string(), s1_music.len()),
+    };
+
+    let s_last_complete = &s_last_music[..pb_pos];
+    let n_prev = count_noteheads_in_slice(s_last_complete);
+
+    let split_staves = |slice: &[String]| -> Vec<Vec<String>> {
+        let mut staves: Vec<Vec<String>> = vec![Vec::new()];
+        for tok in slice {
+            if tok == "<staff>" {
+                staves.push(Vec::new());
+            } else {
+                staves.last_mut().unwrap().push(tok.clone());
+            }
+        }
+        staves
+    };
+    let a_staves = split_staves(&s_last_music[pb_pos + 1..]);
+    let c_staves = split_staves(&s1_music[s1_pb_start..s1_pb_end]);
+    let a_counts: Vec<usize> = a_staves.iter().map(|s| count_noteheads_in_slice(s)).collect();
+    let c_counts: Vec<usize> = c_staves.iter().map(|s| count_noteheads_in_slice(s)).collect();
+    let k_partial: usize = c_counts.iter().sum();
+
+    let n_staves = a_staves.len().max(c_staves.len());
+    let mut merged_bar: Vec<String> = Vec::new();
+    for s in 0..n_staves {
+        if s > 0 {
+            merged_bar.push("<staff>".to_string());
+        }
+        let a_seg = a_staves.get(s).map(Vec::as_slice).unwrap_or(&[]);
+        let c_seg = c_staves.get(s).map(Vec::as_slice).unwrap_or(&[]);
+        merged_bar.extend_from_slice(a_seg);
+        if !c_seg.is_empty() {
+            // Insert `"voice-1"` on cross-page `<partial_bar>` voice switches.
+            let last_a_voice = a_seg.iter().rev().find(|t| t.starts_with("voice-"));
+            let c_starts_voice = c_seg.first().is_some_and(|t| t.starts_with("voice-"));
+            if last_a_voice.is_some_and(|v| v != "voice-1") && !c_starts_voice {
+                merged_bar.push("voice-1".to_string());
+            }
+            merged_bar.extend_from_slice(c_seg);
+        }
+    }
+    merged_bar.push(s1_close_bar);
+
+    // 3-part `@i` remap:
+    // (a) Shift `S_last`'s partial-bar `@i` on `s' > 0` by `+\sum_{u < s'} c_u`.
+    let mut new_s_last_l3: Vec<String> = Vec::new();
+    for span in s_last_l3 {
+        for tok in span {
+            if let Some(idx_val) = is_at_anchor(&tok) {
+                if idx_val >= n_prev {
+                    let local = idx_val - n_prev;
+                    let mut acc_a = 0usize;
+                    let mut staff_idx = 0usize;
+                    for (s, &ac) in a_counts.iter().enumerate() {
+                        if local < acc_a + ac {
+                            staff_idx = s;
+                            break;
+                        }
+                        acc_a += ac;
+                        staff_idx = s + 1;
+                    }
+                    let c_shift: usize = c_counts.iter().take(staff_idx).sum();
+                    new_s_last_l3.push(format!("@{}", idx_val + c_shift));
+                    continue;
+                }
+            }
+            new_s_last_l3.push(tok);
+        }
+    }
+
+    // (b) Hoist `S_1` spans with `@k < K_partial` to `S_last` with `@(N_prev + \sum_{u <= s'} a_u + k)`.
+    // (c) Decrement remaining `S_1` spans `@i >= K_partial` by `-K_partial`.
+    let mut remaining_s1_l3: Vec<String> = Vec::new();
+    for span in s1_l3 {
+        let anchors: Vec<usize> = span.iter().filter_map(|t| is_at_anchor(t)).collect();
+        let all_hoist = !anchors.is_empty() && anchors.iter().all(|&k| k < k_partial);
+        if all_hoist {
+            for tok in span {
+                if let Some(k) = is_at_anchor(&tok) {
+                    let mut acc_c = 0usize;
+                    let mut staff_idx = 0usize;
+                    for (s, &cc) in c_counts.iter().enumerate() {
+                        if k < acc_c + cc {
+                            staff_idx = s;
+                            break;
+                        }
+                        acc_c += cc;
+                        staff_idx = s + 1;
+                    }
+                    let a_prefix_incl: usize = a_counts.iter().take(staff_idx + 1).sum();
+                    new_s_last_l3.push(format!("@{}", n_prev + a_prefix_incl + k));
+                } else {
+                    new_s_last_l3.push(tok);
+                }
+            }
+        } else {
+            for tok in span {
+                if let Some(k) = is_at_anchor(&tok) {
+                    if k >= k_partial {
+                        remaining_s1_l3.push(format!("@{}", k - k_partial));
+                    } else {
+                        remaining_s1_l3.push(tok);
+                    }
+                } else {
+                    remaining_s1_l3.push(tok);
+                }
+            }
+        }
+    }
+
+    // Rebuild `prev_page` tail (`S_last`).
+    let mut new_s_last = s_last_complete.to_vec();
+    new_s_last.extend(merged_bar);
+    new_s_last.extend(new_s_last_l3);
+    prev_page.truncate(prev_sys_start);
+    prev_page.extend(new_s_last);
+
+    // Rebuild `next_page` (`S_1` + any `S_2..`).
+    let s1_rest = &s1_music[s1_rest_start..];
+    let tail_after_s1 = if next_sys_end < next_page.len() {
+        // Starts with `<sys> ...`
+        next_page[next_sys_end + 1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    if s1_rest.is_empty() && remaining_s1_l3.is_empty() {
+        // Omit empty `S_1` and its `<sys>` separator.
+        *next_page = tail_after_s1;
+    } else {
+        let mut rebuilt = s1_music[..s1_hdr_end].to_vec();
+        rebuilt.extend_from_slice(s1_rest);
+        rebuilt.extend(remaining_s1_l3);
+        if !tail_after_s1.is_empty() {
+            rebuilt.push("<sys>".to_string());
+            rebuilt.extend(tail_after_s1);
+        }
+        *next_page = rebuilt;
+    }
+    true
+}
+
 /// Stitch consecutive pages of `bekern+` / `bekern-full` into a single `<sys>`-joined stream.
 ///
 /// Walks `pages` in order, strips `<bos>`/`<pad>` (stopping each page at
 /// `<eos>`), tracks active per-staff `clef-*`, `key*`, `<transpose>`, and
-/// score `time-*` across each page, and when Page `p` (for `p > 0`) omits
-/// `time-*` (or per-staff `clef-*`/`key*`/`<transpose>`) in its opening header
-/// — as is standard engraving on Page 2+ — injects the carried-over header
-/// token(s) in canonical position (never before `<schema:*>`) before joining
+/// score `time-*` (including alternating dual meters with parity) across each
+/// page, skips duplicate `<score_meta>...</score_meta>` on Page 2+, merges
+/// cross-page `<partial_bar>` splits with 3-part `@i` remapping, and joins
 /// non-empty pages with `<sys>`.
 pub fn stitch_pages_bekern(pages: &[&str]) -> String {
     let mut active_clefs: Vec<&str> = Vec::new();
     let mut active_keys: Vec<Option<&str>> = Vec::new();
     let mut active_transposes: Vec<Option<(&str, &str)>> = Vec::new();
-    let mut active_time: Option<&str> = None;
-    let mut stitched_pages: Vec<Vec<&str>> = Vec::with_capacity(pages.len());
+    let mut active_time: Vec<&str> = Vec::new();
+    let mut measures_since_time_change: usize = 0;
+    let mut seen_score_meta = false;
+    let mut stitched_pages: Vec<Vec<String>> = Vec::with_capacity(pages.len());
+
+    fn emit_carried_time<'a>(out: &mut Vec<&'a str>, active_time: &[&'a str], parity: usize) {
+        if active_time.len() == 2 && parity % 2 == 1 {
+            out.push(active_time[1]);
+            out.push(active_time[0]);
+        } else {
+            out.extend_from_slice(active_time);
+        }
+    }
 
     for page in pages {
         let mut toks: Vec<&str> = Vec::new();
@@ -194,6 +635,18 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
             let t = toks[hdr_end];
             if matches!(t, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
                 hdr_end += 1;
+                if page_clefs.is_empty() {
+                    schema_end = hdr_end;
+                }
+            } else if t == "<score_meta>" {
+                hdr_end += 1;
+                while hdr_end < toks.len() {
+                    let p = toks[hdr_end];
+                    hdr_end += 1;
+                    if p == "</score_meta>" {
+                        break;
+                    }
+                }
                 if page_clefs.is_empty() {
                     schema_end = hdr_end;
                 }
@@ -266,13 +719,28 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
             }
         }
 
+        let parity = measures_since_time_change % 2;
         let mut page_out: Vec<&str> =
             Vec::with_capacity(toks.len() + active_clefs.len() * 5 + 4);
         if !stitched_pages.is_empty() {
             if page_clefs.is_empty() {
-                // Keep any leading `<schema:*>` token(s) first, then inject carried-over
-                // per-staff clefs/keys/transposes and time signature.
-                page_out.extend_from_slice(&toks[..schema_end]);
+                // Keep any leading `<schema:*>` token(s) first (skip duplicate `<score_meta>`).
+                let mut si = 0usize;
+                while si < schema_end {
+                    if toks[si] == "<score_meta>" {
+                        si += 1;
+                        while si < schema_end {
+                            let p = toks[si];
+                            si += 1;
+                            if p == "</score_meta>" {
+                                break;
+                            }
+                        }
+                    } else {
+                        page_out.push(toks[si]);
+                        si += 1;
+                    }
+                }
                 let had_explicit_key = page_keys.iter().any(Option::is_some);
                 let had_explicit_tr = page_transposes.iter().any(Option::is_some);
                 for st in 0..active_clefs.len() {
@@ -283,9 +751,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                     }
                     if st == 0 && !has_time {
-                        if let Some(t) = active_time {
-                            page_out.push(t);
-                        }
+                        emit_carried_time(&mut page_out, &active_time, parity);
                     }
                     if !had_explicit_tr {
                         if let Some((dia, chr)) = active_transposes.get(st).copied().flatten() {
@@ -302,9 +768,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                     }
                     if !has_time {
-                        if let Some(t) = active_time {
-                            page_out.push(t);
-                        }
+                        emit_carried_time(&mut page_out, &active_time, parity);
                     }
                 }
                 page_out.extend_from_slice(&toks[schema_end..hdr_end]);
@@ -323,7 +787,8 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                     has_tr: bool,
                     time_done: &mut bool,
                     active_keys: &[Option<&'a str>],
-                    active_time: Option<&'a str>,
+                    active_time: &[&'a str],
+                    parity: usize,
                     active_transposes: &[Option<(&'a str, &'a str)>],
                 ) {
                     if !has_k {
@@ -332,8 +797,11 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                     }
                     if st == 0 && !*time_done {
-                        if let Some(t) = active_time {
-                            out.push(t);
+                        if active_time.len() == 2 && parity % 2 == 1 {
+                            out.push(active_time[1]);
+                            out.push(active_time[0]);
+                        } else {
+                            out.extend_from_slice(active_time);
                         }
                         *time_done = true;
                     }
@@ -348,6 +816,17 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 let mut hi = 0usize;
                 while hi < hdr_end {
                     let t = toks[hi];
+                    if t == "<score_meta>" {
+                        hi += 1;
+                        while hi < hdr_end {
+                            let p = toks[hi];
+                            hi += 1;
+                            if p == "</score_meta>" {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     if matches!(t, "<group>" | "<part>" | "<part_name>" | "<staff-def>")
                         || t.starts_with("clef-")
                     {
@@ -360,7 +839,8 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                                     st_has_tr,
                                     &mut time_injected,
                                     &active_keys,
-                                    active_time,
+                                    &active_time,
+                                    parity,
                                     &active_transposes,
                                 );
                                 cur_st = None;
@@ -396,9 +876,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                                 st_has_key = true;
                             }
                             if st == 0 && !time_injected {
-                                if let Some(tm) = active_time {
-                                    page_out.push(tm);
-                                }
+                                emit_carried_time(&mut page_out, &active_time, parity);
                                 time_injected = true;
                             }
                         }
@@ -416,10 +894,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                     } else if t.starts_with("clef-") {
                         let next_st = match cur_st {
-                            None => {
-                                // Count how many clefs we've emitted so far.
-                                page_out.iter().filter(|x| x.starts_with("clef-")).count()
-                            }
+                            None => page_out.iter().filter(|x| x.starts_with("clef-")).count(),
                             Some(prev) => prev + 1,
                         };
                         cur_st = Some(next_st);
@@ -456,19 +931,48 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         st_has_tr,
                         &mut time_injected,
                         &active_keys,
-                        active_time,
+                        &active_time,
+                        parity,
                         &active_transposes,
                     );
                 }
                 if !time_injected {
-                    if let Some(tm) = active_time {
-                        page_out.push(tm);
-                    }
+                    emit_carried_time(&mut page_out, &active_time, parity);
                 }
             }
             page_out.extend_from_slice(&toks[hdr_end..]);
         } else {
-            page_out.extend_from_slice(&toks);
+            // Keep first `<score_meta>...</score_meta>`, skip any duplicates.
+            let mut ti = 0usize;
+            while ti < toks.len() {
+                if toks[ti] == "<score_meta>" {
+                    if !seen_score_meta {
+                        seen_score_meta = true;
+                        page_out.push(toks[ti]);
+                        ti += 1;
+                        while ti < toks.len() {
+                            let p = toks[ti];
+                            page_out.push(p);
+                            ti += 1;
+                            if p == "</score_meta>" {
+                                break;
+                            }
+                        }
+                    } else {
+                        ti += 1;
+                        while ti < toks.len() {
+                            let p = toks[ti];
+                            ti += 1;
+                            if p == "</score_meta>" {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    page_out.push(toks[ti]);
+                    ti += 1;
+                }
+            }
         }
 
         // Track active per-staff clefs/keys/transposes and score time across the
@@ -485,6 +989,17 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 hdr_clef_pos = 0;
                 body_staff = 0;
                 idx += 1;
+                continue;
+            }
+            if tok == "<score_meta>" {
+                idx += 1;
+                while idx < page_out.len() {
+                    let p = page_out[idx];
+                    idx += 1;
+                    if p == "</score_meta>" {
+                        break;
+                    }
+                }
                 continue;
             }
             if in_sys_header && is_header_tok(tok) {
@@ -543,8 +1058,16 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                     active_keys[st] = Some(tok);
                     idx += 1;
                 } else if tok.starts_with("time-") {
-                    active_time = Some(tok);
+                    let mut pair = vec![tok];
                     idx += 1;
+                    if let Some(&t2) = page_out.get(idx).filter(|s| s.starts_with("time-") && **s != tok) {
+                        pair.push(t2);
+                        idx += 1;
+                    }
+                    if active_time != pair {
+                        active_time = pair;
+                        measures_since_time_change = 0;
+                    }
                 } else if tok == "<transpose>" {
                     if let (Some(&dia), Some(&chr)) = (
                         page_out.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
@@ -582,6 +1105,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
             }
             if is_barline_tok(tok) {
                 body_staff = 0;
+                measures_since_time_change += 1;
             } else if tok == "<staff>" {
                 body_staff += 1;
             } else if tok.starts_with("clef-") {
@@ -601,7 +1125,17 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 }
                 active_keys[body_staff] = Some(tok);
             } else if tok.starts_with("time-") {
-                active_time = Some(tok);
+                let mut pair = vec![tok];
+                idx += 1;
+                if let Some(&t2) = page_out.get(idx).filter(|s| s.starts_with("time-") && **s != tok) {
+                    pair.push(t2);
+                    idx += 1;
+                }
+                if active_time != pair {
+                    active_time = pair;
+                    measures_since_time_change = 0;
+                }
+                continue;
             } else if tok == "<transpose>" {
                 if let (Some(&dia), Some(&chr)) = (
                     page_out.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
@@ -618,7 +1152,13 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
             idx += 1;
         }
 
-        stitched_pages.push(page_out);
+        let mut owned_page: Vec<String> = page_out.into_iter().map(String::from).collect();
+        if let Some(prev) = stitched_pages.last_mut() {
+            let _ = try_merge_partial_bar(prev, &mut owned_page);
+        }
+        if !owned_page.is_empty() {
+            stitched_pages.push(owned_page);
+        }
     }
 
     if stitched_pages.is_empty() {
@@ -632,7 +1172,9 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
         if idx > 0 {
             joined.push("<sys>");
         }
-        joined.extend_from_slice(p);
+        for tok in p {
+            joined.push(tok.as_str());
+        }
     }
     joined.join(" ")
 }
@@ -1186,7 +1728,99 @@ fn to_bekern_inner(
     let mut sys_lyrics: std::collections::BTreeMap<u32, Vec<(usize, String, String)>> =
         std::collections::BTreeMap::new();
     let mut sys_text_spans: Vec<(String, usize, String)> = Vec::new();
+    // W3C `<multirest> multirest-N <closing_barline>` collapse (in `Full` mode):
+    // emit without inline `bar-rest` so `decode.rs` unambiguously distinguishes
+    // collapsed W3C multirests from legacy uncollapsed streams, and propagate
+    // Measure `m+N-1`'s right barline when `m+1..=m+N-1` are contiguous pure
+    // rest bars across all staves with no mid-span attributes.
+    let mut collapsed_mr_head: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut collapsed_mr_tail: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut propagated_mr_bright: std::collections::HashMap<u32, String> =
+        std::collections::HashMap::new();
+    if full {
+        let mut by_meas: std::collections::BTreeMap<u32, Vec<&BekernNote>> =
+            std::collections::BTreeMap::new();
+        for ev in &evs {
+            by_meas.entry(ev.measure).or_default().push(ev);
+        }
+        let is_pure_rest_meas = |ms: &[&BekernNote]| -> bool {
+            !ms.is_empty()
+                && ms.iter().all(|ev| {
+                    ev.pitch.is_none()
+                        && !ev.full.as_deref().is_some_and(|f| f.unpitched)
+                        && !ev.grace
+                })
+        };
+        let has_mid_span_attr = |ms: &[&BekernNote]| -> bool {
+            ms.iter().any(|ev| {
+                ev.clef_change.is_some()
+                    || ev.key_change.is_some()
+                    || ev.time_change.is_some()
+                    || ev.volta.is_some()
+                    || ev.barline_left.is_some()
+                    || ev.dynamic.is_some()
+                    || ev.v2_dynamic.is_some()
+                    || !ev.extra_dynamics.is_empty()
+                    || ev.hairpin.is_some()
+                    || !ev.extra_hairpins.is_empty()
+                    || ev.ottava.is_some()
+                    || ev.full.as_deref().is_some_and(|f| {
+                        !f.navigation.is_empty()
+                            || !f.text_spans.is_empty()
+                            || f.transpose_change.is_some()
+                            || f.inst_change.is_some()
+                            || f.measure_repeat.is_some()
+                            || f.multirest.is_some()
+                    })
+            })
+        };
+        let meas_keys: Vec<u32> = by_meas.keys().copied().collect();
+        for m in meas_keys {
+            if collapsed_mr_tail.contains(&m) {
+                continue;
+            }
+            let Some(ms) = by_meas.get(&m) else { continue };
+            let mr_opt = skipped_multirest.get(&m).copied().or_else(|| {
+                ms.iter()
+                    .find_map(|ev| ev.full.as_deref().and_then(|f| f.multirest))
+            });
+            let Some(mr) = mr_opt.filter(|&n| n >= 2) else {
+                continue;
+            };
+            if !is_pure_rest_meas(ms) {
+                continue;
+            }
+            let all_tail_backed_pure = (1..mr).all(|off| {
+                let tm = m + off;
+                by_meas
+                    .get(&tm)
+                    .is_some_and(|tms| is_pure_rest_meas(tms) && !has_mid_span_attr(tms))
+            });
+            let none_tail_present = (1..mr).all(|off| !by_meas.contains_key(&(m + off)));
+            if all_tail_backed_pure {
+                collapsed_mr_head.insert(m);
+                for off in 1..mr {
+                    collapsed_mr_tail.insert(m + off);
+                }
+                if let Some(last_ms) = by_meas.get(&(m + mr - 1)) {
+                    if let Some(br) = last_ms
+                        .iter()
+                        .rev()
+                        .find_map(|ev| ev.barline_right.as_ref())
+                    {
+                        propagated_mr_bright.insert(m, br.clone());
+                    }
+                }
+            } else if none_tail_present {
+                collapsed_mr_head.insert(m);
+            }
+        }
+    }
+    let mut emitted_mr_head: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for e in evs {
+        if collapsed_mr_tail.contains(&e.measure) {
+            continue;
+        }
         // Flush a deferred stop at the first event that is not a
         // same-onset chord continuation of the stopped note. Grace
         // parity: only grace+grace pairs chord (a grace and its
@@ -1259,6 +1893,58 @@ fn to_bekern_inner(
         }
         if let Some(b) = &e.barline_right {
             pending_right = Some(b.clone());
+        }
+        if let Some(b) = propagated_mr_bright.remove(&e.measure) {
+            pending_right = Some(b);
+        }
+        if collapsed_mr_head.contains(&e.measure) {
+            if !emitted_mr_head.insert(e.measure) {
+                continue;
+            }
+            if let Some(b) = skipped_bleft.remove(&e.measure) {
+                out.push(b);
+            }
+            if let Some(b) = &e.barline_left {
+                out.push(b.clone());
+            }
+            if v2 {
+                if let Some(v) = skipped_volta.remove(&e.measure) {
+                    let norm = if v == "volta-1" || v.starts_with("volta-1,") {
+                        "volta-1"
+                    } else {
+                        "volta-2"
+                    };
+                    out.push(norm.to_string());
+                }
+                if let Some(v) = &e.volta {
+                    let norm = if v == "volta-1" || v.starts_with("volta-1,") {
+                        "volta-1"
+                    } else {
+                        "volta-2"
+                    };
+                    out.push(norm.to_string());
+                }
+            }
+            if let Some(mr) = skipped_multirest
+                .remove(&e.measure)
+                .or_else(|| e.full.as_deref().and_then(|ef| ef.multirest))
+            {
+                out.push("<multirest>".to_string());
+                out.push(format!("multirest-{mr}"));
+            }
+            if let Some(navs) = skipped_nav.remove(&e.measure) {
+                out.extend(navs);
+            }
+            if let Some(ef) = e.full.as_deref() {
+                for nav in &ef.navigation {
+                    out.push(nav.clone());
+                }
+                for (tag, text) in &ef.text_spans {
+                    sys_text_spans.push((tag.clone(), sys_note_idx, text.clone()));
+                }
+            }
+            prev = Some((e.measure, e.onset, e.staff, e.voice, false, false, 0));
+            continue;
         }
         // Measure-opening barline and volta markers precede staff/voice markers.
         if let Some(b) = skipped_bleft.remove(&e.measure) {

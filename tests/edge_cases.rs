@@ -641,9 +641,9 @@ fn r2_decode_active_transposes_and_part_name_stop_guard() {
 
 #[test]
 fn r2_parse_score_caps_xml_escaping_and_mscx_instrument_change() {
-    // Cap divisions > 16384 and beats > 256 and invalid measure_attrs.time
+    // Cap divisions > 8_168_160 and beats > 256 and invalid measure_attrs.time
     let mut bad_div = ScoreInput {
-        divisions: 20_000,
+        divisions: 8_168_161,
         notes: vec![NoteInput::note("C4", 0.0, 4.0)],
         ..Default::default()
     };
@@ -1138,4 +1138,76 @@ fn build_deflated_bomb_mscz(
         zip.finish().unwrap();
     }
     buf.into_inner()
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn errata_underfill_with_sibling_bar_rest_isolates_measure_and_no_shift() {
+    let bekern = "<schema:full> clef-G-2 time-4-4 clef-F-4 time-4-4 half C 4 dot eighth D 4 <staff> bar-rest bar whole C 4 <staff> bar-rest bar";
+    let input = mscz::decode::decode_bekern(bekern).unwrap();
+    let (score, _) = mscz::parse_score(&input).unwrap();
+    let wins = score.measure_windows();
+    assert!(((wins[0].1 - wins[0].0) as f64 / score.divisions as f64 - 3.5).abs() < 1e-6);
+    assert!(((wins[1].1 - wins[1].0) as f64 / score.divisions as f64 - 4.0).abs() < 1e-6);
+    let mut xml_losses = mscz::LossTable::default();
+    let xml = mscz::to_musicxml(&score, &mut xml_losses);
+    assert!(xml.contains("printed_meter_mismatch"));
+    assert!(!mscz::has_errors(&mscz::validate_musicxml(&xml)));
+    let mut mscx_losses = mscz::LossTable::default();
+    assert!(!mscz::to_mscx(&score, &mut mscx_losses).contains("<Measure len=\"0/1\">"));
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn cutaway_reduced_and_expanded_staves_and_tempo_at_bar2_staff0() {
+    let p1 = "<schema:full> <score_meta> title Foo </score_meta> <part> <part_name> Fl </text_span> <staff-def> clef-G-2 time-4-4 <part> <part_name> Vc </text_span> <staff-def> clef-F-4 time-4-4 bar-rest <staff> whole C 3 bar whole G 4 <staff> whole C 3 bar <tempo> @0 Allegretto </text_span>";
+    let p2 = "<schema:full> <score_meta> title Foo </score_meta> <part> <part_name> Fl </text_span> <staff-def> clef-G-2 whole A 4 bar";
+    let stitched = mscz::wasm::stitch_uni_bekern(&format!("{p1} <sys> {p2}"));
+    assert!(stitched.starts_with("<schema:full> <score_meta>"));
+    assert!(stitched.contains("<sys>"));
+    let input = mscz::decode::decode_bekern(&stitched).unwrap();
+    let (score, _) = mscz::parse_score(&input).unwrap();
+    assert_eq!(score.measure_count(), 3);
+    let mut losses = mscz::LossTable::default();
+    assert!(mscz::to_musicxml(&score, &mut losses).contains("Allegretto")); // Bar-2 Staff-0 @0 must stay at Bar 2
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn resume1_overflow_folding_and_multirest_17_tuplet_eof_flush() {
+    let overflow = "<schema:full> clef-G-2 time-4-4 whole C 4 bar whole D 4 <staff> whole E 4 bar";
+    assert_eq!(mscz::decode::decode_bekern(overflow).unwrap().parts.len(), 1);
+    let multirest = "<schema:full> clef-G-2 time-4-4 <multirest> multirest-4 bar whole C 4 bar";
+    let mr_in = mscz::decode::decode_bekern(multirest).unwrap();
+    let (mr_score, _) = mscz::parse_score(&mr_in).unwrap();
+    assert_eq!(mr_score.measure_count(), 5);
+    let tup17 = "<schema:full> clef-G-2 time-4-4 tup-open 17 : 16 ".to_owned() + &"16th C 4 ".repeat(17) + "tup-close";
+    let t_in = mscz::decode::decode_bekern(&tup17).unwrap();
+    let (s17, _) = mscz::parse_score(&t_in).unwrap();
+    assert_eq!(s17.measure_count(), 1);
+    assert!(s17.divisions <= 8_168_160);
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn alternating_dual_meter_and_cross_page_partial_bar_at_remap() {
+    // Alternating dual meter `time-3-4 time-2-4` alternates 3.0 and 2.0 beats per measure.
+    let alt = "<schema:full> clef-G-2 time-3-4 time-2-4 half C 4 dot bar half D 4 bar half E 4 dot bar";
+    let alt_in = mscz::decode::decode_bekern(alt).unwrap();
+    let (alt_score, _) = mscz::parse_score(&alt_in).unwrap();
+    let wins = alt_score.measure_windows();
+    assert_eq!(wins.len(), 3);
+    assert!(((wins[0].1 - wins[0].0) as f64 / alt_score.divisions as f64 - 3.0).abs() < 1e-6);
+    assert!(((wins[1].1 - wins[1].0) as f64 / alt_score.divisions as f64 - 2.0).abs() < 1e-6);
+    assert!(((wins[2].1 - wins[2].0) as f64 / alt_score.divisions as f64 - 3.0).abs() < 1e-6);
+
+    // Cross-page `<partial_bar>` merges partial staves, remaps `@i`, and omits empty S1.
+    let p1 = "<schema:full> clef-G-2 time-4-4 whole C 4 bar <partial_bar> half D 4 <dir> @1 p </text_span>";
+    let p2 = "<schema:full> clef-G-2 <partial_bar> half E 4 bar <dir> @0 f </text_span>";
+    let stitched = mscz::bekern::stitch_pages_bekern(&[p1, p2]);
+    assert!(!stitched.contains("<sys>"), "empty S1 must be omitted: {stitched}");
+    assert!(stitched.contains("@2 f"), "hoisted @0 must remap to @(1 + 1 + 0) = @2: {stitched}");
+    let dec = mscz::decode::decode_bekern(&stitched).unwrap();
+    let (sc, _) = mscz::parse_score(&dec).unwrap();
+    assert_eq!(sc.measure_count(), 2);
 }

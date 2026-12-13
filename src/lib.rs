@@ -163,6 +163,9 @@ pub struct FullNoteExt {
     /// Multi-verse lyrics: `(verse, syllabic, text, extend)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lyrics: Vec<(u32, Option<String>, String, bool)>,
+    /// True when this rest originated from a whole-measure rest (`bar-rest` / `<rest measure="yes"/>`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measure_rest: bool,
 }
 
 /// Optional `bekern-full` (Layer 0) part/staff extensions.
@@ -202,6 +205,11 @@ pub struct FullMeasureExt {
     /// the pickup bar with trailing rests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup_beats: Option<f64>,
+    /// Exact printed duration in beats of an irregular (errata/cadenza) measure
+    /// when `!pickup && |actual - nominal| > 1e-6`, isolating the measure
+    /// without shifting downstream measure numbers or barlines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_beats: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multirest: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -539,6 +547,7 @@ pub struct ScoreNote {
     pub dur_ticks: i64,
     pub voice: u32,
     pub rest: bool,
+    pub measure_rest: bool,
     pub lyric: Option<String>,
     pub grace: bool,
     pub grace_group: Option<u32>,
@@ -589,6 +598,14 @@ pub struct Score {
     pub measure_attrs: Vec<MeasureAttr>,
 }
 
+/// Canonical rational tick-grid snap (`8_168_160 = 480_480 * 17`) shared across
+/// `decode.rs`, `Score::measure_windows()`, and `musicxml_import.rs`.
+pub(crate) const RATIONAL_SNAP_GRID: f64 = 8_168_160.0;
+
+pub(crate) fn snap_actual_beats(beats: f64) -> f64 {
+    (beats * RATIONAL_SNAP_GRID).round() / RATIONAL_SNAP_GRID
+}
+
 impl Score {
     pub fn measure_ticks(&self) -> i64 {
         let num = self.beats as i128 * self.divisions as i128 * 4;
@@ -627,7 +644,24 @@ impl Score {
             let nominal_128 =
                 (beats as i128 * self.divisions as i128 * 4 / beat_type.max(1) as i128).max(1);
             let nominal = nominal_128.min(i64::MAX as i128) as i64;
-            let next_cur = cur as i128 + nominal as i128;
+            let full_ext = measure_attr(self, m)
+                .and_then(|a| a.full.as_deref())
+                .or_else(|| {
+                    self.parts
+                        .iter()
+                        .find_map(|p| part_measure_attr(p, m).and_then(|a| a.full.as_deref()))
+                });
+            let step_ticks = match full_ext {
+                Some(f) if !f.pickup => match f.actual_beats {
+                    Some(ab) if ab > 1e-6 => {
+                        let ab_s = snap_actual_beats(ab);
+                        ((ab_s * self.divisions as f64).round() as i64).max(1)
+                    }
+                    _ => nominal,
+                },
+                _ => nominal,
+            };
+            let next_cur = cur as i128 + step_ticks as i128;
             if next_cur >= end as i128 || next_cur > i64::MAX as i128 {
                 break;
             }
@@ -638,7 +672,8 @@ impl Score {
     }
 
     /// Per-measure `[start_ticks, end_ticks)` windows respecting any
-    /// mid-stream time-signature changes in `measure_attrs`.
+    /// mid-stream time-signature changes, pickups, and isolated `actual_beats`
+    /// errata measures in `measure_attrs`.
     pub fn measure_windows(&self) -> Vec<(i64, i64)> {
         let end = self
             .parts
@@ -660,25 +695,37 @@ impl Score {
             let nominal_128 =
                 (beats as i128 * self.divisions as i128 * 4 / beat_type.max(1) as i128).max(1);
             let nominal = nominal_128.min(i64::MAX as i128) as i64;
-            let pickup_beats = measure_attr(self, m)
+            let full_ext = measure_attr(self, m)
                 .and_then(|a| a.full.as_deref())
-                .filter(|f| f.pickup)
-                .and_then(|f| f.pickup_beats)
                 .or_else(|| {
-                    self.parts.iter().find_map(|p| {
-                        part_measure_attr(p, m)
-                            .and_then(|a| a.full.as_deref())
-                            .filter(|f| f.pickup)
-                            .and_then(|f| f.pickup_beats)
-                    })
+                    self.parts
+                        .iter()
+                        .find_map(|p| part_measure_attr(p, m).and_then(|a| a.full.as_deref()))
                 });
-            let mlen = match pickup_beats {
-                Some(pb) if pb > 1e-6 => ((pb * self.divisions as f64).round() as i64).clamp(1, nominal),
-                _ => nominal,
+            let (mlen, advance) = match full_ext {
+                Some(f) if f.pickup => {
+                    let ml = match f.pickup_beats {
+                        Some(pb) if pb > 1e-6 => {
+                            let pb_s = snap_actual_beats(pb);
+                            ((pb_s * self.divisions as f64).round() as i64).clamp(1, nominal)
+                        }
+                        _ => nominal,
+                    };
+                    (ml, nominal)
+                }
+                Some(f) => match f.actual_beats {
+                    Some(ab) if ab > 1e-6 => {
+                        let ab_s = snap_actual_beats(ab);
+                        let ml = ((ab_s * self.divisions as f64).round() as i64).max(1);
+                        (ml, ml)
+                    }
+                    _ => (nominal, nominal),
+                },
+                None => (nominal, nominal),
             };
             let end_w = (cur as i128 + mlen as i128).min(i64::MAX as i128) as i64;
             windows.push((cur, end_w));
-            let next_cur = cur as i128 + nominal as i128;
+            let next_cur = cur as i128 + advance as i128;
             if next_cur >= end as i128 || next_cur > i64::MAX as i128 {
                 break;
             }
@@ -985,7 +1032,7 @@ pub fn score_pitched_count(score: &Score) -> usize {
 /// Approximations (`LossTable`): microtone rounding, duration quantisation,
 /// overlap clamping/drops, inserted gap rests.
 pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
-    const MAX_DIVISIONS: u32 = 16_384;
+    const MAX_DIVISIONS: u32 = 8_168_160;
     const MAX_TIME_BEATS: u32 = 256;
     if input.divisions == 0 || input.divisions > MAX_DIVISIONS {
         return Err(format!(
@@ -1144,6 +1191,7 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
                         dur_ticks: dur,
                         voice: n.voice,
                         rest: true,
+                        measure_rest: n.full.as_deref().is_some_and(|f| f.measure_rest),
                         lyric: n.lyric.clone(),
                         grace: n.grace,
                         grace_group: n.grace_group,
@@ -1187,6 +1235,7 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
                     dur_ticks: dur,
                     voice: n.voice,
                     rest: false,
+                    measure_rest: false,
                     lyric: n.lyric.clone(),
                     grace: n.grace,
                     grace_group: n.grace_group,
@@ -1504,7 +1553,7 @@ struct Segment {
 /// filled with rests in the primary voice and hidden `<forward>` skips
 /// in secondary polyphonic voices; every emitted voice sums to `measure_ticks`.
 fn layout_part(
-    _score: &Score,
+    score: &Score,
     part: &Part,
     windows: &[(i64, i64)],
     losses: &mut LossTable,
@@ -1525,7 +1574,17 @@ fn layout_part(
     let mut voice_head: Vec<usize> = vec![0; part.voices.len()];
 
     let mut result: Vec<Vec<(u32, Vec<Segment>)>> = Vec::with_capacity(windows.len());
+    let mut cur_beats = score.beats;
+    let mut cur_beat_type = score.beat_type;
     for (m, &(m0, m1)) in windows.iter().enumerate() {
+        if let Some(t) = measure_attr(score, m as u32 + 1).and_then(|a| a.time) {
+            cur_beats = t.beats;
+            cur_beat_type = t.beat_type;
+        }
+        let nominal = ((cur_beats as i128 * score.divisions as i128 * 4
+            / cur_beat_type.max(1) as i128)
+            .max(1)
+            .min(i64::MAX as i128)) as i64;
         let mut voices: Vec<(u32, Vec<Segment>)> = Vec::new();
         for (vi, v) in part.voices.iter().enumerate() {
             let vg = &by_voice[vi];
@@ -1610,6 +1669,7 @@ fn layout_part(
                             dur_ticks: ss - cursor,
                             voice: *v,
                             rest: true,
+                            measure_rest: false,
                             lyric: None,
                             grace: false,
                             grace_group: None,
@@ -1637,16 +1697,18 @@ fn layout_part(
                 filled.push(s);
             }
             if cursor < m1 {
-                filled.push(Segment {
+                let nom_end = m0.saturating_add(nominal);
+                let make_pad = |start_t: i64, dur_t: i64, is_fwd: bool, is_mr: bool| Segment {
                     note: ScoreNote {
                         step: 'C',
                         alter: 0,
                         octave: 4,
                         midi: 60,
-                        start_ticks: cursor,
-                        dur_ticks: m1 - cursor,
+                        start_ticks: start_t,
+                        dur_ticks: dur_t,
                         voice: *v,
                         rest: true,
+                        measure_rest: is_mr,
                         lyric: None,
                         grace: false,
                         grace_group: None,
@@ -1661,13 +1723,30 @@ fn layout_part(
                         full: None,
                     },
                     chord: false,
-                    dur_ticks: m1 - cursor,
+                    dur_ticks: dur_t,
                     tie_in: false,
                     tie_out: false,
-                    forward: is_secondary,
-                });
-                if !is_secondary {
+                    forward: is_fwd,
+                };
+                if !is_secondary && m1 > nom_end && cursor < nom_end {
+                    // Overfull errata bar where this sibling staff is underfilled:
+                    // visible rest up to `m0 + nominal`, hidden `<forward>` pad to `m1`.
+                    filled.push(make_pad(cursor, nom_end - cursor, false, cursor == m0));
+                    filled.push(make_pad(nom_end, m1 - nom_end, true, false));
                     rest_inserted = true;
+                } else if !is_secondary && m1 > nom_end && cursor >= nom_end {
+                    // Sibling staff already reached nominal bar length: hidden pad to `m1`.
+                    filled.push(make_pad(cursor, m1 - cursor, true, false));
+                } else {
+                    filled.push(make_pad(
+                        cursor,
+                        m1 - cursor,
+                        is_secondary,
+                        !is_secondary && cursor == m0,
+                    ));
+                    if !is_secondary {
+                        rest_inserted = true;
+                    }
                 }
             }
             if rest_inserted {
@@ -2247,7 +2326,11 @@ fn push_note_xml(
         out.push_str("        <chord/>\n");
     }
     if seg.note.rest {
-        out.push_str("        <rest/>\n");
+        if seg.note.measure_rest {
+            out.push_str("        <rest measure=\"yes\"/>\n");
+        } else {
+            out.push_str("        <rest/>\n");
+        }
     } else {
         write_note_pitch_xml(out, seg, staff_unpitched);
     }
@@ -3242,19 +3325,23 @@ fn push_voice_with_timed_events(
                 ti += 1;
             }
         }
-        push_note_xml(
-            out,
-            s,
-            divisions,
-            losses,
-            part_name,
-            None,
-            staff_num,
-            &mut tremolo_2n_open,
-            tuplet_edges[si],
-            is_percussion_clef(*active_clef_sign),
-            acc_state,
-        );
+        if s.forward {
+            push_forward_xml(out, s.dur_ticks, s.note.voice, staff_num);
+        } else {
+            push_note_xml(
+                out,
+                s,
+                divisions,
+                losses,
+                part_name,
+                None,
+                staff_num,
+                &mut tremolo_2n_open,
+                tuplet_edges[si],
+                is_percussion_clef(*active_clef_sign),
+                acc_state,
+            );
+        }
         if !s.chord && !s.note.grace {
             cur_off = cur_off.max(seg_off + s.dur_ticks);
         }
@@ -3584,6 +3671,8 @@ pub fn to_musicxml_version(
         let mut open_volta: Option<String> = None;
         let mut active_clef_sign = part.clef_sign.unwrap_or('G');
         let mut active_key = part.key_fifths.unwrap_or(score.key_fifths);
+        let mut active_beats = score.beats;
+        let mut active_beat_type = score.beat_type;
         let mut acc_state = MeasureAccState::new(active_key);
         for (m, voices) in layout.iter().enumerate() {
             let mlen = windows
@@ -3593,6 +3682,17 @@ pub fn to_musicxml_version(
             let m1 = m as u32 + 1;
             let s_attrs = measure_attr(score, m1);
             let p_attrs = part_measure_attr(part, m1);
+            if let Some(t) = p_attrs
+                .and_then(|a| a.time)
+                .or_else(|| s_attrs.and_then(|a| a.time))
+            {
+                active_beats = t.beats;
+                active_beat_type = t.beat_type;
+            }
+            let nominal_ticks = ((active_beats as i128 * score.divisions as i128 * 4
+                / active_beat_type.max(1) as i128)
+                .max(1)
+                .min(i64::MAX as i128)) as i64;
             if let Some(k) = p_attrs
                 .and_then(|a| a.key_fifths)
                 .or_else(|| s_attrs.and_then(|a| a.key_fifths))
@@ -3603,7 +3703,8 @@ pub fn to_musicxml_version(
             let m_full = p_attrs
                 .and_then(|a| a.full.as_deref())
                 .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
-            if m_full.is_some_and(|f| f.pickup) {
+            let is_pickup = m_full.is_some_and(|f| f.pickup);
+            if is_pickup {
                 let _ = writeln!(out, "    <measure number=\"0\" implicit=\"yes\">");
             } else {
                 let _ = writeln!(out, "    <measure number=\"{}\">", m + 1);
@@ -3753,6 +3854,9 @@ pub fn to_musicxml_version(
                     }
                     out.push_str("      </attributes>\n");
                 }
+            }
+            if !is_pickup && mlen != nominal_ticks {
+                out.push_str("      <direction><direction-type><other-direction print-object=\"no\">printed_meter_mismatch</other-direction></direction-type></direction>\n");
             }
             if let Some(mf) = m_full {
                 if mf.inst_change {
@@ -3940,6 +4044,8 @@ pub fn to_musicxml_version(
             .unwrap_or(score.key_fifths);
         let mut acc_state_hi = MeasureAccState::new(active_key_hi);
         let mut acc_state_lo = MeasureAccState::new(active_key_lo);
+        let mut active_beats = score.beats;
+        let mut active_beat_type = score.beat_type;
         for m in 0..n_measures {
             let mlen = windows
                 .get(m)
@@ -3949,6 +4055,14 @@ pub fn to_musicxml_version(
             let s_attrs = measure_attr(score, m1);
             let p1_attrs = part_measure_attr(part_hi, m1);
             let p2_attrs = part_measure_attr(part_lo, m1);
+            if let Some(t) = s_attrs.and_then(|a| a.time) {
+                active_beats = t.beats;
+                active_beat_type = t.beat_type;
+            }
+            let nominal_ticks = ((active_beats as i128 * score.divisions as i128 * 4
+                / active_beat_type.max(1) as i128)
+                .max(1)
+                .min(i64::MAX as i128)) as i64;
             if let Some(k) = p1_attrs
                 .and_then(|a| a.key_fifths)
                 .or_else(|| s_attrs.and_then(|a| a.key_fifths))
@@ -3967,7 +4081,8 @@ pub fn to_musicxml_version(
                 .and_then(|a| a.full.as_deref())
                 .or_else(|| p2_attrs.and_then(|a| a.full.as_deref()))
                 .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
-            if m_full.is_some_and(|f| f.pickup) {
+            let is_pickup = m_full.is_some_and(|f| f.pickup);
+            if is_pickup {
                 let _ = writeln!(out, "    <measure number=\"0\" implicit=\"yes\">");
             } else {
                 let _ = writeln!(out, "    <measure number=\"{}\">", m + 1);
@@ -4130,6 +4245,9 @@ pub fn to_musicxml_version(
                     }
                     out.push_str("      </attributes>\n");
                 }
+            }
+            if !is_pickup && mlen != nominal_ticks {
+                out.push_str("      <direction><direction-type><other-direction print-object=\"no\">printed_meter_mismatch</other-direction></direction-type></direction>\n");
             }
             if let Some(mf) = m_full {
                 if mf.inst_change {
@@ -4389,18 +4507,46 @@ pub fn to_musicxml_version(
                 .iter()
                 .map(|p| p.key_fifths.unwrap_or(score.key_fifths))
                 .collect();
+            let mut active_beats = score.beats;
+            let mut active_beat_type = score.beat_type;
             let mut acc_states: Vec<MeasureAccState> = active_keys
                 .iter()
                 .map(|&k| MeasureAccState::new(k))
                 .collect();
             for m in 0..n_measures {
+                let m0 = windows.get(m).map(|&(a, _)| a).unwrap_or(0);
                 let mlen = windows
                     .get(m)
                     .map(|&(a, b)| b - a)
                     .unwrap_or_else(|| score.measure_ticks());
                 let m1 = m as u32 + 1;
                 let s_attrs = measure_attr(score, m1);
-                let _ = writeln!(out, "    <measure number=\"{m1}\">");
+                if let Some(t) = s_attrs.and_then(|a| a.time) {
+                    active_beats = t.beats;
+                    active_beat_type = t.beat_type;
+                }
+                let nominal_ticks = ((active_beats as i128 * score.divisions as i128 * 4
+                    / active_beat_type.max(1) as i128)
+                    .max(1)
+                    .min(i64::MAX as i128)) as i64;
+                let m_full = group_parts
+                    .iter()
+                    .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.full.as_deref()))
+                    .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
+                let is_pickup = m_full.is_some_and(|f| f.pickup);
+                if is_pickup {
+                    let _ = writeln!(out, "    <measure number=\"0\" implicit=\"yes\">");
+                } else {
+                    let _ = writeln!(out, "    <measure number=\"{m1}\">");
+                }
+                if m > 0
+                    && (s_attrs.is_some_and(|a| a.new_system)
+                        || group_parts
+                            .iter()
+                            .any(|sp| part_measure_attr(sp, m1).is_some_and(|a| a.new_system)))
+                {
+                    out.push_str("      <print new-system=\"yes\"/>\n");
+                }
                 if m == 0 {
                     out.push_str("      <attributes>\n");
                     let _ = writeln!(out, "        <divisions>{}</divisions>", score.divisions);
@@ -4420,7 +4566,68 @@ pub fn to_musicxml_version(
                         write_clef_xml(&mut out, cs, cl, sp.clef_octave_change, Some((si + 1) as u32));
                         active_clefs[si] = cs;
                     }
+                    if let Some(mf) = m_full {
+                        if let Some(mr) = mf.multirest {
+                            let _ = writeln!(
+                                out,
+                                "        <measure-style><multiple-rest>{mr}</multiple-rest></measure-style>"
+                            );
+                        }
+                    }
                     out.push_str("      </attributes>\n");
+                } else {
+                    let key_change = group_parts
+                        .iter()
+                        .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.key_fifths))
+                        .or_else(|| s_attrs.and_then(|a| a.key_fifths));
+                    let time_change = s_attrs.and_then(|a| a.time);
+                    let clef_changes: Vec<(usize, &MeasureAttr)> = group_parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(si, sp)| {
+                            part_measure_attr(sp, m1)
+                                .filter(|a| {
+                                    a.clef_sign.is_some()
+                                        || a.clef_line.is_some()
+                                        || a.clef_octave_change.is_some()
+                                })
+                                .map(|a| (si, a))
+                        })
+                        .collect();
+                    let has_mr = m_full.is_some_and(|f| f.multirest.is_some());
+                    if key_change.is_some()
+                        || time_change.is_some()
+                        || !clef_changes.is_empty()
+                        || has_mr
+                    {
+                        out.push_str("      <attributes>\n");
+                        if let Some(k) = key_change {
+                            let _ = writeln!(out, "        <key><fifths>{k}</fifths></key>");
+                        }
+                        if let Some(t) = time_change {
+                            let _ = writeln!(
+                                out,
+                                "        <time><beats>{}</beats><beat-type>{}</beat-type></time>",
+                                t.beats, t.beat_type
+                            );
+                        }
+                        for (si, a) in clef_changes {
+                            let cs = a.clef_sign.unwrap_or(active_clefs[si]);
+                            let cl = a.clef_line.unwrap_or(if cs == 'F' { 4 } else { 2 });
+                            write_clef_xml(&mut out, cs, cl, a.clef_octave_change, Some((si + 1) as u32));
+                            active_clefs[si] = cs;
+                        }
+                        if let Some(mr) = m_full.and_then(|f| f.multirest) {
+                            let _ = writeln!(
+                                out,
+                                "        <measure-style><multiple-rest>{mr}</multiple-rest></measure-style>"
+                            );
+                        }
+                        out.push_str("      </attributes>\n");
+                    }
+                }
+                if !is_pickup && mlen != nominal_ticks {
+                    out.push_str("      <direction><direction-type><other-direction print-object=\"no\">printed_meter_mismatch</other-direction></direction-type></direction>\n");
                 }
                 let mut emitted_any_staff = false;
                 for (si, sp) in group_parts.iter().enumerate() {
@@ -4433,38 +4640,72 @@ pub fn to_musicxml_version(
                         active_keys[si] = k;
                     }
                     acc_states[si].reset_for_measure(active_keys[si]);
+                    let mut timed_si: Vec<(i64, &TimedEvent)> = Vec::new();
+                    if si == 0 {
+                        if let Some(a) = s_attrs {
+                            for te in &a.timed_events {
+                                let tick = (te.onset_beats * score.divisions as f64).round() as i64;
+                                timed_si.push((tick.max(0), te));
+                            }
+                        }
+                    }
+                    if let Some(a) = p_attrs {
+                        for te in &a.timed_events {
+                            let tick = (te.onset_beats * score.divisions as f64).round() as i64;
+                            timed_si.push((tick.max(0), te));
+                        }
+                    }
+                    timed_si.sort_by_key(|(tick, _)| *tick);
+                    dedup_timed_events(&mut timed_si);
                     let voices = layouts[si].get(m).map(Vec::as_slice).unwrap_or(&[]);
                     if voices.is_empty() {
+                        for &(_, te) in &timed_si {
+                            write_timed_event_xml(&mut out, te, Some(st_num), None);
+                        }
                         continue;
                     }
                     if emitted_any_staff {
                         let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
                     }
                     emitted_any_staff = true;
-                    let mut tremolo_2n_open = false;
+                    let measure_start_clef_si = active_clefs[si];
                     for (vi, (_vnum, segs)) in voices.iter().enumerate() {
                         if vi > 0 {
                             let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
-                        }
-                        let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
-                        for (s_i, s) in segs.iter().enumerate() {
-                            if s.forward {
-                                push_forward_xml(&mut out, s.dur_ticks, s.note.voice, Some(st_num));
-                            } else {
-                                push_note_xml(
-                                    &mut out,
-                                    s,
-                                    score.divisions,
-                                    losses,
-                                    &sp.name,
-                                    None,
-                                    Some(st_num),
-                                    &mut tremolo_2n_open,
-                                    tuplet_edges[s_i],
-                                    is_percussion_clef(active_clefs[si]),
-                                    &mut acc_states[si],
-                                );
+                            let mut tremolo_2n_open = false;
+                            let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
+                            for (s_i, s) in segs.iter().enumerate() {
+                                if s.forward {
+                                    push_forward_xml(&mut out, s.dur_ticks, s.note.voice, Some(st_num));
+                                } else {
+                                    push_note_xml(
+                                        &mut out,
+                                        s,
+                                        score.divisions,
+                                        losses,
+                                        &sp.name,
+                                        None,
+                                        Some(st_num),
+                                        &mut tremolo_2n_open,
+                                        tuplet_edges[s_i],
+                                        is_percussion_clef(measure_start_clef_si),
+                                        &mut acc_states[si],
+                                    );
+                                }
                             }
+                        } else {
+                            push_voice_with_timed_events(
+                                &mut out,
+                                segs,
+                                m0,
+                                score.divisions,
+                                losses,
+                                &sp.name,
+                                Some(st_num),
+                                &timed_si,
+                                &mut active_clefs[si],
+                                &mut acc_states[si],
+                            );
                         }
                     }
                 }
@@ -4893,6 +5134,7 @@ struct MscxItem<'a> {
     dur_ticks: i64,
     is_rest: bool,
     grace: bool,
+    forward: bool,
     members: Vec<&'a Segment>,
 }
 
@@ -4913,6 +5155,7 @@ fn group_voice_items(segs: &[Segment]) -> Vec<MscxItem<'_>> {
                 },
                 is_rest: true,
                 grace: head.note.grace,
+                forward: head.forward,
                 members: vec![head],
             });
             off += dur;
@@ -4935,6 +5178,7 @@ fn group_voice_items(segs: &[Segment]) -> Vec<MscxItem<'_>> {
             dur_ticks: dur_display,
             is_rest: false,
             grace: is_grace,
+            forward: false,
             members: run,
         });
         off += advance;
@@ -5416,9 +5660,17 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
             let mlen_num = measure_len_frac.num;
             let mlen_den = measure_len_frac.den;
 
+            let is_pickup = attrs
+                .and_then(|a| a.full.as_deref())
+                .is_some_and(|f| f.pickup)
+                || p_attrs
+                    .and_then(|a| a.full.as_deref())
+                    .is_some_and(|f| f.pickup);
             if is_irregular_measure {
                 let _ = writeln!(out, "      <Measure len=\"{mlen_num}/{mlen_den}\">");
-                out.push_str("        <irregular>1</irregular>\n");
+                if is_pickup {
+                    out.push_str("        <irregular>1</irregular>\n");
+                }
             } else {
                 out.push_str("      <Measure>\n");
             }
@@ -5812,8 +6064,15 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         && emitted_frac.is_zero()
                         && item.is_rest
                         && !item.grace
-                        && items.len() == 1
-                        && item.dur_ticks == mlen;
+                        && !item.forward
+                        && ((items.len() == 1 && item.dur_ticks == mlen)
+                            || (vi == 0
+                                && items.len() == 2
+                                && items[0]
+                                    .members
+                                    .first()
+                                    .is_some_and(|s| s.note.measure_rest)
+                                && items[1].forward));
 
                     if item.grace {
                         if item.is_rest {
@@ -5827,6 +6086,30 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     } else if !in_tuplet && !is_measure_rest && !rem.is_positive() {
                         // Measure is already full; drop excess trailing events rather than
                         // overflowing MuseScore 4's measure capacity.
+                        continue;
+                    }
+
+                    // Explicit hidden forward segment: decompose `item.dur_ticks` snapped
+                    // to `1/128` capped by `rem` with `<visible>0</visible>` (never
+                    // consuming full `rem` mid-bar in `vi > 0`).
+                    if !in_tuplet && !is_measure_rest && item.is_rest && item.forward {
+                        let raw_fwd = mscx_snap_dyadic_128(MscxFrac::new(
+                            item.dur_ticks.max(1) as i128,
+                            whole_ticks as i128,
+                        ));
+                        let fwd_frac = if raw_fwd <= rem { raw_fwd } else { rem };
+                        if fwd_frac.is_positive() {
+                            for (rdt, rdots) in mscx_decompose_rests(fwd_frac) {
+                                out.push_str("          <Rest>\n");
+                                out.push_str("            <visible>0</visible>\n");
+                                if rdots > 0 {
+                                    let _ = writeln!(out, "            <dots>{rdots}</dots>");
+                                }
+                                let _ = writeln!(out, "            <durationType>{rdt}</durationType>");
+                                out.push_str("            </Rest>\n");
+                            }
+                            emitted_frac = emitted_frac.add(fwd_frac);
+                        }
                         continue;
                     }
 
@@ -6099,10 +6382,10 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 if active_tuplet_end.is_some() {
                     out.push_str("          <endTuplet/>\n");
                 }
-                if vi == 0 {
+                if vi == 0 || !items.is_empty() {
                     let rem = measure_len_frac.sub(emitted_frac);
                     if rem.is_positive() {
-                        if emitted_frac.is_zero() {
+                        if vi == 0 && emitted_frac.is_zero() {
                             out.push_str("          <Rest>\n");
                             out.push_str("            <durationType>measure</durationType>\n");
                             if is_irregular_measure {
@@ -6121,6 +6404,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         } else {
                             for (rdt, rdots) in mscx_decompose_rests(rem) {
                                 out.push_str("          <Rest>\n");
+                                out.push_str("            <visible>0</visible>\n");
                                 if rdots > 0 {
                                     let _ = writeln!(out, "            <dots>{rdots}</dots>");
                                 }
@@ -6840,6 +7124,9 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
         ));
         return out;
     }
+    let init_divisions = divisions;
+    let init_beats = beats;
+    let init_beat_type = beat_type;
     let mut expected = beats.saturating_mul(divisions).saturating_mul(4) / beat_type;
     let mut pos = 0;
     let mut mnum = 0;
@@ -6847,6 +7134,12 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
     while let Some(mp) = xml[pos..].find("<measure") {
         mnum += 1;
         let mstart = pos + mp;
+        if xml[pos..mstart].contains("<part ") {
+            divisions = init_divisions;
+            beats = init_beats;
+            beat_type = init_beat_type;
+            expected = beats.saturating_mul(divisions).saturating_mul(4) / beat_type;
+        }
         let mend = match xml[mstart..].find("</measure>") {
             Some(e) => mstart + e,
             None => {
@@ -6960,6 +7253,7 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
                 k += 1;
             }
         }
+        let has_meter_mismatch = body.contains("printed_meter_mismatch");
         if is_implicit {
             if t <= 0 || t > expected {
                 out.push(error(
@@ -6968,10 +7262,18 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
                 ));
             }
         } else if t != expected {
-            out.push(error(
-                "xml-measure-sum",
-                format!("measure {mnum}: durations sum to {t} ticks, expected {expected}"),
-            ));
+            if has_meter_mismatch {
+                out.push(Issue {
+                    severity: "warning".to_string(),
+                    code: "xml-measure-sum".to_string(),
+                    message: format!("measure {mnum}: printed_meter_mismatch durations sum to {t} ticks, expected {expected}"),
+                });
+            } else {
+                out.push(error(
+                    "xml-measure-sum",
+                    format!("measure {mnum}: durations sum to {t} ticks, expected {expected}"),
+                ));
+            }
         }
         // Pitched-note completeness within this measure.
         let mut n = 0;

@@ -13,7 +13,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{FullPartExt, NoteInput, PartInput, ScoreInput, TimeSig, SCORE_DIVISIONS};
+use crate::{
+    FullMeasureExt, FullNoteExt, FullPartExt, MeasureAttr, NoteInput, PartInput, ScoreInput,
+    TimeSig, SCORE_DIVISIONS,
+};
 
 /// One page of a paginated import: 1-based page number plus its note list.
 #[derive(Debug, Clone)]
@@ -105,7 +108,7 @@ pub fn score_inputs_by_page(xml: &str) -> Result<Vec<PageScore>, String> {
                     parts,
                     notes: Vec::new(),
                     part_name: None,
-                    measure_attrs: Vec::new(),
+                    measure_attrs: doc.measure_attrs.clone(),
                 },
             }
         })
@@ -139,6 +142,7 @@ struct Doc {
     time: TimeSig,
     key_fifths: i32,
     parts: Vec<DocPart>,
+    measure_attrs: Vec<MeasureAttr>,
 }
 
 fn push_normalized_xml_char(out: &mut String, ch: char) {
@@ -306,7 +310,10 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
         },
         key_fifths: 0,
         parts: Vec::new(),
+        measure_attrs: Vec::new(),
     };
+    let mut measure_attrs_map: std::collections::BTreeMap<u32, MeasureAttr> =
+        std::collections::BTreeMap::new();
     let mut first_header = true;
     for part in elements(xml, "part") {
         let id = attr_value(part, "id").unwrap_or_default();
@@ -339,22 +346,47 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
         let mut nominal_beats: f64 = 0.0;
         let mut beats: u32 = 4;
         let mut beat_type: u32 = 4;
-        for meas in elements(part, "measure") {
+        let part_measures: Vec<&str> = elements(part, "measure");
+        let mut logical_m: u32 = 1;
+        for (mi, &meas) in part_measures.iter().enumerate() {
+            let open_end = meas.find('>').unwrap_or(meas.len());
+            let is_pickup = attr_value(&meas[..open_end], "implicit").as_deref() == Some("yes");
+            let cur_mnum = attr_value(&meas[..open_end], "number")
+                .and_then(|s| s.parse::<i64>().ok());
             let mut items = measure_items(meas);
+            let mut meas_multirest: Option<u32> = None;
+            let mut meas_time_change: Option<TimeSig> = None;
             // The signature in effect for this measure sets its nominal
             // length; attributes normally lead the measure body.
             for it in &items {
                 if let Item::Attributes(a) = it {
-                    if let Some(t) = &a.time {
+                    if let Some(t) = a.time {
+                        if t.beats != beats || t.beat_type != beat_type {
+                            meas_time_change = Some(t);
+                        }
                         beats = t.beats;
                         beat_type = t.beat_type;
                     }
+                    if let Some(mr) = a.multirest.filter(|&n| n >= 2) {
+                        meas_multirest = Some(mr);
+                    }
+                }
+            }
+            if logical_m > 1 {
+                if let Some(t) = meas_time_change {
+                    measure_attrs_map
+                        .entry(logical_m)
+                        .or_insert_with(|| MeasureAttr {
+                            measure: logical_m,
+                            ..Default::default()
+                        })
+                        .time = Some(t);
                 }
             }
             let barlen_beats = (beats as f64 * 4.0 / beat_type.max(1) as f64).max(0.0);
             let mstart_beats = cursor_beats.max(nominal_beats);
             let bar_end_beats = mstart_beats + barlen_beats;
-            let mut pitched_mend_beats = mstart_beats;
+            let mut mend_beats = mstart_beats;
             // Single document-time cursor in beats (MusicXML 3.1 model):
             // `<note>`, `<backup>`, and `<forward>` move this single cursor
             // and convert tick deltas using the active `dp.divisions` so
@@ -404,6 +436,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                     }
                     Item::Forward(d) => {
                         cur_beats += ticks_to_beats(d, dp.divisions);
+                        mend_beats = mend_beats.max(cur_beats);
                     }
                     Item::Note(n) => {
                         if n.grace {
@@ -432,6 +465,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                             if let Some(k) = key {
                                 if let Some(&idx) = ties.get(&k) {
                                     dp.notes[idx].note.dur += dur_beats;
+                                    mend_beats = mend_beats.max(start_beats + dur_beats);
                                     if !is_start {
                                         ties.remove(&k);
                                     }
@@ -441,7 +475,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                         }
                         let (pitch, rest) = match n.pitch {
                             Some((st, al, oc)) => {
-                                pitched_mend_beats = pitched_mend_beats.max(start_beats + dur_beats);
+                                mend_beats = mend_beats.max(start_beats + dur_beats);
                                 (Some(format!("{st}{}{oc}", accidental_suffix(al)?)), false)
                             }
                             None => (None, true),
@@ -450,15 +484,25 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                         // `print-object="no"` rests starting at or past the
                         // nominal bar end) advance `cur_beats` so `<backup>` rewinds
                         // cleanly, but must not be emitted or push the next
-                        // measure off the nominal barline grid (matches bekern).
+                        // measure off the nominal barline grid.
+                        if rest && n.print_object_no && start_beats >= bar_end_beats - 1e-9 {
+                            continue;
+                        }
                         let emit_dur_beats = if rest {
-                            if start_beats >= bar_end_beats - 1e-9 {
-                                continue;
+                            if n.print_object_no && start_beats + dur_beats > bar_end_beats + 1e-9 {
+                                (bar_end_beats - start_beats).max(0.0)
+                            } else {
+                                dur_beats
                             }
-                            dur_beats.min((bar_end_beats - start_beats).max(0.0))
                         } else {
                             dur_beats
                         };
+                        if rest && !n.print_object_no {
+                            mend_beats = mend_beats.max(start_beats + emit_dur_beats);
+                        }
+                        if emit_dur_beats <= 1e-9 {
+                            continue;
+                        }
                         dp.notes.push(RawNote {
                             page,
                             note: NoteInput {
@@ -467,6 +511,12 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                                 onset: start_beats,
                                 dur: emit_dur_beats,
                                 voice,
+                                full: n.measure_rest.then(|| {
+                                    Box::new(FullNoteExt {
+                                        measure_rest: true,
+                                        ..Default::default()
+                                    })
+                                }),
                                 ..Default::default()
                             },
                         });
@@ -480,11 +530,93 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                 }
             }
             first_header = false;
-            cursor_beats = pitched_mend_beats.max(cursor_beats);
-            nominal_beats += barlen_beats;
+            let actual = crate::snap_actual_beats((mend_beats - mstart_beats).max(0.0));
+            let has_meter_mismatch = meas.contains("printed_meter_mismatch");
+            let eff_pickup = is_pickup
+                || (mi == 0
+                    && !has_meter_mismatch
+                    && actual > 1e-6
+                    && actual < barlen_beats - 1e-6);
+            if eff_pickup {
+                if is_pickup && actual > 1e-6 && actual < barlen_beats - 1e-6 {
+                    let f = measure_attrs_map
+                        .entry(logical_m)
+                        .or_insert_with(|| MeasureAttr {
+                            measure: logical_m,
+                            ..Default::default()
+                        })
+                        .full
+                        .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                    f.pickup = true;
+                    f.pickup_beats = Some(actual);
+                }
+                cursor_beats = mend_beats.max(cursor_beats);
+                nominal_beats += barlen_beats;
+            } else if actual > 1e-6
+                && (actual > barlen_beats + 1e-6
+                    || (has_meter_mismatch && (actual - barlen_beats).abs() > 1e-6))
+            {
+                let f = measure_attrs_map
+                    .entry(logical_m)
+                    .or_insert_with(|| MeasureAttr {
+                        measure: logical_m,
+                        ..Default::default()
+                    })
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                f.actual_beats = Some(f.actual_beats.map_or(actual, |prev| prev.max(actual)));
+                cursor_beats = mstart_beats + actual;
+                nominal_beats += actual;
+            } else {
+                cursor_beats = mend_beats.max(cursor_beats);
+                nominal_beats += barlen_beats;
+            }
+            logical_m += 1;
+
+            // Pre-expand unbacked `<multiple-rest>cnt` strictly when unbacked:
+            // next `<measure>`'s `@number` jumps by `>= cnt`, OR `0` pure-rest
+            // `<measure>`s follow `<multiple-rest>cnt` (at EOF or before a pitched bar).
+            if let Some(cnt) = meas_multirest {
+                let next_meas = part_measures.get(mi + 1).copied();
+                let next_jumps = next_meas
+                    .and_then(|nm| {
+                        let e = nm.find('>').unwrap_or(nm.len());
+                        attr_value(&nm[..e], "number").and_then(|s| s.parse::<i64>().ok())
+                    })
+                    .zip(cur_mnum)
+                    .is_some_and(|(next_n, cur_n)| next_n - cur_n >= cnt as i64);
+                let zero_pure_rest_follows = match next_meas {
+                    None => true,
+                    Some(nm) => nm.contains("<step>") || nm.contains("<display-step>"),
+                };
+                if next_jumps || zero_pure_rest_follows {
+                    for _ in 1..cnt {
+                        let slot_start = cursor_beats.max(nominal_beats);
+                        dp.notes.push(RawNote {
+                            page,
+                            note: NoteInput {
+                                pitch: None,
+                                rest: true,
+                                onset: slot_start,
+                                dur: barlen_beats,
+                                voice: 1,
+                                full: Some(Box::new(FullNoteExt {
+                                    measure_rest: true,
+                                    ..Default::default()
+                                })),
+                                ..Default::default()
+                            },
+                        });
+                        cursor_beats = slot_start + barlen_beats;
+                        nominal_beats += barlen_beats;
+                        logical_m += 1;
+                    }
+                }
+            }
         }
         doc.parts.push(dp);
     }
+    doc.measure_attrs = measure_attrs_map.into_values().collect();
     if doc.parts.is_empty() {
         return Err("no parts found".to_string());
     }
@@ -562,6 +694,8 @@ struct NoteEv {
     tuplet_stop: Option<u32>,
     /// Whole-bar rest (`<rest measure="yes"/>`).
     measure_rest: bool,
+    /// True when `<note print-object="no">` (e.g. Finale/music21 invisible spacing rest).
+    print_object_no: bool,
     /// Optional `bekern-full` (Layers 1–3) note-level extensions.
     full: Option<Box<FullBekernNoteExt>>,
     /// Instrument ID (`<instrument id="..."/>`) for mid-score `<inst-change>` detection.
@@ -2849,6 +2983,7 @@ fn parse_note(s: &str) -> NoteEv {
         None => false,
     };
     let cue = has_open(s, "cue");
+    let print_object_no = is_hidden_element(s);
     let chord = has_open(s, "chord");
     let rest = has_open(s, "rest");
     let unpitched = !rest && has_open(s, "unpitched");
@@ -3134,6 +3269,7 @@ fn parse_note(s: &str) -> NoteEv {
         tuplet_start,
         tuplet_stop,
         measure_rest,
+        print_object_no,
         full,
         instrument_id,
     }
