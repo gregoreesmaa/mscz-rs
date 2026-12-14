@@ -2439,7 +2439,10 @@ fn write_clef_xml(
         'T' => out.push_str("TAB"),
         _ => out.push(sign),
     }
-    let _ = write!(out, "</sign><line>{line}</line>");
+    // Canonical MusicXML TAB clef line is 5 (6-line guitar/5-line TAB); line 2 is
+    // the G-clef default fallback that leaks when `<line>` is omitted or mispredicted.
+    let eff_line = if sign == 'T' && line == 2 { 5 } else { line };
+    let _ = write!(out, "</sign><line>{eff_line}</line>");
     if let Some(oct) = octave_change {
         if oct != 0 {
             let _ = write!(out, "<clef-octave-change>{oct}</clef-octave-change>");
@@ -8674,6 +8677,59 @@ mod tests {
             let issues = validate_musicxml(&xml);
             assert!(!has_errors(&issues), "{clef_tok}: MusicXML errors: {issues:?}");
         }
+    }
+
+    #[test]
+    fn tab_clef_line_canonicalizes_bogus_line2_to_line5_and_preserves_explicit_4_and_5() {
+        for clef_tok in ["clef-T-2", "clef-TAB-2"] {
+            let stream = format!(
+                "<schema:full> <part> <staff-def> lines-6 {clef_tok} key+0 time-4-4 voice-1 quarter E 4 bar"
+            );
+            let input = crate::decode::decode_bekern(&stream).expect("decode TAB-2 stream");
+            let (score, _) = parse_score(&input).expect("parse TAB-2 score");
+            let mut losses = LossTable::default();
+            let xml = to_musicxml(&score, &mut losses);
+            assert!(
+                xml.contains("<clef><sign>TAB</sign><line>5</line></clef>"),
+                "{clef_tok}: expected canonical <line>5</line>:\n{xml}"
+            );
+            assert!(
+                !xml.contains("<sign>TAB</sign><line>2</line>"),
+                "{clef_tok}: must not emit bogus <line>2</line> for TAB:\n{xml}"
+            );
+            let issues = validate_musicxml(&xml);
+            assert!(!has_errors(&issues), "{clef_tok}: MusicXML errors: {issues:?}");
+        }
+
+        // Explicit 4-line bass TAB (`clef-T-4`) must be preserved as `<line>4</line>`.
+        let bass_stream = "<schema:full> <part> <staff-def> lines-4 clef-T-4 key+0 time-4-4 voice-1 quarter E 2 bar";
+        let bass_input = crate::decode::decode_bekern(bass_stream).expect("decode TAB-4 stream");
+        let (bass_score, _) = parse_score(&bass_input).expect("parse TAB-4 score");
+        let bass_xml = to_musicxml(&bass_score, &mut LossTable::default());
+        assert!(
+            bass_xml.contains("<clef><sign>TAB</sign><line>4</line></clef>"),
+            "explicit clef-T-4 must preserve <line>4</line>:\n{bass_xml}"
+        );
+
+        // MusicXML import of `<clef><sign>TAB</sign></clef>` without `<line>` defaults to line 5.
+        let tab_no_line_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Guitar</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>TAB</sign></clef>
+        <staff-details><staff-lines>6</staff-lines></staff-details>
+      </attributes>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let headers = crate::musicxml_import::staff_headers(tab_no_line_xml).expect("parse TAB headers");
+        assert_eq!((headers[0].clef_sign, headers[0].clef_line), ('T', 5));
     }
 
     #[test]

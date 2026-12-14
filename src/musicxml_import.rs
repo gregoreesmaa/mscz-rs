@@ -2630,9 +2630,14 @@ fn parse_attributes(s: &str) -> AttrEv {
             let sign = tag_text(inner, "sign")
                 .and_then(|t| t.chars().next())
                 .unwrap_or('G');
+            let default_line = match sign {
+                'F' => 4,
+                'T' => 5,
+                _ => 2,
+            };
             let line = tag_text(inner, "line")
                 .and_then(|t| t.parse::<u32>().ok())
-                .unwrap_or(2);
+                .unwrap_or(default_line);
             let octave_change = tag_text(inner, "clef-octave-change")
                 .and_then(|t| t.parse::<i32>().ok())
                 .filter(|&v| v != 0);

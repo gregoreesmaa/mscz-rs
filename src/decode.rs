@@ -431,6 +431,9 @@ fn parse_clef_token(t: &str) -> Result<(char, u32, Option<i32>), String> {
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("bad clef token {t:?}"))?;
+    // Canonical MusicXML TAB clef line is 5 (6-line guitar/5-line TAB); line 2 is
+    // the G-clef default fallback that leaks when `<line>` is omitted or mispredicted.
+    let line = if sign == 'T' && line == 2 { 5 } else { line };
     let oct = match parts.next() {
         None => None,
         Some("8vb") => Some(-1),
@@ -2309,7 +2312,54 @@ fn decode_inner(
                         spans.push(Vec::new());
                     }
                     grace_run = false;
-                    i += 1;
+                    let mut next_i = i + 1;
+                    // On single-staff parts, models trained on mixed collapsed/uncollapsed
+                    // multirest corpora can emit `<multirest> multirest-N bar` (already
+                    // expanded into `N` whole-measure rest bars above) followed immediately
+                    // by `K` redundant pure `bar-rest` bars (optionally separated by `<sys>`).
+                    // Swallow those redundant trailing pure `bar-rest` bars so we do not
+                    // double-count the multirest span, while preserving multi-part/polyphonic
+                    // scores, attribute/direction-bearing rest bars, and non-multirest rest runs.
+                    if n_st == 1 && !stream_has_explicit_staff && barline_right_of(t).is_none() {
+                        let mut swallowed_sys = false;
+                        loop {
+                            let mut k = next_i;
+                            let mut bar_saw_sys = false;
+                            while toks.get(k) == Some(&"<sys>") {
+                                bar_saw_sys = true;
+                                k += 1;
+                            }
+                            if toks.get(k) == Some(&"voice-1") {
+                                k += 1;
+                            }
+                            if toks.get(k) != Some(&"bar-rest") {
+                                break;
+                            }
+                            k += 1;
+                            let Some(&end_tok) = toks.get(k) else {
+                                break;
+                            };
+                            if end_tok == "bar" {
+                                next_i = k + 1;
+                                swallowed_sys |= bar_saw_sys;
+                                continue;
+                            }
+                            if let Some(style) = barline_right_of(end_tok) {
+                                // Propagate closing section/final barline to the last expanded
+                                // multirest measure and stop swallowing past the section boundary.
+                                attr_for(&mut measure_attrs, measure).barline_right =
+                                    Some(style.to_string());
+                                next_i = k + 1;
+                                swallowed_sys |= bar_saw_sys;
+                                break;
+                            }
+                            break;
+                        }
+                        if swallowed_sys && next_i < toks.len() && toks[next_i] != "<sys>" {
+                            attr_for(&mut measure_attrs, measure + 1).new_system = true;
+                        }
+                    }
+                    i = next_i;
                     continue;
                 }
             }
@@ -9237,6 +9287,98 @@ mod tests {
             dec_cut.parts.len(),
             7,
             "legitimate cutaway score with 7-clef System 2 header must keep all 7 parts"
+        );
+    }
+
+    #[test]
+    fn multirest_swallows_redundant_trailing_bar_rests_on_single_staff() {
+        // 1. Single-staff `<multirest> multirest-6 bar` followed immediately by 3 `bar-rest bar`,
+        // `<sys>`, and 5 more `bar-rest bar` before real notes (single-multirest-01/02/03 pattern):
+        // must expand to 6 rest bars (NOT 6+8=14), preserving `<print new-system="yes"/>` on the
+        // following pitched measure.
+        let s1 = "clef-G-2 key+1 time-4-4 voice-1 whole D 4 bar <multirest> multirest-6 bar bar-rest bar bar-rest bar bar-rest bar <sys> bar-rest bar voice-1 bar-rest bar whole E 4 bar";
+        let (inp1, _) = super::decode_bekern_lenient(s1).expect("decode s1");
+        let (sc1, _) = crate::parse_score(&inp1).expect("parse s1");
+        let xml1 = crate::to_musicxml(&sc1, &mut crate::LossTable::default());
+        assert_eq!(
+            xml1.matches("<measure ").count(),
+            8,
+            "1 note + 6 multirest + 1 note = 8 measures (trailing redundant bar-rests swallowed):\n{xml1}"
+        );
+        assert!(xml1.contains("<multiple-rest>6</multiple-rest>"));
+        assert!(
+            xml1.contains("<measure number=\"8\">\n      <print new-system=\"yes\"/>")
+                || xml1.contains("<measure number=\"8\"><print new-system=\"yes\"/>"),
+            "system break from swallowed bar-rest must carry onto next real measure:\n{xml1}"
+        );
+
+        // 2. Trailing `bar-rest` ending on `bar-light-heavy` propagates final barline to last expanded bar.
+        let s2 = "clef-G-2 key+0 time-4-4 whole C 4 bar <multirest> multirest-4 bar bar-rest bar bar-rest bar-light-heavy";
+        let (inp2, _) = super::decode_bekern_lenient(s2).expect("decode s2");
+        let (sc2, _) = crate::parse_score(&inp2).expect("parse s2");
+        let xml2 = crate::to_musicxml(&sc2, &mut crate::LossTable::default());
+        assert_eq!(
+            xml2.matches("<measure ").count(),
+            5,
+            "1 note + 4 multirest = 5 measures:\n{xml2}"
+        );
+        assert!(
+            xml2.contains("<bar-style>light-heavy</bar-style>"),
+            "closing bar-final must propagate to measure 5:\n{xml2}"
+        );
+
+        // 3. Non-multirest whole-rest sequence must NOT be swallowed.
+        let s3 = "clef-G-2 key+0 time-4-4 whole C 4 bar bar-rest bar bar-rest bar bar-rest bar whole D 4 bar";
+        let (inp3, _) = super::decode_bekern_lenient(s3).expect("decode s3");
+        let (sc3, _) = crate::parse_score(&inp3).expect("parse s3");
+        let xml3 = crate::to_musicxml(&sc3, &mut crate::LossTable::default());
+        assert_eq!(
+            xml3.matches("<measure ").count(),
+            5,
+            "non-multirest whole-rest bars must be preserved:\n{xml3}"
+        );
+
+        // 4. Legacy uncollapsed multirest (`<multirest> multirest-3 bar-rest bar ...`) must NOT double-count.
+        let s4 = "clef-G-2 key+0 time-4-4 whole C 4 bar <multirest> multirest-3 bar-rest bar bar-rest bar bar-rest bar whole D 4 bar";
+        let (inp4, _) = super::decode_bekern_lenient(s4).expect("decode s4");
+        let (sc4, _) = crate::parse_score(&inp4).expect("parse s4");
+        let xml4 = crate::to_musicxml(&sc4, &mut crate::LossTable::default());
+        assert_eq!(
+            xml4.matches("<measure ").count(),
+            5,
+            "legacy uncollapsed multirest must stay 5 measures:\n{xml4}"
+        );
+
+        // 5. Attribute-bearing `bar-rest` bar after multirest must NOT be swallowed.
+        let s5 = "clef-G-2 key+0 time-4-4 whole C 4 bar <multirest> multirest-4 bar key+2 bar-rest bar whole D 4 bar";
+        let (inp5, _) = super::decode_bekern_lenient(s5).expect("decode s5");
+        let (sc5, _) = crate::parse_score(&inp5).expect("parse s5");
+        let xml5 = crate::to_musicxml(&sc5, &mut crate::LossTable::default());
+        assert_eq!(
+            xml5.matches("<measure ").count(),
+            7,
+            "key-change rest bar after multirest must be preserved:\n{xml5}"
+        );
+
+        // 6. Multi-staff score with `<multirest>` followed by a bar where another staff plays
+        // must NOT swallow the trailing bar.
+        let s6 = "clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 whole C 5 <staff> whole C 3 bar <multirest> multirest-2 bar bar-rest <staff> whole G 3 bar";
+        let (inp6, _) = super::decode_bekern_unmerged_lenient(s6).expect("decode s6");
+        let (sc6, _) = crate::parse_score(&inp6).expect("parse s6");
+        let xml6 = crate::to_musicxml(&sc6, &mut crate::LossTable::default());
+        assert_eq!(
+            sc6.parts.len(),
+            2,
+            "multi-staff score must keep 2 parts"
+        );
+        assert_eq!(
+            xml6.matches("<measure ").count(),
+            4,
+            "2-staff grand staff * 4 measures (1 + 2 multirest + 1 polyphonic bar) = 4 measures:\n{xml6}"
+        );
+        assert!(
+            xml6.contains("<step>G</step><octave>3</octave>"),
+            "polyphonic trailing bar after multirest must preserve G3 note:\n{xml6}"
         );
     }
 }
