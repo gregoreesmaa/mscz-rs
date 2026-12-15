@@ -2322,7 +2322,7 @@ fn decode_inner(
                     // not double-count the multirest span, while preserving multi-part/polyphonic
                     // scores, pitched/chord measures, repeat barlines, new `<multirest>` spans,
                     // attribute/direction-bearing rest bars, and non-multirest rest runs.
-                    if n_st == 1 && !stream_has_explicit_staff && barline_right_of(t).is_none() {
+                    if n_st == 1 && barline_right_of(t).is_none() {
                         let mut swallowed_sys = false;
                         loop {
                             let mut k = next_i;
@@ -2331,8 +2331,20 @@ fn decode_inner(
                                 bar_saw_sys = true;
                                 k += 1;
                             }
-                            if toks.get(k) == Some(&"voice-1") {
-                                k += 1;
+                            let mut saw_staff1 = false;
+                            let mut saw_voice1 = false;
+                            loop {
+                                match toks.get(k).copied() {
+                                    Some("staff-1") if !saw_staff1 => {
+                                        saw_staff1 = true;
+                                        k += 1;
+                                    }
+                                    Some("voice-1") if !saw_voice1 => {
+                                        saw_voice1 = true;
+                                        k += 1;
+                                    }
+                                    _ => break,
+                                }
                             }
                             let mut saw_rest = false;
                             loop {
@@ -9480,6 +9492,90 @@ mod tests {
             xml4.matches("<measure ").count(),
             7,
             "repeat-right rest bar after multirest must NOT be swallowed (1 + 4 + 1 + 1 = 7):\n{xml4}"
+        );
+    }
+
+    #[test]
+    fn multirest_swallows_schema_full_staff1_trailing_rests_and_preserves_multistaff() {
+        // 1. `<schema:full>` single-staff with `staff-1` + `<multirest> multirest-4 bar`
+        //    followed by trailing `staff-1 voice-1 bar-rest bar` (including across `<sys>`)
+        //    must swallow all redundant trailing rest bars (1 + 4 + 1 = 6 measures) while
+        //    preserving the following pitched measure and `<print new-system="yes"/>`.
+        let s1 = concat!(
+            "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ",
+            "staff-1 voice-1 whole C 4 bar ",
+            "staff-1 <multirest> multirest-4 bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "<sys> staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 whole E 4 bar"
+        );
+        let (inp1, _) = super::decode_bekern_lenient(s1).expect("decode s1");
+        let (sc1, _) = crate::parse_score(&inp1).expect("parse s1");
+        let xml1 = crate::to_musicxml(&sc1, &mut crate::LossTable::default());
+        assert_eq!(
+            xml1.matches("<measure ").count(),
+            6,
+            "schema:full single-staff 1 note + 4 multirest + 1 note = 6 measures:\n{xml1}"
+        );
+        assert!(xml1.contains("<multiple-rest>4</multiple-rest>"));
+        assert!(
+            xml1.contains("<step>E</step><octave>4</octave>"),
+            "following pitched note E4 must be preserved:\n{xml1}"
+        );
+        assert!(
+            xml1.contains("<measure number=\"6\">\n      <print new-system=\"yes\"/>")
+                || xml1.contains("<measure number=\"6\"><print new-system=\"yes\"/>"),
+            "system break from swallowed staff-1 bar-rest must carry onto measure 6:\n{xml1}"
+        );
+
+        // 2. Single-staff multirest in a stream where `stream_has_explicit_staff` is true
+        //    (e.g. `<staff>` appears later in the stream): redundant single-staff
+        //    `staff-1 voice-1 bar-rest bar` is swallowed, while a multi-staff bar
+        //    (`bar-rest <staff> whole G 3 bar`) is NEVER swallowed.
+        let s2 = concat!(
+            "<schema:full> clef-G-2 key+0 time-4-4 ",
+            "staff-1 voice-1 whole C 4 bar ",
+            "<multirest> multirest-4 bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "bar-rest <staff> whole G 3 bar"
+        );
+        let (inp2, _) = super::decode_bekern_unmerged_lenient(s2).expect("decode s2");
+        let (sc2, _) = crate::parse_score(&inp2).expect("parse s2");
+        let xml2 = crate::to_musicxml(&sc2, &mut crate::LossTable::default());
+        let p1_xml2 = xml2.split("<part id=\"P2\"").next().unwrap_or(&xml2);
+        assert_eq!(
+            p1_xml2.matches("<measure ").count(),
+            6,
+            "1 note + 4 multirest + 1 multi-staff bar = 6 measures in P1 (only single-staff trailing rests swallowed):\n{xml2}"
+        );
+        assert!(
+            xml2.contains("<step>G</step><octave>3</octave>"),
+            "multi-staff bar with <staff> must NOT be swallowed:\n{xml2}"
+        );
+
+        // 3. Multi-staff `<schema:full>` score (`n_st == 2`): swallower must not touch it.
+        let s3 = concat!(
+            "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ",
+            "<part> <staff-def> clef-F-4 key+0 time-4-4 ",
+            "whole C 5 <staff> whole C 3 bar ",
+            "<multirest> multirest-2 bar ",
+            "bar-rest <staff> whole G 3 bar"
+        );
+        let (inp3, _) = super::decode_bekern_unmerged_lenient(s3).expect("decode s3");
+        let (sc3, _) = crate::parse_score(&inp3).expect("parse s3");
+        let xml3 = crate::to_musicxml(&sc3, &mut crate::LossTable::default());
+        assert_eq!(sc3.parts.len(), 2, "multi-staff schema:full must keep 2 parts");
+        let p1_xml3 = xml3.split("<part id=\"P2\"").next().unwrap_or(&xml3);
+        assert_eq!(
+            p1_xml3.matches("<measure ").count(),
+            4,
+            "part 1 must have 1 + 2 multirest + 1 bar = 4 measures:\n{xml3}"
+        );
+        assert!(
+            xml3.contains("<step>G</step><octave>3</octave>"),
+            "multi-staff trailing bar must preserve G3 note:\n{xml3}"
         );
     }
 }
