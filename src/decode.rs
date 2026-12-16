@@ -2237,13 +2237,10 @@ fn decode_inner(
                     }
                     for off in 0..mr {
                         let m_cur = measure + off;
-                        if off > 0 {
-                            bar_start += barlen;
-                            measure_bar_starts.push(bar_start);
-                            measure_barlens.push(barlen);
-                            measure_staff_counts.push(n_st);
-                        } else if let Some(cnt) = measure_staff_counts.get_mut(m_cur as usize) {
-                            *cnt = (*cnt).max(n_st);
+                        if off == 0 {
+                            if let Some(cnt) = measure_staff_counts.get_mut(m_cur as usize) {
+                                *cnt = (*cnt).max(n_st);
+                            }
                         }
                         for st in 0..n_st {
                             let idx_before = tagged_notes.len();
@@ -2266,13 +2263,17 @@ fn decode_inner(
                                 .measure_rest = true;
                             bar_rest_count += 1;
                         }
-                        if let Some((ts0, ts1)) = alt_time_pair {
-                            if off + 1 < mr {
+                        if off + 1 < mr {
+                            bar_start += barlen;
+                            if let Some((ts0, ts1)) = alt_time_pair {
                                 alt_meter_parity ^= 1;
                                 let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
                                 barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
                                 attr_for(&mut measure_attrs, m_cur + 2).time = Some(next_ts);
                             }
+                            measure_bar_starts.push(bar_start);
+                            measure_barlens.push(barlen);
+                            measure_staff_counts.push(n_st);
                         }
                     }
                     if let Some(style) = barline_right_of(t) {
@@ -2701,12 +2702,16 @@ fn decode_inner(
         }
         // Layer 3 (`bekern-full`) end-of-system anchored text & lyric blocks.
         if t == "<sys_lyr>" || t == "<sys_lyr" || t.starts_with("<sys_lyr:") {
+            let parse_verse_tok = |s: &str| -> Option<u32> {
+                let digits = s.strip_prefix("v=").or_else(|| s.strip_prefix('v'))?;
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    digits.parse::<u32>().ok()
+                } else {
+                    None
+                }
+            };
             let verse = if t == "<sys_lyr>" {
-                if let Some(v) = toks
-                    .get(i + 1)
-                    .and_then(|s| s.strip_prefix("v="))
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
+                if let Some(v) = toks.get(i + 1).and_then(|s| parse_verse_tok(s)) {
                     i += 2;
                     v.max(1)
                 } else {
@@ -2716,9 +2721,8 @@ fn decode_inner(
             } else if t == "<sys_lyr" {
                 if let Some(v) = toks
                     .get(i + 1)
-                    .and_then(|s| s.strip_prefix("v="))
                     .map(|s| s.strip_suffix('>').unwrap_or(s))
-                    .and_then(|s| s.parse::<u32>().ok())
+                    .and_then(parse_verse_tok)
                 {
                     i += 2;
                     v.max(1)
@@ -2727,10 +2731,12 @@ fn decode_inner(
                     1
                 }
             } else {
-                let v = t
-                    .strip_prefix("<sys_lyr:v=")
+                let inner = t
+                    .strip_prefix("<sys_lyr:")
                     .and_then(|s| s.strip_suffix('>'))
-                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or("");
+                let v = parse_verse_tok(inner)
+                    .or_else(|| inner.parse::<u32>().ok())
                     .unwrap_or(1)
                     .max(1);
                 i += 1;
@@ -2822,7 +2828,9 @@ fn decode_inner(
                 } else if tk == "lyr-end" {
                     cur_syl = Some("end");
                 } else if tk == "lyr-ext" {
-                    cur_syl = Some("single");
+                    if cur_syl.is_none() {
+                        cur_syl = Some("single");
+                    }
                     cur_ext = true;
                 } else {
                     cur_words.push(tk);
@@ -9321,5 +9329,60 @@ mod tests {
             xml4.contains("<step>G</step><octave>3</octave>"),
             "multi-staff trailing bar must preserve G3 note:\n{xml4}"
         );
+    }
+
+    #[test]
+    fn a2_verse_v2_and_lyr_end_ext_and_alt_meter_multirest() {
+        // 1. `<sys_lyr>` accepts both `v=N` and `vN` (as well as `<sys_lyr:v=N>` / `<sys_lyr:vN>` / `<sys_lyr:N>`),
+        //    and `lyr-end lyr-ext` preserves syllabic="end" alongside extend=true.
+        let bekern_lyr = concat!(
+            "clef-G-2 key+0 time-4-4 half C 4 half D 4 bar ",
+            "<sys_lyr> v2 @0 lyr-end lyr-ext love @1 lyr-ext ah </text_span> ",
+            "<sys_lyr:v3> @0 third </text_span> ",
+            "<sys_lyr:v=4> @0 fourth </text_span>"
+        );
+        let (inp, _) = super::decode_bekern_lenient(bekern_lyr).expect("decode lyrics");
+        let n0 = &inp.parts[0].notes[0];
+        let n1 = &inp.parts[0].notes[1];
+        let f0 = n0.full.as_ref().expect("note 0 full ext");
+        let f1 = n1.full.as_ref().expect("note 1 full ext");
+        assert!(
+            f0.lyrics
+                .iter()
+                .any(|(v, syl, txt, ext)| *v == 2 && syl.as_deref() == Some("end") && txt == "love" && *ext),
+            "v2 lyr-end lyr-ext must preserve syllabic=end and extend=true: {:?}",
+            f0.lyrics
+        );
+        assert!(
+            f0.lyrics.iter().any(|(v, _, txt, _)| *v == 3 && txt == "third"),
+            "<sys_lyr:v3> must parse verse 3: {:?}",
+            f0.lyrics
+        );
+        assert!(
+            f0.lyrics.iter().any(|(v, _, txt, _)| *v == 4 && txt == "fourth"),
+            "<sys_lyr:v=4> must parse verse 4: {:?}",
+            f0.lyrics
+        );
+        assert!(
+            f1.lyrics
+                .iter()
+                .any(|(v, syl, txt, ext)| *v == 2 && syl.as_deref() == Some("single") && txt == "ah" && *ext),
+            "standalone lyr-ext must set syllabic=single and extend=true: {:?}",
+            f1.lyrics
+        );
+
+        // 2. Alternating-meter multirest advances `bar_start += prev_barlen` BEFORE updating `barlen`.
+        let bekern_alt = concat!(
+            "clef-G-2 key+0 time-3-4 time-4-4 ",
+            "<multirest> multirest-2 bar ",
+            "half C 4 quarter D 4 bar"
+        );
+        let (inp_alt, _) = super::decode_bekern_lenient(bekern_alt).expect("decode alt multirest");
+        let notes = &inp_alt.parts[0].notes;
+        assert_eq!(notes.len(), 4, "expected 2 multirest bars + 2 notes, got {notes:?}");
+        assert!((notes[0].onset - 0.0).abs() < 1e-6 && (notes[0].dur - 3.0).abs() < 1e-6);
+        assert!((notes[1].onset - 3.0).abs() < 1e-6 && (notes[1].dur - 4.0).abs() < 1e-6);
+        assert!((notes[2].onset - 7.0).abs() < 1e-6);
+        assert!((notes[3].onset - 9.0).abs() < 1e-6);
     }
 }
