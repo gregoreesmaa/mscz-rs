@@ -193,6 +193,9 @@ pub struct FullPartExt {
     /// MusicXML `<octave-change>` inside `<transpose>` (e.g. `-1` for Tenor Sax / Contrabass, `+1` for Piccolo).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transpose_octave: Option<i32>,
+    /// Named TAB staff tuning (`"tuning-guitar-std"` or `"tuning-lute-ren"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staff_tuning: Option<String>,
 }
 
 /// Optional `bekern-full` (Layer 0) measure-level extensions.
@@ -224,6 +227,12 @@ pub struct FullMeasureExt {
     pub transpose: Option<(i32, i32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub navigation: Vec<String>,
+    /// Cutaway hidden staff in this measure (`<staff-details print-object="no"/>`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staff_hidden: bool,
+    /// Slash notation transition (`Some(true)` = `<slash-start>`, `Some(false)` = `<slash-stop>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash_style: Option<bool>,
 }
 
 /// One note (or rest) of the input list.
@@ -2451,6 +2460,61 @@ fn write_clef_xml(
     out.push_str("</clef>\n");
 }
 
+/// Write `<staff-details>` for `staff_lines` and/or named TAB `staff_tuning`
+/// (`"tuning-guitar-std"` or `"tuning-lute-ren"`).
+fn write_staff_details_xml(
+    out: &mut String,
+    staff_lines: Option<u32>,
+    staff_tuning: Option<&str>,
+    number: Option<u32>,
+) {
+    if staff_lines.is_none() && staff_tuning.is_none() {
+        return;
+    }
+    if let Some(n) = number {
+        let _ = write!(out, "        <staff-details number=\"{n}\">");
+    } else {
+        out.push_str("        <staff-details>");
+    }
+    if let Some(lines) = staff_lines {
+        let _ = write!(out, "<staff-lines>{lines}</staff-lines>");
+    } else if matches!(
+        staff_tuning,
+        Some("tuning-guitar-std" | "tuning-lute-ren")
+    ) {
+        out.push_str("<staff-lines>6</staff-lines>");
+    }
+    let tuning_spec: Option<&[(char, u32)]> = match staff_tuning {
+        Some("tuning-guitar-std") => Some(&[
+            ('E', 2),
+            ('A', 2),
+            ('D', 3),
+            ('G', 3),
+            ('B', 3),
+            ('E', 4),
+        ]),
+        Some("tuning-lute-ren") => Some(&[
+            ('G', 2),
+            ('C', 3),
+            ('F', 3),
+            ('A', 3),
+            ('D', 4),
+            ('G', 4),
+        ]),
+        _ => None,
+    };
+    if let Some(strings) = tuning_spec {
+        for (idx, &(step, oct)) in strings.iter().enumerate() {
+            let line = idx + 1;
+            let _ = write!(
+                out,
+                "<staff-tuning line=\"{line}\"><tuning-step>{step}</tuning-step><tuning-octave>{oct}</tuning-octave></staff-tuning>"
+            );
+        }
+    }
+    out.push_str("</staff-details>\n");
+}
+
 /// Measure-scoped override for one 1-based measure number in a sorted slice (last-wins).
 fn measure_attr_in(attrs: &[MeasureAttr], measure: u32) -> Option<&MeasureAttr> {
     if attrs.is_empty() {
@@ -2671,8 +2735,10 @@ fn write_midbar_attr_xml(out: &mut String, kind: &str, value: &str, staff_num: O
             let sign = parts.next().and_then(|s| s.chars().next()).unwrap_or('G');
             let line: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(2);
             let oct = match parts.next() {
+                Some("15mb") => Some(-2),
                 Some("8vb") => Some(-1),
                 Some("8va") => Some(1),
+                Some("15ma") => Some(2),
                 _ => None,
             };
             out.push_str("      <attributes>\n");
@@ -3768,17 +3834,20 @@ pub fn to_musicxml_version(
                 write_clef_xml(&mut out, clef_s, clef_l, clef_oct, None);
                 active_clef_sign = clef_s;
                 if let Some(pf) = part.full.as_deref() {
-                    if let Some(lines) = pf.staff_lines {
-                        let _ = writeln!(
-                            out,
-                            "        <staff-details><staff-lines>{lines}</staff-lines></staff-details>"
-                        );
-                    }
+                    write_staff_details_xml(
+                        &mut out,
+                        pf.staff_lines,
+                        pf.staff_tuning.as_deref(),
+                        None,
+                    );
                     if let Some((dia, chr, oct, _, _)) = effective_part_transpose(pf) {
                         write_transpose_xml(&mut out, dia, chr, oct, None);
                     }
                 }
                 if let Some(mf) = m_full {
+                    if mf.staff_hidden {
+                        out.push_str("        <staff-details print-object=\"no\"/>\n");
+                    }
                     if let Some(mr) = mf.multirest {
                         let _ = writeln!(
                             out,
@@ -3790,6 +3859,13 @@ pub fn to_musicxml_version(
                             "        <measure-style><measure-repeat type=\"start\">{mrep}</measure-repeat></measure-style>"
                         );
                         measure_repeat_open = true;
+                    }
+                    if let Some(sl) = mf.slash_style {
+                        let stype = if sl { "start" } else { "stop" };
+                        let _ = writeln!(
+                            out,
+                            "        <measure-style><slash type=\"{stype}\"/></measure-style>"
+                        );
                     }
                 }
                 out.push_str("      </attributes>\n");
@@ -3818,13 +3894,17 @@ pub fn to_musicxml_version(
                 let mid_transpose = m_full.and_then(|f| f.transpose).map(|t| {
                     resolve_transpose_components(Some(t), None).unwrap_or((0, 0, None, 0, 0))
                 });
+                let has_staff_hidden = m_full.is_some_and(|f| f.staff_hidden);
+                let cur_slash = m_full.and_then(|f| f.slash_style);
                 let has_mstyle = m_full.is_some_and(|f| f.multirest.is_some())
                     || cur_mrep.is_some()
-                    || stop_mrep;
+                    || stop_mrep
+                    || cur_slash.is_some();
                 if clef_src.is_some()
                     || key_change.is_some()
                     || time_change.is_some()
                     || mid_transpose.is_some()
+                    || has_staff_hidden
                     || has_mstyle
                 {
                     out.push_str("      <attributes>\n");
@@ -3849,6 +3929,9 @@ pub fn to_musicxml_version(
                         );
                         active_clef_sign = new_sign;
                     }
+                    if has_staff_hidden {
+                        out.push_str("        <staff-details print-object=\"no\"/>\n");
+                    }
                     if let Some((dia, chr, oct, _, _)) = mid_transpose {
                         write_transpose_xml(&mut out, dia, chr, oct, None);
                     }
@@ -3868,6 +3951,13 @@ pub fn to_musicxml_version(
                                 "        <measure-style><measure-repeat type=\"start\">{mrep}</measure-repeat></measure-style>"
                             );
                             measure_repeat_open = true;
+                        }
+                        if let Some(sl) = mf.slash_style {
+                            let stype = if sl { "start" } else { "stop" };
+                            let _ = writeln!(
+                                out,
+                                "        <measure-style><slash type=\"{stype}\"/></measure-style>"
+                            );
                         }
                     }
                     out.push_str("      </attributes>\n");
@@ -4145,17 +4235,23 @@ pub fn to_musicxml_version(
                     part_lo.clef_octave_change,
                     Some(2),
                 );
-                if let Some(lines) = part_hi.full.as_deref().and_then(|f| f.staff_lines) {
-                    let _ = writeln!(
-                        out,
-                        "        <staff-details number=\"1\"><staff-lines>{lines}</staff-lines></staff-details>"
-                    );
+                write_staff_details_xml(
+                    &mut out,
+                    part_hi.full.as_deref().and_then(|f| f.staff_lines),
+                    part_hi.full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+                    Some(1),
+                );
+                write_staff_details_xml(
+                    &mut out,
+                    part_lo.full.as_deref().and_then(|f| f.staff_lines),
+                    part_lo.full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+                    Some(2),
+                );
+                if p1_attrs.and_then(|a| a.full.as_deref()).is_some_and(|f| f.staff_hidden) {
+                    out.push_str("        <staff-details number=\"1\" print-object=\"no\"/>\n");
                 }
-                if let Some(lines) = part_lo.full.as_deref().and_then(|f| f.staff_lines) {
-                    let _ = writeln!(
-                        out,
-                        "        <staff-details number=\"2\"><staff-lines>{lines}</staff-lines></staff-details>"
-                    );
+                if p2_attrs.and_then(|a| a.full.as_deref()).is_some_and(|f| f.staff_hidden) {
+                    out.push_str("        <staff-details number=\"2\" print-object=\"no\"/>\n");
                 }
                 if let Some((dia, chr, oct, _, _)) = part_hi
                     .full
@@ -4178,6 +4274,13 @@ pub fn to_musicxml_version(
                         );
                         measure_repeat_open = true;
                     }
+                    if let Some(sl) = mf.slash_style {
+                        let stype = if sl { "start" } else { "stop" };
+                        let _ = writeln!(
+                            out,
+                            "        <measure-style><slash type=\"{stype}\"/></measure-style>"
+                        );
+                    }
                 }
                 out.push_str("      </attributes>\n");
             } else {
@@ -4197,14 +4300,20 @@ pub fn to_musicxml_version(
                 let mid_transpose = m_full.and_then(|f| f.transpose).map(|t| {
                     resolve_transpose_components(Some(t), None).unwrap_or((0, 0, None, 0, 0))
                 });
+                let p1_hidden = p1_attrs.and_then(|a| a.full.as_deref()).is_some_and(|f| f.staff_hidden);
+                let p2_hidden = p2_attrs.and_then(|a| a.full.as_deref()).is_some_and(|f| f.staff_hidden);
+                let cur_slash = m_full.and_then(|f| f.slash_style);
                 let has_mstyle = m_full.is_some_and(|f| f.multirest.is_some())
                     || cur_mrep.is_some()
-                    || stop_mrep;
+                    || stop_mrep
+                    || cur_slash.is_some();
                 if p1_clef.is_some()
                     || p2_clef.is_some()
                     || key_change.is_some()
                     || time_change.is_some()
                     || mid_transpose.is_some()
+                    || p1_hidden
+                    || p2_hidden
                     || has_mstyle
                 {
                     out.push_str("      <attributes>\n");
@@ -4240,6 +4349,12 @@ pub fn to_musicxml_version(
                         );
                         active_clef_lo = new_sign;
                     }
+                    if p1_hidden {
+                        out.push_str("        <staff-details number=\"1\" print-object=\"no\"/>\n");
+                    }
+                    if p2_hidden {
+                        out.push_str("        <staff-details number=\"2\" print-object=\"no\"/>\n");
+                    }
                     if let Some((dia, chr, oct, _, _)) = mid_transpose {
                         write_transpose_xml(&mut out, dia, chr, oct, None);
                     }
@@ -4259,6 +4374,13 @@ pub fn to_musicxml_version(
                                 "        <measure-style><measure-repeat type=\"start\">{mrep}</measure-repeat></measure-style>"
                             );
                             measure_repeat_open = true;
+                        }
+                        if let Some(sl) = mf.slash_style {
+                            let stype = if sl { "start" } else { "stop" };
+                            let _ = writeln!(
+                                out,
+                                "        <measure-style><slash type=\"{stype}\"/></measure-style>"
+                            );
                         }
                     }
                     out.push_str("      </attributes>\n");
@@ -4584,11 +4706,36 @@ pub fn to_musicxml_version(
                         write_clef_xml(&mut out, cs, cl, sp.clef_octave_change, Some((si + 1) as u32));
                         active_clefs[si] = cs;
                     }
+                    for (si, sp) in group_parts.iter().enumerate() {
+                        write_staff_details_xml(
+                            &mut out,
+                            sp.full.as_deref().and_then(|f| f.staff_lines),
+                            sp.full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+                            Some((si + 1) as u32),
+                        );
+                        if part_measure_attr(sp, m1)
+                            .and_then(|a| a.full.as_deref())
+                            .is_some_and(|f| f.staff_hidden)
+                        {
+                            let _ = writeln!(
+                                out,
+                                "        <staff-details number=\"{}\" print-object=\"no\"/>",
+                                si + 1
+                            );
+                        }
+                    }
                     if let Some(mf) = m_full {
                         if let Some(mr) = mf.multirest {
                             let _ = writeln!(
                                 out,
                                 "        <measure-style><multiple-rest>{mr}</multiple-rest></measure-style>"
+                            );
+                        }
+                        if let Some(sl) = mf.slash_style {
+                            let stype = if sl { "start" } else { "stop" };
+                            let _ = writeln!(
+                                out,
+                                "        <measure-style><slash type=\"{stype}\"/></measure-style>"
                             );
                         }
                     }
@@ -4612,10 +4759,22 @@ pub fn to_musicxml_version(
                                 .map(|a| (si, a))
                         })
                         .collect();
-                    let has_mr = m_full.is_some_and(|f| f.multirest.is_some());
+                    let hidden_staves: Vec<usize> = group_parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(si, sp)| {
+                            part_measure_attr(sp, m1)
+                                .and_then(|a| a.full.as_deref())
+                                .filter(|f| f.staff_hidden)
+                                .map(|_| si)
+                        })
+                        .collect();
+                    let cur_slash = m_full.and_then(|f| f.slash_style);
+                    let has_mr = m_full.is_some_and(|f| f.multirest.is_some()) || cur_slash.is_some();
                     if key_change.is_some()
                         || time_change.is_some()
                         || !clef_changes.is_empty()
+                        || !hidden_staves.is_empty()
                         || has_mr
                     {
                         out.push_str("      <attributes>\n");
@@ -4635,10 +4794,24 @@ pub fn to_musicxml_version(
                             write_clef_xml(&mut out, cs, cl, a.clef_octave_change, Some((si + 1) as u32));
                             active_clefs[si] = cs;
                         }
+                        for si in hidden_staves {
+                            let _ = writeln!(
+                                out,
+                                "        <staff-details number=\"{}\" print-object=\"no\"/>",
+                                si + 1
+                            );
+                        }
                         if let Some(mr) = m_full.and_then(|f| f.multirest) {
                             let _ = writeln!(
                                 out,
                                 "        <measure-style><multiple-rest>{mr}</multiple-rest></measure-style>"
+                            );
+                        }
+                        if let Some(sl) = cur_slash {
+                            let stype = if sl { "start" } else { "stop" };
+                            let _ = writeln!(
+                                out,
+                                "        <measure-style><slash type=\"{stype}\"/></measure-style>"
                             );
                         }
                         out.push_str("      </attributes>\n");

@@ -436,8 +436,10 @@ fn parse_clef_token(t: &str) -> Result<(char, u32, Option<i32>), String> {
     let line = if sign == 'T' && line == 2 { 5 } else { line };
     let oct = match parts.next() {
         None => None,
+        Some("15mb") => Some(-2),
         Some("8vb") => Some(-1),
         Some("8va") => Some(1),
+        Some("15ma") => Some(2),
         Some(_) => return Err(format!("bad clef token {t:?}")),
     };
     if parts.next().is_some() {
@@ -459,6 +461,9 @@ const MAX_TUPLET_RATIO: u32 = 128;
 /// Standard 6-string guitar tuning open-string MIDI pitches for strings `1..=6`
 /// (`E4, B3, G3, D3, A2, E2`).
 const STANDARD_GUITAR_TAB_TUNING_MIDI: [i32; 6] = [64, 59, 55, 50, 45, 40];
+/// Renaissance 6-course lute tuning open-string MIDI pitches for strings `1..=6`
+/// (`G4, D4, A3, F3, C3, G2`).
+const RENAISSANCE_LUTE_TAB_TUNING_MIDI: [i32; 6] = [67, 62, 57, 53, 48, 43];
 const MAX_TAB_FRET: u32 = 24;
 
 fn midi_to_pitch_name(midi: i32, prefer_flats: bool) -> String {
@@ -489,43 +494,49 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
         if is_4string_bass {
             continue;
         }
+        let explicit_tuning = part.full.as_deref().and_then(|f| f.staff_tuning.as_deref());
+        let tuning_midi: &[i32; 6] = match explicit_tuning {
+            Some("tuning-lute-ren") => &RENAISSANCE_LUTE_TAB_TUNING_MIDI,
+            _ => &STANDARD_GUITAR_TAB_TUNING_MIDI,
+        };
         // Guard against forcing standard guitar tuning onto non-guitar 6-string TAB
-        // (e.g. Renaissance lute G4-D4-A3-F3-C3-G2 or viol): if a staff has >= 4
-        // pitched (str, fret) notes and the median |written - guitar_target| > 2 st,
-        // the staff uses a non-standard tuning, so preserve its written pitches.
-        let mut abs_diffs: Vec<i32> = Vec::new();
-        for note in &part.notes {
-            if note.rest {
-                continue;
+        // (e.g. Renaissance lute G4-D4-A3-F3-C3-G2 or viol) when no explicit tuning
+        // token was declared: if a staff has >= 4 pitched (str, fret) notes and the
+        // median |written - guitar_target| > 2 st, preserve its written pitches.
+        if explicit_tuning.is_none() {
+            let mut abs_diffs: Vec<i32> = Vec::new();
+            for note in &part.notes {
+                if note.rest {
+                    continue;
+                }
+                let Some(full) = note.full.as_deref() else {
+                    continue;
+                };
+                if full.unpitched {
+                    continue;
+                }
+                let (Some(string_num), Some(fret)) = (full.tab_string, full.tab_fret) else {
+                    continue;
+                };
+                if !(1..=6).contains(&string_num) || fret > MAX_TAB_FRET {
+                    continue;
+                }
+                let target_midi = tuning_midi[(string_num - 1) as usize] + fret as i32;
+                if let Some(written_midi) = note
+                    .pitch
+                    .as_deref()
+                    .and_then(|p| crate::pitch::parse_pitch(p).ok())
+                    .map(|p| crate::pitch::pitch_to_midi(p.step, p.alter, p.octave))
+                {
+                    abs_diffs.push((written_midi - target_midi).abs());
+                }
             }
-            let Some(full) = note.full.as_deref() else {
-                continue;
-            };
-            if full.unpitched {
-                continue;
-            }
-            let (Some(string_num), Some(fret)) = (full.tab_string, full.tab_fret) else {
-                continue;
-            };
-            if !(1..=6).contains(&string_num) || fret > MAX_TAB_FRET {
-                continue;
-            }
-            let target_midi =
-                STANDARD_GUITAR_TAB_TUNING_MIDI[(string_num - 1) as usize] + fret as i32;
-            if let Some(written_midi) = note
-                .pitch
-                .as_deref()
-                .and_then(|p| crate::pitch::parse_pitch(p).ok())
-                .map(|p| crate::pitch::pitch_to_midi(p.step, p.alter, p.octave))
-            {
-                abs_diffs.push((written_midi - target_midi).abs());
-            }
-        }
-        if abs_diffs.len() >= 4 {
-            abs_diffs.sort_unstable();
-            let med_diff = abs_diffs[abs_diffs.len() / 2];
-            if med_diff > 2 {
-                continue;
+            if abs_diffs.len() >= 4 {
+                abs_diffs.sort_unstable();
+                let med_diff = abs_diffs[abs_diffs.len() / 2];
+                if med_diff > 2 {
+                    continue;
+                }
             }
         }
         let prefer_flats = part.key_fifths.unwrap_or(score_key_fifths) < 0;
@@ -545,8 +556,7 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
             if !(1..=6).contains(&string_num) || fret > MAX_TAB_FRET {
                 continue;
             }
-            let target_midi =
-                STANDARD_GUITAR_TAB_TUNING_MIDI[(string_num - 1) as usize] + fret as i32;
+            let target_midi = tuning_midi[(string_num - 1) as usize] + fret as i32;
             let already_matches = note
                 .pitch
                 .as_deref()
@@ -612,6 +622,11 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
                     | "<pickup>"
                     | "<multirest>"
                     | "<inst-change>"
+                    | "<staff-hidden>"
+                    | "<slash-start>"
+                    | "<slash-stop>"
+                    | "tuning-guitar-std"
+                    | "tuning-lute-ren"
                     | "D.C."
                     | "D.S."
                     | "Segno"
@@ -1642,6 +1657,7 @@ fn decode_inner(
     let mut alt_meter_parity: usize = 0;
     let mut pending_group_sym: Option<String> = None;
     let mut pending_staff_lines: Option<u32> = None;
+    let mut pending_staff_tuning: Option<String> = None;
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i];
@@ -1774,6 +1790,26 @@ fn decode_inner(
                     i += 1;
                 }
             }
+            if let Some(&next) = toks.get(i) {
+                if matches!(next, "tuning-guitar-std" | "tuning-lute-ren") {
+                    pending_staff_tuning = Some(next.to_string());
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if matches!(t, "tuning-guitar-std" | "tuning-lute-ren") {
+            if let Some(slot) = leading_part_ext.last_mut() {
+                if pending_staff_tuning.is_none() {
+                    let ext = slot.get_or_insert_with(|| Box::new(FullPartExt::default()));
+                    ext.staff_tuning = Some(t.to_string());
+                } else {
+                    pending_staff_tuning = Some(t.to_string());
+                }
+            } else {
+                pending_staff_tuning = Some(t.to_string());
+            }
+            i += 1;
             continue;
         }
         if t == "<transpose>" {
@@ -1805,10 +1841,12 @@ fn decode_inner(
             let pext = if seen_part_tok
                 || pending_group_sym.is_some()
                 || pending_staff_lines.is_some()
+                || pending_staff_tuning.is_some()
             {
                 Some(Box::new(FullPartExt {
                     part_index: seen_part_tok.then_some(cur_part_idx),
                     staff_lines: pending_staff_lines.take(),
+                    staff_tuning: pending_staff_tuning.take(),
                     group_symbol: pending_group_sym.take(),
                     transpose: None,
                     ..Default::default()
@@ -1937,6 +1975,8 @@ fn decode_inner(
     let mut seg_timed: Vec<(u32, Option<usize>, usize, TimedEvent)> = Vec::new();
     let mut seg_inst_changes: Vec<(u32, Option<usize>, usize)> = Vec::new();
     let mut seg_mrep: Vec<(u32, Option<usize>, usize, u32)> = Vec::new();
+    let mut seg_staff_hidden: Vec<(u32, Option<usize>, usize)> = Vec::new();
+    let mut seg_slash_style: Vec<(u32, Option<usize>, usize, bool)> = Vec::new();
     let mut seg_transposes: Vec<(u32, Option<usize>, usize, (i32, i32))> = Vec::new();
     let mut active_transposes: Vec<Option<(i32, i32)>> = leading_part_ext
         .iter()
@@ -2701,6 +2741,43 @@ fn decode_inner(
             i += 1;
             continue;
         }
+        if t == "<staff-hidden>" {
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                    .staff_hidden = true;
+            } else {
+                seg_staff_hidden.push((measure, explicit_st, target_seg));
+            }
+            i += 1;
+            continue;
+        }
+        if t == "<slash-start>" || t == "<slash-stop>" {
+            let is_start = t == "<slash-start>";
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                    .slash_style = Some(is_start);
+            } else {
+                seg_slash_style.push((measure, explicit_st, target_seg, is_start));
+            }
+            i += 1;
+            continue;
+        }
         if t == "<inst-change>" {
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
@@ -3251,6 +3328,12 @@ fn decode_inner(
                     {
                         g += 1;
                     }
+                    if toks
+                        .get(g)
+                        .is_some_and(|s| matches!(*s, "tuning-guitar-std" | "tuning-lute-ren"))
+                    {
+                        g += 1;
+                    }
                 }
                 let Some(&clef_tok) = toks.get(g).filter(|s| s.starts_with("clef-")) else {
                     break;
@@ -3514,6 +3597,16 @@ fn decode_inner(
             {
                 i += 1;
             }
+            if toks
+                .get(i)
+                .is_some_and(|s| matches!(*s, "tuning-guitar-std" | "tuning-lute-ren"))
+            {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(t, "tuning-guitar-std" | "tuning-lute-ren") {
+            i += 1;
             continue;
         }
         if t.starts_with("clef-") {
@@ -3552,8 +3645,10 @@ fn decode_inner(
                 }
             } else if onset_beats > 1e-6 {
                 let val = match oct {
+                    Some(-2) => format!("{sign}-{line}-15mb"),
                     Some(-1) => format!("{sign}-{line}-8vb"),
                     Some(1) => format!("{sign}-{line}-8va"),
+                    Some(2) => format!("{sign}-{line}-15ma"),
                     _ => format!("{sign}-{line}"),
                 };
                 let te = TimedEvent {
@@ -5562,6 +5657,20 @@ fn decode_inner(
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
                 .measure_repeat = Some(n);
         }
+        for (m, explicit_st, s_idx) in seg_staff_hidden {
+            let st = map_staff_seg(m, explicit_st, s_idx);
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .staff_hidden = true;
+        }
+        for (m, explicit_st, s_idx, sl) in seg_slash_style {
+            let st = map_staff_seg(m, explicit_st, s_idx);
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .slash_style = Some(sl);
+        }
         for (m, explicit_st, s_idx, tr) in seg_transposes {
             let st = map_header_seg(m, explicit_st, s_idx);
             attr_for(&mut part_measure_attrs[st], m + 1)
@@ -5735,6 +5844,24 @@ fn decode_inner(
                 .full
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
                 .measure_repeat = Some(n);
+        }
+        for (m, explicit_st, s_idx) in seg_staff_hidden {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .staff_hidden = true;
+        }
+        for (m, explicit_st, s_idx, sl) in seg_slash_style {
+            let st = explicit_st
+                .map(|e| e.min(k - 1))
+                .unwrap_or_else(|| staff_of(m, s_idx));
+            attr_for(&mut part_measure_attrs[st], m + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .slash_style = Some(sl);
         }
         for (m, explicit_st, s_idx, tr) in seg_transposes {
             let st = explicit_st

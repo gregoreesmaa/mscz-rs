@@ -101,8 +101,10 @@ pub fn duration_token(dur_beats: f64) -> Option<(&'static str, u8)> {
 
 fn clef_token(sign: char, line: u32, octave_change: Option<i32>) -> String {
     match octave_change {
+        Some(-2) => format!("clef-{sign}-{line}-15mb"),
         Some(-1) => format!("clef-{sign}-{line}-8vb"),
         Some(1) => format!("clef-{sign}-{line}-8va"),
+        Some(2) => format!("clef-{sign}-{line}-15ma"),
         _ => format!("clef-{sign}-{line}"),
     }
 }
@@ -127,6 +129,8 @@ fn is_header_tok(tok: &str) -> bool {
                 | "<part_name>"
                 | "<staff-def>"
                 | "<transpose>"
+                | "tuning-guitar-std"
+                | "tuning-lute-ren"
         )
 }
 
@@ -387,6 +391,12 @@ fn header_end_of_sys(toks: &[String]) -> usize {
             if toks.get(idx).is_some_and(|s| {
                 s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
             }) {
+                idx += 1;
+            }
+            if toks
+                .get(idx)
+                .is_some_and(|s| matches!(s.as_str(), "tuning-guitar-std" | "tuning-lute-ren"))
+            {
                 idx += 1;
             }
         } else if t == "<transpose>" {
@@ -1432,6 +1442,9 @@ fn to_bekern_inner(
                         out.push(format!("lines-{lines}"));
                     }
                 }
+                if let Some(tuning) = &hf.staff_tuning {
+                    out.push(tuning.clone());
+                }
             } else {
                 if cur_part.is_none() {
                     out.push("<part>".to_string());
@@ -1509,6 +1522,10 @@ fn to_bekern_inner(
         std::collections::HashMap::new();
     let mut skipped_mrep: std::collections::HashMap<(u32, u32), u32> =
         std::collections::HashMap::new();
+    let mut skipped_staff_hidden: std::collections::HashSet<(u32, u32)> =
+        std::collections::HashSet::new();
+    let mut skipped_slash_style: std::collections::HashMap<(u32, u32), bool> =
+        std::collections::HashMap::new();
     let mut skipped_inst_change: std::collections::HashSet<(u32, u32)> =
         std::collections::HashSet::new();
     let mut skipped_transpose: std::collections::HashMap<(u32, u32), (i32, i32)> =
@@ -1583,6 +1600,12 @@ fn to_bekern_inner(
                 }
                 if let Some(mrep) = ef.measure_repeat {
                     skipped_mrep.insert(ms, mrep);
+                }
+                if ef.staff_hidden {
+                    skipped_staff_hidden.insert(ms);
+                }
+                if let Some(sl) = ef.slash_style {
+                    skipped_slash_style.insert(ms, sl);
                 }
                 if ef.inst_change.is_some() {
                     skipped_inst_change.insert(ms);
@@ -1770,6 +1793,8 @@ fn to_bekern_inner(
                             || f.transpose_change.is_some()
                             || f.inst_change.is_some()
                             || f.measure_repeat.is_some()
+                            || f.staff_hidden
+                            || f.slash_style.is_some()
                             || f.multirest.is_some()
                     })
             })
@@ -2038,6 +2063,17 @@ fn to_bekern_inner(
                     _ => "mrep-1",
                 };
                 out.push(tok.to_string());
+            }
+            if skipped_staff_hidden.remove(&ms)
+                || e.full.as_deref().is_some_and(|ef| ef.staff_hidden)
+            {
+                out.push("<staff-hidden>".to_string());
+            }
+            let slash_val = skipped_slash_style
+                .remove(&ms)
+                .or_else(|| e.full.as_deref().and_then(|ef| ef.slash_style));
+            if let Some(sl) = slash_val {
+                out.push(if sl { "<slash-start>" } else { "<slash-stop>" }.to_string());
             }
             let mut emitted_inst_change = false;
             if skipped_inst_change.remove(&ms) {

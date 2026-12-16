@@ -746,6 +746,10 @@ struct AttrEv {
     clefs: Vec<(u32, char, u32, Option<i32>)>,
     /// Staff lines count (`<staff-details><staff-lines>N</staff-lines></staff-details>`).
     staff_lines: Option<u32>,
+    /// Named TAB staff tuning (`"tuning-guitar-std"` or `"tuning-lute-ren"`).
+    staff_tuning: Option<String>,
+    /// Part-local 1-based staff numbers carrying `<staff-details ... print-object="no"/>`.
+    staff_hidden: Vec<u32>,
     /// Total transposition `(diatonic + 7*oct, chromatic + 12*oct)` from `<transpose>`.
     transpose: Option<(i32, i32)>,
     /// Raw MusicXML `<transpose>` components `(diatonic, chromatic, octave_change)`.
@@ -827,6 +831,7 @@ pub struct FullStaffHeaderExt {
     pub part_id: Option<String>,
     pub part_name: Option<String>,
     pub staff_lines: Option<u32>,
+    pub staff_tuning: Option<String>,
     pub group_start: Option<String>,
     pub transpose: Option<(i32, i32)>,
 }
@@ -838,6 +843,8 @@ pub struct FullBekernNoteExt {
     pub pickup: bool,
     pub multirest: Option<u32>,
     pub measure_repeat: Option<u32>,
+    pub staff_hidden: bool,
+    pub slash_style: Option<bool>,
     pub inst_change: Option<String>,
     /// Mid-piece / mid-bar transposition change `(total_diatonic, total_chromatic)`
     /// (written-to-sounding, e.g. Flute -> Piccolo `(7, 12)`, Piccolo -> Flute `(0, 0)`,
@@ -959,6 +966,7 @@ pub fn staff_headers(xml: &str) -> Result<Vec<StaffHeader>, String> {
         let mut part_staves = 1u32;
         let mut last_staff = 1u32;
         let mut staff_lines: Option<u32> = None;
+        let mut staff_tuning: Option<String> = None;
         let mut transpose: Option<(i32, i32)> = None;
         for meas in elements(part_xml, "measure") {
             for it in measure_items(meas) {
@@ -980,6 +988,9 @@ pub fn staff_headers(xml: &str) -> Result<Vec<StaffHeader>, String> {
                         }
                         if staff_lines.is_none() {
                             staff_lines = a.staff_lines;
+                        }
+                        if staff_tuning.is_none() {
+                            staff_tuning = a.staff_tuning;
                         }
                         if transpose.is_none() {
                             transpose = a.transpose;
@@ -1004,6 +1015,7 @@ pub fn staff_headers(xml: &str) -> Result<Vec<StaffHeader>, String> {
             part_id,
             part_name,
             staff_lines,
+            staff_tuning,
             group_start,
             transpose,
         };
@@ -1056,6 +1068,7 @@ pub fn staff_headers_at_measure(xml: &str, start_measure: u32) -> Result<Vec<Sta
         let mut key: Option<i32> = None;
         let mut time: Option<TimeSig> = None;
         let mut staff_lines: Option<u32> = None;
+        let mut staff_tuning: Option<String> = None;
         let mut transpose: Option<(i32, i32)> = None;
         for (ordinal0, meas) in measures.iter().enumerate() {
             let meas_num = ordinal0 as u32 + 1;
@@ -1080,6 +1093,9 @@ pub fn staff_headers_at_measure(xml: &str, start_measure: u32) -> Result<Vec<Sta
                         if a.staff_lines.is_some() {
                             staff_lines = a.staff_lines;
                         }
+                        if a.staff_tuning.is_some() {
+                            staff_tuning = a.staff_tuning;
+                        }
                         if a.transpose.is_some() {
                             transpose = a.transpose;
                         }
@@ -1103,6 +1119,7 @@ pub fn staff_headers_at_measure(xml: &str, start_measure: u32) -> Result<Vec<Sta
             part_id,
             part_name,
             staff_lines,
+            staff_tuning,
             group_start,
             transpose,
         };
@@ -1460,6 +1477,8 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
         let mut pend_mrep: Option<u32> = None;
         let mut active_mrep: Option<u32> = None;
         let mut active_slash: bool = false;
+        let mut pend_slash_style: Option<bool> = None;
+        let mut pend_staff_hidden: HashMap<u32, bool> = HashMap::new();
         let mut pend_inst_change: Option<String> = None;
         let mut pend_transpose: Option<(i32, i32)> = None;
         let mut pend_nav: Vec<String> = Vec::new();
@@ -1553,6 +1572,8 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                 pend_volta = None;
                 pend_multirest = None;
                 pend_mrep = None;
+                pend_slash_style = None;
+                pend_staff_hidden.clear();
                 pend_inst_change = None;
                 pend_nav.clear();
                 pend_num_hairpins.clear();
@@ -1606,6 +1627,10 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         }
                         if let Some(sl) = a.slash_style {
                             active_slash = sl;
+                            pend_slash_style = Some(sl);
+                        }
+                        for hidden_st in a.staff_hidden {
+                            pend_staff_hidden.insert(hidden_st, true);
                         }
                         if let Some(tr) = a.transpose {
                             let is_initial_header =
@@ -1814,9 +1839,12 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                     ev.barline_right = Some(tok);
                                 }
                             }
+                            let pend_hidden = pend_staff_hidden.remove(&local).unwrap_or(false);
                             let has_pend_full = pend_pickup
                                 || pend_multirest.is_some()
                                 || pend_mrep.is_some()
+                                || pend_hidden
+                                || pend_slash_style.is_some()
                                 || pend_inst_change.is_some()
                                 || pend_transpose.is_some()
                                 || !pend_nav.is_empty()
@@ -1837,6 +1865,12 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                 }
                                 if let Some(mrep) = pend_mrep.take() {
                                     f.measure_repeat = Some(mrep);
+                                }
+                                if pend_hidden {
+                                    f.staff_hidden = true;
+                                }
+                                if let Some(sl) = pend_slash_style.take() {
+                                    f.slash_style = Some(sl);
                                 }
                                 if let Some(ic) = pend_inst_change.take() {
                                     f.inst_change = Some(ic);
@@ -1904,6 +1938,10 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         .iter()
                         .find_map(|e| e.full.as_deref().and_then(|f| f.measure_repeat))
                         .or_else(|| pend_mrep.take());
+                    let mut carry_slash_style = prev_events
+                        .iter()
+                        .find_map(|e| e.full.as_deref().and_then(|f| f.slash_style))
+                        .or_else(|| pend_slash_style.take());
                     for beat_idx in 0..n_beats {
                         let is_first = beat_idx == 0;
                         let is_last = beat_idx + 1 == n_beats;
@@ -1914,6 +1952,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         };
                         if is_first {
                             f_ext.measure_repeat = carry_mrep.take();
+                            f_ext.slash_style = carry_slash_style.take();
                             f_ext.text_spans = std::mem::take(&mut carry_text_spans);
                         }
                         out.push(BekernNote {
@@ -2648,6 +2687,91 @@ fn parse_attributes(s: &str) -> AttrEv {
         }
     }
     let staff_lines = tag_text(s, "staff-lines").and_then(|v| v.parse::<u32>().ok());
+    let mut staff_hidden: Vec<u32> = Vec::new();
+    let mut staff_tuning: Option<String> = None;
+    {
+        let mut sd_rest = s;
+        while let Some(pos) = sd_rest.find("<staff-details") {
+            let tail = &sd_rest[pos..];
+            let Some(gt) = tail.find('>') else {
+                break;
+            };
+            let open_tag = &tail[..=gt];
+            let is_self_closing = open_tag.ends_with("/>");
+            let snum = attr_value(open_tag, "number")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1)
+                .max(1);
+            if attr_value(open_tag, "print-object").as_deref() == Some("no")
+                && !staff_hidden.contains(&snum)
+            {
+                staff_hidden.push(snum);
+            }
+            let next_rest = if is_self_closing {
+                &tail[gt + 1..]
+            } else if let Some(close_pos) = tail.find("</staff-details>") {
+                let sd_blk = &tail[..close_pos];
+                if staff_tuning.is_none() && sd_blk.contains("<staff-tuning") {
+                    let mut tunings: Vec<(u32, char, i32, i32)> = Vec::new();
+                    let mut tr = sd_blk;
+                    while let Some(tp) = tr.find("<staff-tuning") {
+                        let tt = &tr[tp..];
+                        let Some(tc) = tt.find("</staff-tuning>") else {
+                            break;
+                        };
+                        let blk = &tt[..tc];
+                        let line_num = blk
+                            .find('>')
+                            .and_then(|g| attr_value(&blk[..=g], "line"))
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or((tunings.len() + 1) as u32);
+                        let step = tag_text(blk, "tuning-step")
+                            .and_then(|v| v.chars().next())
+                            .map(|c| c.to_ascii_uppercase());
+                        let alter = tag_text(blk, "tuning-alter")
+                            .and_then(|v| v.parse::<i32>().ok())
+                            .unwrap_or(0);
+                        let oct = tag_text(blk, "tuning-octave")
+                            .and_then(|v| v.parse::<i32>().ok());
+                        if let (Some(st), Some(oc)) = (step, oct) {
+                            tunings.push((line_num, st, alter, oc));
+                        }
+                        tr = &tt[tc + "</staff-tuning>".len()..];
+                    }
+                    if tunings.len() == 6 {
+                        tunings.sort_by_key(|t| t.0);
+                        let seq: Vec<(char, i32, i32)> =
+                            tunings.iter().map(|&(_, st, al, oc)| (st, al, oc)).collect();
+                        let guitar_std = [
+                            ('E', 0, 2),
+                            ('A', 0, 2),
+                            ('D', 0, 3),
+                            ('G', 0, 3),
+                            ('B', 0, 3),
+                            ('E', 0, 4),
+                        ];
+                        let lute_ren = [
+                            ('G', 0, 2),
+                            ('C', 0, 3),
+                            ('F', 0, 3),
+                            ('A', 0, 3),
+                            ('D', 0, 4),
+                            ('G', 0, 4),
+                        ];
+                        if seq.as_slice() == guitar_std {
+                            staff_tuning = Some("tuning-guitar-std".to_string());
+                        } else if seq.as_slice() == lute_ren {
+                            staff_tuning = Some("tuning-lute-ren".to_string());
+                        }
+                    }
+                }
+                &tail[close_pos + "</staff-details>".len()..]
+            } else {
+                &tail[gt + 1..]
+            };
+            sd_rest = next_rest;
+        }
+    }
     let transpose_raw = block_inclusive(s, "transpose").and_then(|tb| {
         let dia = tag_text(tb, "diatonic").and_then(|v| v.parse::<i32>().ok());
         let chr = tag_text(tb, "chromatic").and_then(|v| v.parse::<i32>().ok());
@@ -2697,6 +2821,8 @@ fn parse_attributes(s: &str) -> AttrEv {
         staves,
         clefs,
         staff_lines,
+        staff_tuning,
+        staff_hidden,
         transpose,
         transpose_raw,
         multirest,
@@ -5434,6 +5560,182 @@ mod tests {
             assert!(
                 out_xml.contains(r#"<pedal type="stop"/>"#),
                 "expected damper pedal stop in MusicXML:\n{out_xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase5_extended_clefs_staff_hidden_slash_and_tab_tunings_roundtrip() {
+        // 1. clef-G-2-15ma ('G', 2, +2) and clef-F-4-8va ('F', 4, +1)
+        let xml_clefs = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Piccolo</part-name></score-part>
+    <score-part id="P2"><part-name>Bass</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line><clef-octave-change>2</clef-octave-change></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>6</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>F</sign><line>4</line><clef-octave-change>1</clef-octave-change></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let ev_c = bekern_events(xml_clefs).expect("import extended clefs");
+        let hd_c = staff_headers(xml_clefs).expect("headers extended clefs");
+        #[cfg(feature = "bekern")]
+        {
+            let (toks, _) = crate::bekern::to_bekern_full(&ev_c, &hd_c).expect("bekern clefs");
+            assert!(toks.iter().any(|t| t == "clef-G-2-15ma"), "missing clef-G-2-15ma: {toks:?}");
+            assert!(toks.iter().any(|t| t == "clef-F-4-8va"), "missing clef-F-4-8va: {toks:?}");
+            let dec = crate::decode::decode_bekern(&toks.join(" ")).expect("decode clefs");
+            assert_eq!(dec.parts[0].clef_sign, Some('G'));
+            assert_eq!(dec.parts[0].clef_line, Some(2));
+            assert_eq!(dec.parts[0].clef_octave_change, Some(2));
+            assert_eq!(dec.parts[1].clef_sign, Some('F'));
+            assert_eq!(dec.parts[1].clef_line, Some(4));
+            assert_eq!(dec.parts[1].clef_octave_change, Some(1));
+            let (sc, mut losses) = crate::parse_score(&dec).expect("parse clefs");
+            let out_xml = crate::to_musicxml(&sc, &mut losses);
+            assert!(out_xml.contains("<clef-octave-change>2</clef-octave-change>"), "missing +2 in XML:\n{out_xml}");
+            assert!(out_xml.contains("<clef-octave-change>1</clef-octave-change>"), "missing +1 in XML:\n{out_xml}");
+        }
+
+        // 2. <staff-hidden> (<staff-details print-object="no"/>) + <slash-start> / <slash-stop>
+        let xml_cut_slash = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Guitar</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <measure-style><slash type="start"/></measure-style>
+      </attributes>
+      <note><rest measure="yes"/><duration>4</duration><voice>1</voice></note>
+    </measure>
+    <measure number="2">
+      <attributes>
+        <staff-details print-object="no"/>
+        <measure-style><slash type="stop"/></measure-style>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let ev_cs = bekern_events(xml_cut_slash).expect("import cutaway+slash");
+        let hd_cs = staff_headers(xml_cut_slash).expect("headers cutaway+slash");
+        #[cfg(feature = "bekern")]
+        {
+            let (toks, _) = crate::bekern::to_bekern_full(&ev_cs, &hd_cs).expect("bekern cutaway+slash");
+            assert!(toks.iter().any(|t| t == "<slash-start>"), "missing <slash-start>: {toks:?}");
+            assert!(toks.iter().any(|t| t == "<slash-stop>"), "missing <slash-stop>: {toks:?}");
+            assert!(toks.iter().any(|t| t == "<staff-hidden>"), "missing <staff-hidden>: {toks:?}");
+            let dec = crate::decode::decode_bekern(&toks.join(" ")).expect("decode cutaway+slash");
+            let (sc, mut losses) = crate::parse_score(&dec).expect("parse cutaway+slash");
+            let out_xml = crate::to_musicxml(&sc, &mut losses);
+            assert!(out_xml.contains(r#"<measure-style><slash type="start"/></measure-style>"#), "missing slash start XML:\n{out_xml}");
+            assert!(out_xml.contains(r#"<measure-style><slash type="stop"/></measure-style>"#), "missing slash stop XML:\n{out_xml}");
+            assert!(out_xml.contains(r#"<staff-details print-object="no"/>"#), "missing staff-hidden XML:\n{out_xml}");
+        }
+
+        // 3. tuning-guitar-std and tuning-lute-ren
+        let xml_tunings = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Guitar TAB</part-name></score-part>
+    <score-part id="P2"><part-name>Lute TAB</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>TAB</sign><line>5</line></clef>
+        <staff-details>
+          <staff-lines>6</staff-lines>
+          <staff-tuning line="1"><tuning-step>E</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>
+          <staff-tuning line="2"><tuning-step>A</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>
+          <staff-tuning line="3"><tuning-step>D</tuning-step><tuning-octave>3</tuning-octave></staff-tuning>
+          <staff-tuning line="4"><tuning-step>G</tuning-step><tuning-octave>3</tuning-octave></staff-tuning>
+          <staff-tuning line="5"><tuning-step>B</tuning-step><tuning-octave>3</tuning-octave></staff-tuning>
+          <staff-tuning line="6"><tuning-step>E</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>
+        </staff-details>
+      </attributes>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type><notations><technical><string>1</string><fret>0</fret></technical></notations></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>TAB</sign><line>5</line></clef>
+        <staff-details>
+          <staff-lines>6</staff-lines>
+          <staff-tuning line="1"><tuning-step>G</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>
+          <staff-tuning line="2"><tuning-step>C</tuning-step><tuning-octave>3</tuning-octave></staff-tuning>
+          <staff-tuning line="3"><tuning-step>F</tuning-step><tuning-octave>3</tuning-octave></staff-tuning>
+          <staff-tuning line="4"><tuning-step>A</tuning-step><tuning-octave>3</tuning-octave></staff-tuning>
+          <staff-tuning line="5"><tuning-step>D</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>
+          <staff-tuning line="6"><tuning-step>G</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>
+        </staff-details>
+      </attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type><notations><technical><string>1</string><fret>0</fret></technical></notations></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let ev_t = bekern_events(xml_tunings).expect("import tunings");
+        let hd_t = staff_headers(xml_tunings).expect("headers tunings");
+        #[cfg(feature = "bekern")]
+        {
+            let (toks, _) = crate::bekern::to_bekern_full(&ev_t, &hd_t).expect("bekern tunings");
+            assert!(toks.iter().any(|t| t == "tuning-guitar-std"), "missing tuning-guitar-std: {toks:?}");
+            assert!(toks.iter().any(|t| t == "tuning-lute-ren"), "missing tuning-lute-ren: {toks:?}");
+            let dec = crate::decode::decode_bekern(&toks.join(" ")).expect("decode tunings");
+            assert_eq!(
+                dec.parts[0].full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+                Some("tuning-guitar-std")
+            );
+            assert_eq!(
+                dec.parts[1].full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+                Some("tuning-lute-ren")
+            );
+            // Verify Renaissance lute open string 1 reconciles to G4 (MIDI 67), not E4 (MIDI 64)!
+            assert_eq!(dec.parts[1].notes[0].pitch.as_deref(), Some("G4"));
+            let (sc, mut losses) = crate::parse_score(&dec).expect("parse tunings");
+            let out_xml = crate::to_musicxml(&sc, &mut losses);
+            assert!(
+                out_xml.contains(r#"<staff-tuning line="1"><tuning-step>E</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>"#),
+                "missing guitar tuning XML:\n{out_xml}"
+            );
+            assert!(
+                out_xml.contains(r#"<staff-tuning line="1"><tuning-step>G</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>"#),
+                "missing lute tuning XML:\n{out_xml}"
             );
         }
     }
