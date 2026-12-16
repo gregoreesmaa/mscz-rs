@@ -1873,6 +1873,7 @@ fn decode_inner(
     let mut cur_measure_has_any_event = false;
     let mut partial_bar_measure = false;
     let mut sys_staff_map: Option<Vec<usize>> = None;
+    let mut sys_mapped_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut seg = 0usize;
     // Last placed note onset per segment (for `chord` tones).
     let mut last_onset: Vec<Option<f64>> = vec![None];
@@ -2579,7 +2580,11 @@ fn decode_inner(
             .filter(|&n| n >= 1)
         {
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
-            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
             if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
                 attr_for(&mut measure_attrs, measure + 1)
                     .full
@@ -2594,7 +2599,11 @@ fn decode_inner(
         if t == "<inst-change>" {
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
             if onset_beats > 1e-6 {
                 let te = TimedEvent {
                     onset_beats,
@@ -2626,9 +2635,13 @@ fn decode_inner(
             ) {
                 let target_seg = resolve_target_seg(&toks, i + 3, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-                let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+                let eff_st = sys_staff_map
+                    .as_ref()
+                    .and_then(|m| m.get(cur_staff_idx).copied())
+                    .unwrap_or(cur_staff_idx);
+                let explicit_st = stream_has_explicit_staff.then_some(eff_st);
                 let tr_staff = if stream_has_explicit_staff {
-                    cur_staff_idx
+                    eff_st
                 } else if leading_clefs.len() <= 1 {
                     0
                 } else {
@@ -3088,9 +3101,9 @@ fn decode_inner(
                 Option<(i32, i32)>,
                 Option<String>,
             )> = Vec::new();
+            let mut cur_grp_part_name: Option<String> = None;
             while let Some(&tok) = toks.get(scan) {
                 let mut g = scan;
-                let mut grp_part_name: Option<String> = None;
                 if tok == "<group>" {
                     g += 1;
                     if toks
@@ -3102,6 +3115,7 @@ fn decode_inner(
                 }
                 if toks.get(g) == Some(&"<part>") {
                     g += 1;
+                    cur_grp_part_name = None;
                     if toks.get(g) == Some(&"<part_name>") {
                         g += 1;
                         let mut pwords: Vec<&str> = Vec::new();
@@ -3120,7 +3134,7 @@ fn decode_inner(
                             pwords.push(ptk);
                         }
                         if !pwords.is_empty() {
-                            grp_part_name = Some(pwords.join(" "));
+                            cur_grp_part_name = Some(pwords.join(" "));
                         }
                     }
                 }
@@ -3176,7 +3190,14 @@ fn decode_inner(
                 } else {
                     None
                 };
-                parsed_groups.push((clef_tok, key_tok, time_tok, time_tok2, tr_tok, grp_part_name));
+                parsed_groups.push((
+                    clef_tok,
+                    key_tok,
+                    time_tok,
+                    time_tok2,
+                    tr_tok,
+                    cur_grp_part_name.clone(),
+                ));
                 scan = g;
             }
             let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
@@ -3195,16 +3216,24 @@ fn decode_inner(
                 let slot_map: Vec<usize> = if has_named_cutaway {
                     let mut used = vec![false; leading_clefs.len()];
                     let mut mapped = Vec::with_capacity(parsed_groups.len());
-                    for (clef_tok, key_tok, _, _, tr_tok, pname_opt) in &parsed_groups {
+                    let mut min_slot = 0usize;
+                    let n_groups = parsed_groups.len();
+                    for (grp_idx, (clef_tok, key_tok, _, _, tr_tok, pname_opt)) in
+                        parsed_groups.iter().enumerate()
+                    {
                         let parsed_clef = parse_clef_token(clef_tok).ok();
                         let parsed_key = key_tok
                             .and_then(|k| k.strip_prefix("key"))
                             .and_then(|r| r.parse::<i32>().ok());
+                        let remaining = n_groups.saturating_sub(grp_idx + 1);
+                        let max_slot = leading_clefs.len().saturating_sub(remaining + 1);
+                        let search_lo = min_slot.min(max_slot);
                         let chosen = pname_opt
                             .as_deref()
                             .and_then(|pn| {
-                                (0..leading_clefs.len()).find(|&s| {
+                                (search_lo..=max_slot).find(|&s| {
                                     !used[s]
+                                        && parsed_clef == Some(leading_clefs[s])
                                         && leading_part_names
                                             .get(s)
                                             .and_then(|x| x.as_deref())
@@ -3212,7 +3241,18 @@ fn decode_inner(
                                 })
                             })
                             .or_else(|| {
-                                (0..leading_clefs.len()).find(|&s| {
+                                pname_opt.as_deref().and_then(|pn| {
+                                    (search_lo..=max_slot).find(|&s| {
+                                        !used[s]
+                                            && leading_part_names
+                                                .get(s)
+                                                .and_then(|x| x.as_deref())
+                                                .is_some_and(|lp| lp.eq_ignore_ascii_case(pn))
+                                    })
+                                })
+                            })
+                            .or_else(|| {
+                                (search_lo..=max_slot).find(|&s| {
                                     !used[s]
                                         && parsed_clef == Some(leading_clefs[s])
                                         && (parsed_key.is_none()
@@ -3222,17 +3262,19 @@ fn decode_inner(
                                 })
                             })
                             .or_else(|| {
-                                (0..leading_clefs.len())
+                                (search_lo..=max_slot)
                                     .find(|&s| !used[s] && parsed_clef == Some(leading_clefs[s]))
                             })
-                            .or_else(|| (0..leading_clefs.len()).find(|&s| !used[s]))
+                            .or_else(|| (search_lo..=max_slot).find(|&s| !used[s]))
                             .unwrap_or(mapped.len());
                         if chosen < used.len() {
                             used[chosen] = true;
                         }
+                        min_slot = chosen + 1;
                         mapped.push(chosen);
                     }
                     sys_staff_map = Some(mapped.clone());
+                    sys_mapped_measures.insert(measure);
                     mapped
                 } else {
                     sys_staff_map = None;
@@ -3385,7 +3427,11 @@ fn decode_inner(
             };
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
             if !seen_event && measure == 0 {
                 leading_clefs.push((sign, line, oct));
                 leading_keys.push(None);
@@ -3444,7 +3490,11 @@ fn decode_inner(
             };
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
             if !seen_event && measure == 0 {
                 if let Some(slot) = leading_keys.last_mut() {
                     *slot = Some(fifths);
@@ -3560,7 +3610,11 @@ fn decode_inner(
                 | "sfz" | "fz" | "rfz" | "sffz" => {
                     let target_seg = resolve_target_seg(&toks, i + 1, seg);
                     let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-                    let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+                    let eff_st = sys_staff_map
+                        .as_ref()
+                        .and_then(|m| m.get(cur_staff_idx).copied())
+                        .unwrap_or(cur_staff_idx);
+                    let explicit_st = stream_has_explicit_staff.then_some(eff_st);
                     if !is_multistaff_stream {
                         let a = attr_for(&mut measure_attrs, measure + 1);
                         a.push_dynamic(short);
@@ -3596,9 +3650,13 @@ fn decode_inner(
             if let Some((num, kind)) = numbered {
                 let target_seg = resolve_target_seg(&toks, i + 1, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-                let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+                let eff_st = sys_staff_map
+                    .as_ref()
+                    .and_then(|m| m.get(cur_staff_idx).copied())
+                    .unwrap_or(cur_staff_idx);
+                let explicit_st = stream_has_explicit_staff.then_some(eff_st);
                 if lenient {
-                    let key = (cur_staff_idx, num);
+                    let key = (eff_st, num);
                     if kind == "stop" {
                         if open_num_hairpins.remove(&key).is_none() {
                             warnings.orphan_closers += 1;
@@ -3647,12 +3705,16 @@ fn decode_inner(
             }
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
             let hp = match short {
                 "cresc-start" | "dim-start" => {
                     if lenient {
                         if let Some((open_m, open_est, open_seg, open_barlen)) = open_hairpins
-                            .insert(cur_staff_idx, (measure, explicit_st, target_seg, barlen))
+                            .insert(eff_st, (measure, explicit_st, target_seg, barlen))
                         {
                             warnings.unclosed_spans += 1;
                             let close_onset = if open_m == measure {
@@ -3687,7 +3749,7 @@ fn decode_inner(
                 }
                 "stop" => {
                     if lenient {
-                        if open_hairpins.remove(&cur_staff_idx).is_none() {
+                        if open_hairpins.remove(&eff_st).is_none() {
                             warnings.orphan_closers += 1;
                             i += 1;
                             continue;
@@ -3730,7 +3792,11 @@ fn decode_inner(
             };
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
             let te = TimedEvent {
                 onset_beats,
                 kind: "ottava".to_string(),
@@ -3758,7 +3824,11 @@ fn decode_inner(
             };
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-            let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
             let te = TimedEvent {
                 onset_beats,
                 kind: "ottava-15".to_string(),
@@ -3789,7 +3859,11 @@ fn decode_inner(
             ) {
                 let target_seg = resolve_target_seg(&toks, i + 1, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
-                let explicit_st = stream_has_explicit_staff.then_some(cur_staff_idx);
+                let eff_st = sys_staff_map
+                    .as_ref()
+                    .and_then(|m| m.get(cur_staff_idx).copied())
+                    .unwrap_or(cur_staff_idx);
+                let explicit_st = stream_has_explicit_staff.then_some(eff_st);
                 let te = TimedEvent {
                     onset_beats,
                     kind: "pedal".to_string(),
@@ -3973,6 +4047,9 @@ fn decode_inner(
             }
             // Whole-bar rest: emit with full-bar duration (unscored),
             // jump this voice to the bar end.
+            if sys_staff_map.is_some() {
+                sys_mapped_measures.insert(measure);
+            }
             let eff_st = sys_staff_map
                 .as_ref()
                 .and_then(|m| m.get(cur_staff_idx).copied())
@@ -4258,6 +4335,9 @@ fn decode_inner(
         }
         cur_staff_has_non_barrest = true;
         cur_measure_has_any_event = true;
+        if sys_staff_map.is_some() {
+            sys_mapped_measures.insert(measure);
+        }
         let eff_st = sys_staff_map
             .as_ref()
             .and_then(|m| m.get(cur_staff_idx).copied())
@@ -4286,7 +4366,7 @@ fn decode_inner(
                         performed,
                         eff_voice,
                         measure,
-                        cur_staff_idx,
+                        eff_st,
                         seg,
                         tie_start,
                         tie_stop,
@@ -4951,7 +5031,7 @@ fn decode_inner(
             > = std::collections::BTreeMap::new();
             for (m, st_idx, orig_seg, n) in &tagged_notes {
                 let m_st = measure_staff_counts.get(*m as usize).copied().unwrap_or(k);
-                if m_st > 0 && m_st < k {
+                if m_st > 0 && m_st < k && !sys_mapped_measures.contains(m) {
                     let slot = reduced_by_meas
                         .entry(*m)
                         .or_default()
@@ -5056,9 +5136,10 @@ fn decode_inner(
         //   staves or dropping the measure.
         let has_reduced_measure = k >= 2
             && tagged_notes.iter().any(|(m, _, _, _)| {
-                measure_staff_counts
-                    .get(*m as usize)
-                    .is_some_and(|&cnt| cnt > 0 && cnt < k)
+                !sys_mapped_measures.contains(m)
+                    && measure_staff_counts
+                        .get(*m as usize)
+                        .is_some_and(|&cnt| cnt > 0 && cnt < k)
             });
         let mut desync_pad_measures: Vec<(usize, usize)> = Vec::new();
         let measure_staff_maps: Vec<Vec<usize>> = if has_reduced_measure {
@@ -5149,12 +5230,18 @@ fn decode_inner(
             }
 
             let mut maps: Vec<Vec<usize>> = (0..num_measures)
-                .map(|m| (0..measure_staff_counts[m].min(k)).collect())
+                .map(|m| {
+                    if sys_mapped_measures.contains(&(m as u32)) {
+                        Vec::new()
+                    } else {
+                        (0..measure_staff_counts[m].min(k)).collect()
+                    }
+                })
                 .collect();
             let mut m = 0usize;
             while m < num_measures {
                 let m_st = measure_staff_counts[m];
-                if m_st == 0 || m_st >= k {
+                if m_st == 0 || m_st >= k || sys_mapped_measures.contains(&(m as u32)) {
                     m += 1;
                     continue;
                 }
@@ -5162,6 +5249,7 @@ fn decode_inner(
                 while end < num_measures
                     && measure_staff_counts[end] == m_st
                     && !sys_break_measures.contains(&(end as u32))
+                    && !sys_mapped_measures.contains(&(end as u32))
                 {
                     end += 1;
                 }
@@ -5285,6 +5373,9 @@ fn decode_inner(
                 }
             }
             for (m, hdr_clefs) in hdr_clefs_by_m {
+                if sys_mapped_measures.contains(&m) {
+                    continue;
+                }
                 let n_hdr = hdr_clefs.len();
                 let m_st = measure_staff_counts.get(m as usize).copied().unwrap_or(0);
                 if n_hdr > m_st {
@@ -9384,5 +9475,86 @@ mod tests {
         assert!((notes[1].onset - 3.0).abs() < 1e-6 && (notes[1].dur - 4.0).abs() < 1e-6);
         assert!((notes[2].onset - 7.0).abs() < 1e-6);
         assert!((notes[3].onset - 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn named_cutaway_multistaff_part_preserves_monotonic_mapping_without_double_remap() {
+        // Regression (aloha-oe named cutaway):
+        // 6-part / 7-staff score (Soprano/Song and Chorus, Alto, Tenor, Bass, Voice, Piano[2 staves])
+        // followed by a 3-staff cutaway system (<part> Voice + <part> Piano[G-2, F-4]).
+        // Previously:
+        //  1) Piano's 2nd `<staff-def>` lost `grp_part_name = "Piano"` and matched Bass (staff 3),
+        //     producing a non-monotonic `slot_map = [0, 5, 3]`.
+        //  2) `align_cutaway_staves` ran a SECOND time on already-mapped `sys_staff_map` measures,
+        //     causing staff 0 and staff 5 to collide onto Piano RH (staff 5) and stranding Piano LH in Bass.
+        let mk_stream = |p1_name: &str, sys2_p1_name: &str| {
+            format!(
+                "<schema:full> <group> bracket \
+                 <part> <part_name> {p1_name} </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+                 <part> <part_name> Alto </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+                 <part> <part_name> Tenor </text_span> <staff-def> clef-G-2-8vb key+1 time-4-4 \
+                 <part> <part_name> Bass </text_span> <staff-def> clef-F-4 key+1 time-4-4 \
+                 <part> <part_name> Voice </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+                 <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+                 <staff-def> clef-F-4 key+1 time-4-4 \
+                 voice-1 bar-rest <staff> voice-1 bar-rest <staff> voice-1 bar-rest \
+                 <staff> voice-1 bar-rest <staff> voice-1 bar-rest \
+                 <staff> voice-1 whole G 4 <staff> voice-1 whole G 2 bar \
+                 <sys> <part> <part_name> {sys2_p1_name} </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+                 <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+                 <staff-def> clef-F-4 key+1 time-4-4 \
+                 voice-1 whole B 4 <staff> dyn-mf voice-1 whole D 4 <staff> voice-1 whole C 2 bar"
+            )
+        };
+
+        // Case 1: System 2 names Voice + Piano(2 staves) -> maps monotonically to [4, 5, 6].
+        let (dec_v, _) = super::decode_bekern_unmerged_lenient(&mk_stream("Song and Chorus", "Voice"))
+            .expect("decode Voice+Piano cutaway");
+        assert_eq!(dec_v.parts.len(), 7);
+        // Bass (staff 3) must remain rest-only (Piano LH must NOT be routed to Bass).
+        assert_eq!(
+            dec_v.parts[3].notes.iter().filter(|n| !n.rest).count(),
+            0,
+            "Bass must not receive Piano LH notes"
+        );
+        // Voice (staff 4) gets B4 in m2.
+        let voice_pitches: Vec<&str> = dec_v.parts[4]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(voice_pitches, vec!["B4"]);
+        // Piano RH (staff 5) gets G4 (m1) + D4 (m2) with NO voice collision from Voice.
+        let prh_pitches: Vec<&str> = dec_v.parts[5]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(prh_pitches, vec!["G4", "D4"]);
+        assert!(
+            dec_v.parts[5].measure_attrs.iter().any(|a| a.all_dynamics().contains(&"mf")),
+            "dyn-mf on Piano RH in cutaway system must attach to staff 5 (Piano RH)"
+        );
+        // Piano LH (staff 6) gets G2 (m1) + C2 (m2).
+        let plh_pitches: Vec<&str> = dec_v.parts[6]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(plh_pitches, vec!["G2", "C2"]);
+
+        // Case 2: Renaming P1 from "Soprano" to "Song and Chorus" when Sys 2 says "Soprano" + "Piano"
+        // must still map monotonically to [0, 5, 6] with zero collision on Piano RH and zero Bass leak.
+        let (dec_s, _) = super::decode_bekern_unmerged_lenient(&mk_stream("Soprano", "Soprano"))
+            .expect("decode Soprano+Piano cutaway");
+        let (dec_sc, _) = super::decode_bekern_unmerged_lenient(&mk_stream("Song and Chorus", "Soprano"))
+            .expect("decode Song and Chorus+Piano cutaway");
+        for s in 0..7 {
+            let p_s: Vec<_> = dec_s.parts[s].notes.iter().map(|n| (&n.pitch, n.onset, n.voice)).collect();
+            let p_sc: Vec<_> = dec_sc.parts[s].notes.iter().map(|n| (&n.pitch, n.onset, n.voice)).collect();
+            assert_eq!(p_s, p_sc, "staff {s} notes must be invariant to P1 part_name text");
+        }
+        assert_eq!(dec_sc.parts[3].notes.iter().filter(|n| !n.rest).count(), 0);
+        assert_eq!(dec_sc.parts[6].notes.iter().filter(|n| !n.rest).count(), 2);
     }
 }
