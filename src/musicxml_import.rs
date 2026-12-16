@@ -3735,6 +3735,13 @@ fn parse_direction(s: &str) -> DirEv {
                     } else if is_stop {
                         pedal = Some("pedal-uc-close".to_string());
                     }
+                } else {
+                    match ptype.as_deref() {
+                        Some("start") => pedal = Some("pedal-start".to_string()),
+                        Some("stop") => pedal = Some("pedal-stop".to_string()),
+                        Some("change") => pedal = Some("pedal-change".to_string()),
+                        _ => {}
+                    }
                 }
                 if pedal.is_some() {
                     break;
@@ -5360,5 +5367,74 @@ mod tests {
             nev.full.as_deref().unwrap().numbered_slurs,
             vec!["slur-2-open".to_string()]
         );
+    }
+
+    #[test]
+    fn damper_pedal_roundtrip_musicxml_to_bekern_to_musicxml() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="below">
+        <direction-type><pedal type="start" sign="yes"/></direction-type>
+      </direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type></note>
+      <direction placement="below">
+        <direction-type><pedal type="change" sign="yes"/></direction-type>
+      </direction>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+      <direction placement="below">
+        <direction-type><pedal type="stop"/></direction-type>
+      </direction>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let events = bekern_events(xml).expect("import MusicXML with damper pedals");
+        let headers = staff_headers(xml).expect("extract staff headers");
+        #[cfg(feature = "bekern")]
+        {
+            let (toks, _stats) =
+                crate::bekern::to_bekern_full(&events, &headers).expect("emit bekern-full");
+            assert!(
+                toks.iter().any(|t| t == "pedal-start"),
+                "expected pedal-start in bekern-full: {toks:?}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "pedal-change"),
+                "expected pedal-change in bekern-full: {toks:?}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "pedal-stop"),
+                "expected pedal-stop in bekern-full: {toks:?}"
+            );
+
+            let bekern_str = toks.join(" ");
+            let decoded = crate::decode::decode_bekern(&bekern_str).expect("decode bekern-full");
+            let (score, mut losses) = crate::parse_score(&decoded).expect("parse decoded score");
+            let out_xml = crate::to_musicxml(&score, &mut losses);
+            assert!(
+                out_xml.contains(r#"<pedal type="start" sign="yes"/>"#),
+                "expected damper pedal start in MusicXML:\n{out_xml}"
+            );
+            assert!(
+                out_xml.contains(r#"<pedal type="change" sign="yes"/>"#),
+                "expected damper pedal change in MusicXML:\n{out_xml}"
+            );
+            assert!(
+                out_xml.contains(r#"<pedal type="stop"/>"#),
+                "expected damper pedal stop in MusicXML:\n{out_xml}"
+            );
+        }
     }
 }

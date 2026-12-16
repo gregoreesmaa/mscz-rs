@@ -489,6 +489,45 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
         if is_4string_bass {
             continue;
         }
+        // Guard against forcing standard guitar tuning onto non-guitar 6-string TAB
+        // (e.g. Renaissance lute G4-D4-A3-F3-C3-G2 or viol): if a staff has >= 4
+        // pitched (str, fret) notes and the median |written - guitar_target| > 2 st,
+        // the staff uses a non-standard tuning, so preserve its written pitches.
+        let mut abs_diffs: Vec<i32> = Vec::new();
+        for note in &part.notes {
+            if note.rest {
+                continue;
+            }
+            let Some(full) = note.full.as_deref() else {
+                continue;
+            };
+            if full.unpitched {
+                continue;
+            }
+            let (Some(string_num), Some(fret)) = (full.tab_string, full.tab_fret) else {
+                continue;
+            };
+            if !(1..=6).contains(&string_num) || fret > MAX_TAB_FRET {
+                continue;
+            }
+            let target_midi =
+                STANDARD_GUITAR_TAB_TUNING_MIDI[(string_num - 1) as usize] + fret as i32;
+            if let Some(written_midi) = note
+                .pitch
+                .as_deref()
+                .and_then(|p| crate::pitch::parse_pitch(p).ok())
+                .map(|p| crate::pitch::pitch_to_midi(p.step, p.alter, p.octave))
+            {
+                abs_diffs.push((written_midi - target_midi).abs());
+            }
+        }
+        if abs_diffs.len() >= 4 {
+            abs_diffs.sort_unstable();
+            let med_diff = abs_diffs[abs_diffs.len() / 2];
+            if med_diff > 2 {
+                continue;
+            }
+        }
         let prefer_flats = part.key_fifths.unwrap_or(score_key_fifths) < 0;
         for note in &mut part.notes {
             if note.rest {
