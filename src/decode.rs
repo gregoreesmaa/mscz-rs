@@ -225,7 +225,7 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
             if let Some(n) = s["xstaff-".len()..]
                 .parse::<u32>()
                 .ok()
-                .filter(|&n| n >= 1)
+                .filter(|&n| (1..=MAX_XSTAFF).contains(&n))
             {
                 mods.full_mut().xstaff_abs = Some(n);
                 *i += 1;
@@ -453,7 +453,73 @@ fn parse_clef_token(t: &str) -> Result<(char, u32, Option<i32>), String> {
 /// streams may place them AFTER `voice-N`. Scanning past adjacent bound tokens for
 /// an immediately following `voice-N` handles both orders accurately.
 const MAX_VOICES: usize = 64;
+const MAX_XSTAFF: u32 = 64;
 const MAX_TUPLET_RATIO: u32 = 128;
+
+/// Standard 6-string guitar tuning open-string MIDI pitches for strings `1..=6`
+/// (`E4, B3, G3, D3, A2, E2`).
+const STANDARD_GUITAR_TAB_TUNING_MIDI: [i32; 6] = [64, 59, 55, 50, 45, 40];
+const MAX_TAB_FRET: u32 = 24;
+
+fn midi_to_pitch_name(midi: i32, prefer_flats: bool) -> String {
+    const SHARPS: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    const FLATS: [&str; 12] = [
+        "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B",
+    ];
+    let pc = midi.rem_euclid(12) as usize;
+    let oct = midi.div_euclid(12) - 1;
+    let name = if prefer_flats { FLATS[pc] } else { SHARPS[pc] };
+    format!("{name}{oct}")
+}
+
+/// Deterministically reconcile written `<pitch>` from `(str-N, fret-M)` on
+/// 6-string guitar TAB staves (`clef-T-*` / `TAB`) when a note carries both
+/// `str-N` (`1..=6`) and `fret-M` (`0..=24`). Preserves existing enharmonic
+/// spelling whenever the written pitch already matches `open_midi + fret`.
+fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
+    for part in parts.iter_mut() {
+        if part.clef_sign != Some('T') {
+            continue;
+        }
+        // Leave 4-string bass TAB untouched (do not overwrite with 6-string guitar tuning).
+        let is_4string_bass = part.clef_line == Some(4)
+            || part.full.as_deref().and_then(|f| f.staff_lines) == Some(4);
+        if is_4string_bass {
+            continue;
+        }
+        let prefer_flats = part.key_fifths.unwrap_or(score_key_fifths) < 0;
+        for note in &mut part.notes {
+            if note.rest {
+                continue;
+            }
+            let Some(full) = note.full.as_deref() else {
+                continue;
+            };
+            if full.unpitched {
+                continue;
+            }
+            let (Some(string_num), Some(fret)) = (full.tab_string, full.tab_fret) else {
+                continue;
+            };
+            if !(1..=6).contains(&string_num) || fret > MAX_TAB_FRET {
+                continue;
+            }
+            let target_midi =
+                STANDARD_GUITAR_TAB_TUNING_MIDI[(string_num - 1) as usize] + fret as i32;
+            let already_matches = note
+                .pitch
+                .as_deref()
+                .and_then(|p| crate::pitch::parse_pitch(p).ok())
+                .map(|p| crate::pitch::pitch_to_midi(p.step, p.alter, p.octave) == target_midi)
+                .unwrap_or(false);
+            if !already_matches {
+                note.pitch = Some(midi_to_pitch_name(target_midi, prefer_flats));
+            }
+        }
+    }
+}
 
 fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> usize {
     let mut j = idx_after;
@@ -4664,7 +4730,7 @@ fn decode_inner(
 
     measure_attrs.sort_by_key(|a| a.measure);
 
-    let parts = if leading_clefs.len() <= 1 && !has_explicit_staff {
+    let mut parts = if leading_clefs.len() <= 1 && !has_explicit_staff {
         let (clef_sign, clef_line, clef_octave_change) = match leading_clefs.first() {
             Some(&(s, l, o)) => (Some(s), Some(l), o),
             None => (None, None, None),
@@ -5673,6 +5739,8 @@ fn decode_inner(
             })
             .collect()
     };
+
+    reconcile_tab_pitches(&mut parts, key_fifths);
 
     // Compute exact LCM `<divisions>` from `SCORE_DIVISIONS` (480) and all
     // rational tuplet `actual` denominators present in the score so non-triplet
@@ -9556,5 +9624,71 @@ mod tests {
         }
         assert_eq!(dec_sc.parts[3].notes.iter().filter(|n| !n.rest).count(), 0);
         assert_eq!(dec_sc.parts[6].notes.iter().filter(|n| !n.rest).count(), 2);
+    }
+
+    #[test]
+    fn tab_pitch_from_fret_reconciliation_fixes_impossible_pitches() {
+        // Standard 6-string guitar TAB: str-6 fret-3 must reconcile to G2 (even if
+        // model wrote F 2), str-1 fret-0 must reconcile to E4 (even if model wrote D 4),
+        // and valid enharmonic spelling (Gb2 on str-6 fret-2) is preserved.
+        let stream = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+0 time-4-4 \
+            voice-1 quarter F 2 str-6 fret-3 quarter D 4 str-1 fret-0 \
+            quarter G 2 a-1 str-6 fret-2 quarter C 3 str-5 fret-5 bar";
+        let dec = super::decode_bekern_unmerged(stream).expect("decode TAB stream");
+        assert_eq!(dec.parts.len(), 1);
+        let pitches: Vec<Option<&str>> = dec.parts[0]
+            .notes
+            .iter()
+            .map(|n| n.pitch.as_deref())
+            .collect();
+        assert_eq!(
+            pitches,
+            vec![Some("G2"), Some("E4"), Some("Gb2"), Some("D3")],
+            "TAB str-N + fret-M must deterministically reconcile pitches while preserving enharmonics"
+        );
+
+        // Multi-staff Guitar (G-2) + TAB (T-5): only the TAB staff reconciles;
+        // string/fret fingerings on the standard treble staff remain untouched.
+        let multi = "<schema:full> <part> <staff-def> clef-G-2 key-1 time-4-4 \
+            <staff-def> lines-6 clef-T-5 key-1 time-4-4 \
+            voice-1 quarter F 2 str-6 fret-3 <staff> voice-1 quarter F 2 str-6 fret-3 \
+            quarter C 3 str-6 fret-1 quarter C 3 str-6 fret-2 bar";
+        let dec_m = super::decode_bekern_unmerged(multi).expect("decode Guitar+TAB");
+        assert_eq!(dec_m.parts.len(), 2);
+        assert_eq!(dec_m.parts[0].notes[0].pitch.as_deref(), Some("F2"));
+        assert_eq!(dec_m.parts[1].notes[0].pitch.as_deref(), Some("G2"));
+        assert_eq!(dec_m.parts[1].notes[1].pitch.as_deref(), Some("F2"));
+        assert_eq!(
+            dec_m.parts[1].notes[2].pitch.as_deref(),
+            Some("Gb2"),
+            "flat key signature (key-1) spells chromatic reconciled TAB pitch with flats"
+        );
+
+        // 4-string bass TAB (lines-4 clef-T-4) must not be overwritten with 6-string guitar tuning.
+        let bass = "<schema:full> <part> <staff-def> lines-4 clef-T-4 key+0 time-4-4 \
+            voice-1 quarter E 1 str-4 fret-0 bar";
+        let dec_b = super::decode_bekern_unmerged(bass).expect("decode 4-string bass TAB");
+        assert_eq!(dec_b.parts[0].notes[0].pitch.as_deref(), Some("E1"));
+    }
+
+    #[test]
+    fn xstaff_parser_supports_dynamic_range_1_to_64() {
+        let stream = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 quarter C 4 xstaff-24 quarter D 4 xstaff-64 bar";
+        let dec = super::decode_bekern_unmerged(stream).expect("decode xstaff-24 and xstaff-64");
+        assert_eq!(
+            dec.parts[0].notes[0].full.as_deref().and_then(|f| f.xstaff_abs),
+            Some(24)
+        );
+        assert_eq!(
+            dec.parts[0].notes[1].full.as_deref().and_then(|f| f.xstaff_abs),
+            Some(64)
+        );
+
+        // Out-of-range xstaff-0 and xstaff-65 must be rejected in strict mode.
+        let bad0 = "<schema:full> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 xstaff-0 bar";
+        assert!(super::decode_bekern_unmerged(bad0).is_err());
+        let bad65 = "<schema:full> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 xstaff-65 bar";
+        assert!(super::decode_bekern_unmerged(bad65).is_err());
     }
 }
