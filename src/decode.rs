@@ -2227,10 +2227,17 @@ fn decode_inner(
                 }
             }
             if let Some(mr) = cur_measure_multirest.take() {
-                if mr >= 2 && !cur_measure_has_any_event {
-                    // Disambiguated collapsed W3C `<multirest> multirest-N <closing_barline>`:
-                    // expand `N` backing whole-measure rest bars across `0..n_staves`.
-                    let n_st = leading_clefs.len().max(max_staff_idx + 1).max(1);
+                let n_st = leading_clefs.len().max(max_staff_idx + 1).max(1);
+                let single_staff_bar_rest_only = n_st == 1
+                    && cur_measure_has_any_event
+                    && !cur_staff_has_non_barrest
+                    && measure_non_barrest_max <= 1e-6
+                    && !measure_bar_rest_indices.is_empty();
+                if mr >= 2 && (!cur_measure_has_any_event || single_staff_bar_rest_only) {
+                    // Disambiguated collapsed W3C `[<multirest>] multirest-N <closing_barline>`,
+                    // or single-staff uncollapsed `[<multirest>] multirest-N [staff-1] [voice-1] bar-rest <closing_barline>`:
+                    // expand `N` backing whole-measure rest bars across `0..n_staves`
+                    // (when `single_staff_bar_rest_only`, bar `off == 0` already has its `bar-rest` emitted).
                     if n_st > 1 {
                         has_explicit_staff = true;
                         max_staff_idx = max_staff_idx.max(n_st - 1);
@@ -2245,26 +2252,28 @@ fn decode_inner(
                         } else if let Some(cnt) = measure_staff_counts.get_mut(m_cur as usize) {
                             *cnt = (*cnt).max(n_st);
                         }
-                        for st in 0..n_st {
-                            let idx_before = tagged_notes.len();
-                            push_rest(
-                                &mut tagged_notes,
-                                m_cur,
-                                st,
-                                0,
-                                bar_start,
-                                barlen,
-                                1,
-                                &NoteMods::default(),
-                                false,
-                                None,
-                            );
-                            tagged_notes[idx_before]
-                                .3
-                                .full
-                                .get_or_insert_with(|| Box::new(crate::FullNoteExt::default()))
-                                .measure_rest = true;
-                            bar_rest_count += 1;
+                        if !(off == 0 && single_staff_bar_rest_only) {
+                            for st in 0..n_st {
+                                let idx_before = tagged_notes.len();
+                                push_rest(
+                                    &mut tagged_notes,
+                                    m_cur,
+                                    st,
+                                    0,
+                                    bar_start,
+                                    barlen,
+                                    1,
+                                    &NoteMods::default(),
+                                    false,
+                                    None,
+                                );
+                                tagged_notes[idx_before]
+                                    .3
+                                    .full
+                                    .get_or_insert_with(|| Box::new(crate::FullNoteExt::default()))
+                                    .measure_rest = true;
+                                bar_rest_count += 1;
+                            }
                         }
                         if let Some((ts0, ts1)) = alt_time_pair {
                             if off + 1 < mr {
@@ -2649,6 +2658,7 @@ fn decode_inner(
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| n >= 1)
         {
+            cur_measure_multirest = Some(n);
             attr_for(&mut measure_attrs, measure + 1)
                 .full
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
@@ -9576,6 +9586,143 @@ mod tests {
         assert!(
             xml3.contains("<step>G</step><octave>3</octave>"),
             "multi-staff trailing bar must preserve G3 note:\n{xml3}"
+        );
+    }
+
+    #[test]
+    fn multirest_swallows_uncollapsed_same_bar_rest_and_bare_multirest_trailing_runs() {
+        // (a) Uncollapsed `<multirest> multirest-N` with `bar-rest` in the SAME measure
+        //     followed by excess redundant `staff-1 voice-1 bar-rest bar` runs (including `<sys>`):
+        //     must produce exact `1 + 6 + 1 = 8` measures (NOT 1 + 1 + 10 + 1 = 13) and preserve
+        //     `<print new-system="yes"/>` on the following pitched measure.
+        let s_uncollapsed = concat!(
+            "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ",
+            "staff-1 voice-1 whole C 4 bar ",
+            "<multirest> multirest-6 staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "<sys> staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 whole E 4 bar"
+        );
+        let (inp_u, _) = super::decode_bekern_lenient(s_uncollapsed).expect("decode uncollapsed");
+        let (sc_u, _) = crate::parse_score(&inp_u).expect("parse uncollapsed");
+        let xml_u = crate::to_musicxml(&sc_u, &mut crate::LossTable::default());
+        assert_eq!(
+            xml_u.matches("<measure ").count(),
+            8,
+            "uncollapsed multirest-6 with 10 trailing bar-rests must collapse to 1 + 6 + 1 = 8 measures:\n{xml_u}"
+        );
+        assert!(xml_u.contains("<multiple-rest>6</multiple-rest>"));
+        assert!(xml_u.contains("<step>E</step><octave>4</octave>"));
+        assert!(
+            xml_u.contains("<measure number=\"8\">\n      <print new-system=\"yes\"/>")
+                || xml_u.contains("<measure number=\"8\"><print new-system=\"yes\"/>"),
+            "system break from swallowed trailing bar-rests must carry onto measure 8:\n{xml_u}"
+        );
+
+        // (b1) Bare `multirest-N` (collapsed, without `<multirest>`) followed by redundant
+        //      `staff-1 voice-1 bar-rest bar` runs and closing `bar-light-heavy`.
+        let s_bare_collapsed = concat!(
+            "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ",
+            "staff-1 voice-1 whole D 4 bar ",
+            "staff-1 multirest-5 bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar-light-heavy"
+        );
+        let (inp_bc, _) =
+            super::decode_bekern_lenient(s_bare_collapsed).expect("decode bare collapsed");
+        let (sc_bc, _) = crate::parse_score(&inp_bc).expect("parse bare collapsed");
+        let xml_bc = crate::to_musicxml(&sc_bc, &mut crate::LossTable::default());
+        assert_eq!(
+            xml_bc.matches("<measure ").count(),
+            6,
+            "bare collapsed multirest-5 with 7 trailing bar-rests must produce 1 + 5 = 6 measures:\n{xml_bc}"
+        );
+        assert!(xml_bc.contains("<multiple-rest>5</multiple-rest>"));
+        assert!(
+            xml_bc.contains("<bar-style>light-heavy</bar-style>"),
+            "closing light-heavy barline must propagate to measure 6:\n{xml_bc}"
+        );
+
+        // (b2) Bare `multirest-N` with `bar-rest` in the SAME measure followed by excess
+        //      redundant `staff-1 voice-1 bar-rest bar` runs.
+        let s_bare_uncollapsed = concat!(
+            "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ",
+            "staff-1 voice-1 whole D 4 bar ",
+            "staff-1 multirest-4 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 whole F 4 bar"
+        );
+        let (inp_bu, _) =
+            super::decode_bekern_lenient(s_bare_uncollapsed).expect("decode bare uncollapsed");
+        let (sc_bu, _) = crate::parse_score(&inp_bu).expect("parse bare uncollapsed");
+        let xml_bu = crate::to_musicxml(&sc_bu, &mut crate::LossTable::default());
+        assert_eq!(
+            xml_bu.matches("<measure ").count(),
+            6,
+            "bare uncollapsed multirest-4 with 5 trailing bar-rests must produce 1 + 4 + 1 = 6 measures:\n{xml_bu}"
+        );
+        assert!(xml_bu.contains("<multiple-rest>4</multiple-rest>"));
+        assert!(xml_bu.contains("<step>F</step><octave>4</octave>"));
+
+        // (c) Safety guards: pitched notes, attributes, repeats, and multi-staff bars
+        //     after uncollapsed/bare multirest must NEVER be swallowed.
+        let s_safe_attr_rep = concat!(
+            "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ",
+            "staff-1 voice-1 whole C 4 bar ",
+            "staff-1 multirest-3 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "key+2 staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar-repeat-right ",
+            "staff-1 voice-1 whole G 4 bar"
+        );
+        let (inp_sa, _) =
+            super::decode_bekern_lenient(s_safe_attr_rep).expect("decode safe attr/repeat");
+        let (sc_sa, _) = crate::parse_score(&inp_sa).expect("parse safe attr/repeat");
+        let xml_sa = crate::to_musicxml(&sc_sa, &mut crate::LossTable::default());
+        assert_eq!(
+            xml_sa.matches("<measure ").count(),
+            7,
+            "1 note + 3 multirest + 1 key-change rest + 1 repeat-right rest + 1 note = 7 measures:\n{xml_sa}"
+        );
+        assert!(xml_sa.contains("<step>G</step><octave>4</octave>"));
+
+        let s_safe_multistaff = concat!(
+            "<schema:full> clef-G-2 key+0 time-4-4 ",
+            "staff-1 voice-1 whole C 4 bar ",
+            "multirest-3 staff-1 voice-1 bar-rest bar ",
+            "staff-1 voice-1 bar-rest bar ",
+            "bar-rest <staff> whole G 3 bar"
+        );
+        let (inp_sm, _) =
+            super::decode_bekern_unmerged_lenient(s_safe_multistaff).expect("decode safe multistaff");
+        let (sc_sm, _) = crate::parse_score(&inp_sm).expect("parse safe multistaff");
+        let xml_sm = crate::to_musicxml(&sc_sm, &mut crate::LossTable::default());
+        let p1_xml_sm = xml_sm.split("<part id=\"P2\"").next().unwrap_or(&xml_sm);
+        assert_eq!(
+            p1_xml_sm.matches("<measure ").count(),
+            5,
+            "1 note + 3 multirest + 1 multi-staff bar = 5 measures in P1:\n{xml_sm}"
+        );
+        assert!(
+            xml_sm.contains("<step>G</step><octave>3</octave>"),
+            "multi-staff bar after bare uncollapsed multirest must preserve G3:\n{xml_sm}"
         );
     }
 }
