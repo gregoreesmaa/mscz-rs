@@ -2228,6 +2228,7 @@ fn decode_inner(
             }
             if let Some(mr) = cur_measure_multirest.take() {
                 let n_st = leading_clefs.len().max(max_staff_idx + 1).max(1);
+                // TEMPORARY-BAND-AID(root-cause: 77% poisoned uncollapsed multirest GT in pre-v6_r2 manifests, sunset: iter35)
                 let single_staff_bar_rest_only = n_st == 1
                     && cur_measure_has_any_event
                     && !cur_staff_has_non_barrest
@@ -2322,6 +2323,7 @@ fn decode_inner(
                     }
                     grace_run = false;
                     let mut next_i = i + 1;
+                    // TEMPORARY-BAND-AID(root-cause: 77% poisoned uncollapsed multirest GT in pre-v6_r2 manifests, sunset: iter35)
                     // On single-staff parts, models trained on mixed collapsed/uncollapsed
                     // multirest corpora can emit `<multirest> multirest-N bar` (already
                     // expanded into `N` whole-measure rest bars above) followed immediately
