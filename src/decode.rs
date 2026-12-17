@@ -1925,6 +1925,61 @@ fn decode_inner(
             }
             i += 1;
         } else {
+            // Lenient `<schema:full>` header recovery: if a stray body token
+            // (e.g. `voice-1`, `bar`, `dyn-*`, `<inst-change>`) leaks before a
+            // late `<part>`/`<staff-def>`/`<group>`/`<part_name>` in the opening
+            // header, skip the stray token and stay in the header loop so all
+            // declared parts/staves are parsed cleanly instead of fragmenting
+            // the header and zeroing out downstream measures.
+            let is_body_music_start = written_dur(t).is_some()
+                || matches!(
+                    t,
+                    "rest"
+                        | "bar-rest"
+                        | "grace"
+                        | "grace-slash"
+                        | "unpitched"
+                        | "<staff>"
+                        | "<sys>"
+                        | "<eos>"
+                        | "<pickup>"
+                        | "<multirest>"
+                );
+            if lenient && schema_full && !is_body_music_start {
+                let mut found_late_hdr = false;
+                let mut la = i + 1;
+                let la_end = (i + 9).min(toks.len());
+                while la < la_end {
+                    let lt = toks[la];
+                    if matches!(lt, "<part>" | "<staff-def>" | "<group>" | "<part_name>") {
+                        found_late_hdr = true;
+                        break;
+                    }
+                    if written_dur(lt).is_some()
+                        || matches!(
+                            lt,
+                            "rest"
+                                | "bar-rest"
+                                | "grace"
+                                | "grace-slash"
+                                | "unpitched"
+                                | "<staff>"
+                                | "<sys>"
+                                | "<eos>"
+                                | "<pickup>"
+                                | "<multirest>"
+                        )
+                    {
+                        break;
+                    }
+                    la += 1;
+                }
+                if found_late_hdr {
+                    warnings.skipped_tokens += 1;
+                    i += 1;
+                    continue;
+                }
+            }
             break;
         }
     }
@@ -3090,11 +3145,20 @@ fn decode_inner(
             }
             let pname = words.join(" ");
             if !pname.is_empty() {
-                if leading_part_names.len() <= cur_staff_idx {
-                    leading_part_names.resize(cur_staff_idx + 1, None);
-                }
-                if leading_part_names[cur_staff_idx].is_none() {
-                    leading_part_names[cur_staff_idx] = Some(pname);
+                if !seen_event && measure == 0 {
+                    cur_part_name = Some(pname.clone());
+                    for slot in leading_part_names.iter_mut().skip(cur_part_first_staff) {
+                        if slot.is_none() {
+                            *slot = Some(pname.clone());
+                        }
+                    }
+                } else {
+                    if leading_part_names.len() <= cur_staff_idx {
+                        leading_part_names.resize(cur_staff_idx + 1, None);
+                    }
+                    if leading_part_names[cur_staff_idx].is_none() {
+                        leading_part_names[cur_staff_idx] = Some(pname);
+                    }
                 }
             }
             continue;
@@ -3577,31 +3641,49 @@ fn decode_inner(
         }
         if t == "<group>" {
             i += 1;
-            if toks
-                .get(i)
-                .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
-            {
-                i += 1;
+            if let Some(&sym) = toks.get(i) {
+                if matches!(sym, "brace" | "bracket" | "barline") {
+                    if !seen_event && measure == 0 {
+                        pending_group_sym = Some(sym.to_string());
+                    }
+                    i += 1;
+                }
             }
             continue;
         }
         if t == "<part>" {
+            if !seen_event && measure == 0 {
+                if seen_part_tok {
+                    cur_part_idx += 1;
+                }
+                seen_part_tok = true;
+                cur_part_name = None;
+                cur_part_first_staff = leading_clefs.len();
+            }
             i += 1;
             continue;
         }
         if t == "<staff-def>" {
             i += 1;
-            if toks
-                .get(i)
-                .is_some_and(|s| s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok())
-            {
-                i += 1;
+            if let Some(&next) = toks.get(i) {
+                if let Some(lines) = next
+                    .strip_prefix("lines-")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&n| n >= 1)
+                {
+                    if !seen_event && measure == 0 {
+                        pending_staff_lines = Some(lines);
+                    }
+                    i += 1;
+                }
             }
-            if toks
-                .get(i)
-                .is_some_and(|s| matches!(*s, "tuning-guitar-std" | "tuning-lute-ren"))
-            {
-                i += 1;
+            if let Some(&next) = toks.get(i) {
+                if matches!(next, "tuning-guitar-std" | "tuning-lute-ren") {
+                    if !seen_event && measure == 0 {
+                        pending_staff_tuning = Some(next.to_string());
+                    }
+                    i += 1;
+                }
             }
             continue;
         }
@@ -3633,8 +3715,24 @@ fn decode_inner(
             if !seen_event && measure == 0 {
                 leading_clefs.push((sign, line, oct));
                 leading_keys.push(None);
-                leading_part_ext.push(None);
-                leading_part_names.push(None);
+                let pext = if seen_part_tok
+                    || pending_group_sym.is_some()
+                    || pending_staff_lines.is_some()
+                    || pending_staff_tuning.is_some()
+                {
+                    Some(Box::new(FullPartExt {
+                        part_index: seen_part_tok.then_some(cur_part_idx),
+                        staff_lines: pending_staff_lines.take(),
+                        staff_tuning: pending_staff_tuning.take(),
+                        group_symbol: pending_group_sym.take(),
+                        transpose: None,
+                        ..Default::default()
+                    }))
+                } else {
+                    None
+                };
+                leading_part_ext.push(pext);
+                leading_part_names.push(cur_part_name.clone());
                 if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
                     if let Some(o) = oct {
                         let a = attr_for(&mut measure_attrs, 1);
@@ -9856,5 +9954,41 @@ mod tests {
         assert!(super::decode_bekern_unmerged(bad0).is_err());
         let bad65 = "<schema:full> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 xstaff-65 bar";
         assert!(super::decode_bekern_unmerged(bad65).is_err());
+    }
+
+    #[test]
+    fn lenient_schema_full_header_recovers_from_stray_body_tokens_before_late_part() {
+        // Mirrors cdr-v03-rep-cond-inst-change-01-tableaux where stray `voice-1 time-4-4`
+        // (or a stray `bar`) leaks between `<part>` declarations in the opening header.
+        let stream = "<schema:full> \
+            <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Oboe </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 time-4-4 \
+            <part> <part_name> Clarinet </text_span> <staff-def> clef-G-2 key+2 time-4-4 \
+            bar \
+            <part> <part_name> Bassoon </text_span> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 quarter C 5 quarter D 5 quarter E 5 quarter F 5 \
+            <staff> voice-1 quarter G 4 quarter A 4 quarter B 4 quarter C 5 \
+            <staff> voice-1 quarter D 4 quarter E 4 quarter F 4 quarter G 4 \
+            <staff> voice-1 quarter C 3 quarter D 3 quarter E 3 quarter F 3 bar \
+            voice-1 whole C 5 <staff> voice-1 whole G 4 <staff> voice-1 whole D 4 <staff> voice-1 whole C 3 bar";
+        let (dec, warn) = super::decode_bekern_unmerged_lenient(stream)
+            .expect("lenient decode must recover from stray voice-1/bar in <schema:full> header");
+        assert_eq!(dec.parts.len(), 4, "all 4 parts must be preserved");
+        assert_eq!(dec.parts[0].name, "Flute");
+        assert_eq!(dec.parts[1].name, "Oboe");
+        assert_eq!(dec.parts[2].name, "Clarinet");
+        assert_eq!(dec.parts[3].name, "Bassoon");
+        assert_eq!(dec.parts[2].key_fifths, Some(2));
+        assert_eq!(dec.parts[3].clef_sign, Some('F'));
+        for (idx, p) in dec.parts.iter().enumerate() {
+            assert!(
+                p.notes.len() >= 5,
+                "part {idx} ({}) must retain both measures' notes, got {}",
+                p.name,
+                p.notes.len()
+            );
+        }
+        assert!(warn.skipped_tokens >= 2, "stray voice-1 and bar should be counted as skipped");
     }
 }
