@@ -480,9 +480,16 @@ fn midi_to_pitch_name(midi: i32, prefer_flats: bool) -> String {
 }
 
 /// Deterministically reconcile written `<pitch>` from `(str-N, fret-M)` on
-/// 6-string guitar TAB staves (`clef-T-*` / `TAB`) when a note carries both
-/// `str-N` (`1..=6`) and `fret-M` (`0..=24`). Preserves existing enharmonic
-/// spelling whenever the written pitch already matches `open_midi + fret`.
+/// 6-string TAB staves (`clef-T-*` / `TAB`) when a note carries both
+/// `str-N` (`1..=6`) and `fret-M` (`0..=24`).
+///
+/// Only reconciles written pitches when an explicit `tuning-*` header
+/// (`tuning-guitar-std`, `tuning-lute-ren`) is present OR when the note has no
+/// pitch (`note.pitch.is_none()`). When no explicit tuning is declared,
+/// explicit model-emitted pitches are preserved verbatim (e.g. Renaissance lute
+/// or scordatura TAB without a `<staff-tuning>` header). When reconciling,
+/// preserves existing enharmonic spelling whenever the written pitch already
+/// matches `open_midi + fret`.
 fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
     for part in parts.iter_mut() {
         if part.clef_sign != Some('T') {
@@ -497,51 +504,15 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
         let explicit_tuning = part.full.as_deref().and_then(|f| f.staff_tuning.as_deref());
         let tuning_midi: &[i32; 6] = match explicit_tuning {
             Some("tuning-lute-ren") => &RENAISSANCE_LUTE_TAB_TUNING_MIDI,
-            _ => &STANDARD_GUITAR_TAB_TUNING_MIDI,
+            Some("tuning-guitar-std") | None => &STANDARD_GUITAR_TAB_TUNING_MIDI,
+            Some(_) => continue,
         };
-        // Guard against forcing standard guitar tuning onto non-guitar 6-string TAB
-        // (e.g. Renaissance lute G4-D4-A3-F3-C3-G2 or viol) when no explicit tuning
-        // token was declared: if a staff has >= 4 pitched (str, fret) notes and the
-        // median |written - guitar_target| > 2 st, preserve its written pitches.
-        if explicit_tuning.is_none() {
-            let mut abs_diffs: Vec<i32> = Vec::new();
-            for note in &part.notes {
-                if note.rest {
-                    continue;
-                }
-                let Some(full) = note.full.as_deref() else {
-                    continue;
-                };
-                if full.unpitched {
-                    continue;
-                }
-                let (Some(string_num), Some(fret)) = (full.tab_string, full.tab_fret) else {
-                    continue;
-                };
-                if !(1..=6).contains(&string_num) || fret > MAX_TAB_FRET {
-                    continue;
-                }
-                let target_midi = tuning_midi[(string_num - 1) as usize] + fret as i32;
-                if let Some(written_midi) = note
-                    .pitch
-                    .as_deref()
-                    .and_then(|p| crate::pitch::parse_pitch(p).ok())
-                    .map(|p| crate::pitch::pitch_to_midi(p.step, p.alter, p.octave))
-                {
-                    abs_diffs.push((written_midi - target_midi).abs());
-                }
-            }
-            if abs_diffs.len() >= 4 {
-                abs_diffs.sort_unstable();
-                let med_diff = abs_diffs[abs_diffs.len() / 2];
-                if med_diff > 2 {
-                    continue;
-                }
-            }
-        }
         let prefer_flats = part.key_fifths.unwrap_or(score_key_fifths) < 0;
         for note in &mut part.notes {
             if note.rest {
+                continue;
+            }
+            if explicit_tuning.is_none() && note.pitch.is_some() {
                 continue;
             }
             let Some(full) = note.full.as_deref() else {
@@ -9892,10 +9863,11 @@ mod tests {
 
     #[test]
     fn tab_pitch_from_fret_reconciliation_fixes_impossible_pitches() {
-        // Standard 6-string guitar TAB: str-6 fret-3 must reconcile to G2 (even if
-        // model wrote F 2), str-1 fret-0 must reconcile to E4 (even if model wrote D 4),
-        // and valid enharmonic spelling (Gb2 on str-6 fret-2) is preserved.
-        let stream = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+0 time-4-4 \
+        // Explicit standard 6-string guitar TAB (`tuning-guitar-std`): str-6 fret-3 must
+        // reconcile to G2 (even if model wrote F 2), str-1 fret-0 must reconcile to E4
+        // (even if model wrote D 4), and valid enharmonic spelling (Gb2 on str-6 fret-2)
+        // is preserved.
+        let stream = "<schema:full> <part> <staff-def> lines-6 tuning-guitar-std clef-T-5 key+0 time-4-4 \
             voice-1 quarter F 2 str-6 fret-3 quarter D 4 str-1 fret-0 \
             quarter G 2 a-1 str-6 fret-2 quarter C 3 str-5 fret-5 bar";
         let dec = super::decode_bekern_unmerged(stream).expect("decode TAB stream");
@@ -9908,13 +9880,13 @@ mod tests {
         assert_eq!(
             pitches,
             vec![Some("G2"), Some("E4"), Some("Gb2"), Some("D3")],
-            "TAB str-N + fret-M must deterministically reconcile pitches while preserving enharmonics"
+            "TAB str-N + fret-M with explicit tuning-guitar-std must deterministically reconcile pitches while preserving enharmonics"
         );
 
-        // Multi-staff Guitar (G-2) + TAB (T-5): only the TAB staff reconciles;
-        // string/fret fingerings on the standard treble staff remain untouched.
+        // Multi-staff Guitar (G-2) + TAB (T-5 with explicit tuning-guitar-std): only the
+        // TAB staff reconciles; string/fret fingerings on the standard treble staff remain untouched.
         let multi = "<schema:full> <part> <staff-def> clef-G-2 key-1 time-4-4 \
-            <staff-def> lines-6 clef-T-5 key-1 time-4-4 \
+            <staff-def> lines-6 tuning-guitar-std clef-T-5 key-1 time-4-4 \
             voice-1 quarter F 2 str-6 fret-3 <staff> voice-1 quarter F 2 str-6 fret-3 \
             quarter C 3 str-6 fret-1 quarter C 3 str-6 fret-2 bar";
         let dec_m = super::decode_bekern_unmerged(multi).expect("decode Guitar+TAB");
@@ -9933,6 +9905,81 @@ mod tests {
             voice-1 quarter E 1 str-4 fret-0 bar";
         let dec_b = super::decode_bekern_unmerged(bass).expect("decode 4-string bass TAB");
         assert_eq!(dec_b.parts[0].notes[0].pitch.as_deref(), Some("E1"));
+    }
+
+    #[test]
+    fn tab_without_explicit_tuning_preserves_emitted_pitches_and_derives_only_when_missing() {
+        // Without an explicit `tuning-*` header (e.g. Renaissance lute / scordatura TAB),
+        // emitted pitches must be preserved verbatim alongside <string>/<fret> instead of
+        // being overwritten with standard guitar tuning (`F3 -> E3`, `F4 -> G4`).
+        let no_tuning = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+0 time-4-4 \
+            voice-1 quarter F 3 fret-2 str-4 <chord> quarter D 4 fret-3 str-2 \
+            <chord> quarter F 4 fret-3 str-1 bar";
+        let dec = super::decode_bekern_unmerged(no_tuning).expect("decode TAB without tuning");
+        let pitches: Vec<Option<&str>> = dec.parts[0]
+            .notes
+            .iter()
+            .map(|n| n.pitch.as_deref())
+            .collect();
+        assert_eq!(
+            pitches,
+            vec![Some("F3"), Some("D4"), Some("F4")],
+            "TAB without explicit tuning must preserve emitted pitches"
+        );
+        let (score, mut losses) = crate::parse_score(&dec).expect("parse TAB without tuning");
+        let xml = crate::to_musicxml(&score, &mut losses);
+        assert!(
+            xml.contains("<step>F</step><octave>3</octave>")
+                && xml.contains("<string>4</string><fret>2</fret>")
+                && xml.contains("<step>F</step><octave>4</octave>")
+                && xml.contains("<string>1</string><fret>3</fret>"),
+            "MusicXML export must preserve F3/F4 with <string>/<fret> when no tuning-* header is present:\n{xml}"
+        );
+        assert!(
+            !xml.contains("<staff-tuning"),
+            "MusicXML export must not invent <staff-tuning> when none was declared:\n{xml}"
+        );
+
+        // With explicit `tuning-guitar-std`, the same tokens reconcile to standard guitar (E3, D4, G4).
+        let explicit_guitar = "<schema:full> <part> <staff-def> lines-6 tuning-guitar-std clef-T-5 key+0 time-4-4 \
+            voice-1 quarter F 3 fret-2 str-4 <chord> quarter D 4 fret-3 str-2 \
+            <chord> quarter F 4 fret-3 str-1 bar";
+        let dec_gt = super::decode_bekern_unmerged(explicit_guitar).expect("decode explicit guitar TAB");
+        let pitches_gt: Vec<Option<&str>> = dec_gt.parts[0]
+            .notes
+            .iter()
+            .map(|n| n.pitch.as_deref())
+            .collect();
+        assert_eq!(
+            pitches_gt,
+            vec![Some("E3"), Some("D4"), Some("G4")],
+            "explicit tuning-guitar-std must still reconcile TAB pitches"
+        );
+
+        // When pitch tokens are absent (`pitch: None`) even without explicit tuning,
+        // fallback standard-guitar derivation still fills in the pitch from `(str, fret)`.
+        let mut missing_pitch_note = crate::NoteInput::note("F3", 0.0, 1.0);
+        missing_pitch_note.pitch = None;
+        missing_pitch_note.full = Some(Box::new(crate::FullNoteExt {
+            tab_string: Some(4),
+            tab_fret: Some(2),
+            ..Default::default()
+        }));
+        let mut parts = vec![crate::PartInput {
+            name: "TAB".to_string(),
+            notes: vec![missing_pitch_note],
+            clef_sign: Some('T'),
+            clef_line: Some(5),
+            clef_octave_change: None,
+            key_fifths: None,
+            measure_attrs: Vec::new(),
+            full: Some(Box::new(crate::FullPartExt {
+                staff_lines: Some(6),
+                ..Default::default()
+            })),
+        }];
+        super::reconcile_tab_pitches(&mut parts, 0);
+        assert_eq!(parts[0].notes[0].pitch.as_deref(), Some("E3"));
     }
 
     #[test]
