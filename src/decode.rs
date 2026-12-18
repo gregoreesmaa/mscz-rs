@@ -1147,7 +1147,7 @@ fn detect_contiguous_runaway_overflow_staves(
 ///
 /// Returns `None` when no system needs unstacking (zero allocation fast path).
 fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Option<Vec<&'a str>> {
-    if hdr_staves < 2 || body.is_empty() {
+    if hdr_staves < 2 || body.is_empty() || body.contains(&"<brest>") {
         return None;
     }
 
@@ -1495,6 +1495,105 @@ fn tie_note(
             mk_note(pitch, onset, performed, voice, mods, tuplet),
             None,
         )),
+    }
+}
+
+/// Populate silent `(measure, staff)` bars carrying `measure_repeat = Some(N)`
+/// by copying notes/voices from `measure - N` when the bar has `0` explicit events,
+/// while preserving verbose `mrep-N` streams that already list notes.
+fn resolve_self_contained_mrep(
+    parts: &mut [PartInput],
+    global_measure_attrs: &[MeasureAttr],
+    measure_bar_starts: &[f64],
+    measure_barlens: &[f64],
+) {
+    let single_part = parts.len() == 1;
+    let num_measures = measure_bar_starts.len().min(measure_barlens.len());
+    for (p_idx, part) in parts.iter_mut().enumerate() {
+        let mut mrep_requests: Vec<(usize, u32)> = Vec::new();
+        for a in &part.measure_attrs {
+            if let Some(n) = a
+                .full
+                .as_deref()
+                .and_then(|f| f.measure_repeat)
+                .filter(|&n| n >= 1)
+            {
+                if let Some(m0) = a.measure.checked_sub(1).map(|m| m as usize) {
+                    if m0 < num_measures {
+                        mrep_requests.push((m0, n));
+                    }
+                }
+            }
+        }
+        if single_part && p_idx == 0 {
+            for a in global_measure_attrs {
+                if let Some(n) = a
+                    .full
+                    .as_deref()
+                    .and_then(|f| f.measure_repeat)
+                    .filter(|&n| n >= 1)
+                {
+                    if let Some(m0) = a.measure.checked_sub(1).map(|m| m as usize) {
+                        if m0 < num_measures && !mrep_requests.iter().any(|&(em, _)| em == m0) {
+                            mrep_requests.push((m0, n));
+                        }
+                    }
+                }
+            }
+        }
+        if mrep_requests.is_empty() {
+            continue;
+        }
+        mrep_requests.sort_by_key(|&(m0, _)| m0);
+        let mut any_copied = false;
+        for (dst_m0, n) in mrep_requests {
+            let Some(src_m0) = dst_m0.checked_sub(n as usize) else {
+                continue;
+            };
+            let dst_start = measure_bar_starts[dst_m0];
+            let dst_len = measure_barlens[dst_m0].max(1e-6);
+            let dst_end = dst_start + dst_len;
+            let dst_has_events = part
+                .notes
+                .iter()
+                .any(|note| note.onset >= dst_start - 1e-5 && note.onset < dst_end - 1e-5);
+            if dst_has_events {
+                continue;
+            }
+            let src_start = measure_bar_starts[src_m0];
+            let src_len = measure_barlens[src_m0].max(1e-6);
+            let src_end = src_start + src_len;
+            let delta = dst_start - src_start;
+            let mut copied: Vec<NoteInput> = Vec::new();
+            for note in &part.notes {
+                if note.onset >= src_start - 1e-5 && note.onset < src_end - 1e-5 {
+                    let mut c = note.clone();
+                    c.onset = (c.onset + delta).max(0.0);
+                    if c.full.as_deref().is_some_and(|f| f.measure_rest) {
+                        c.dur = dst_len;
+                    }
+                    copied.push(c);
+                }
+            }
+            if !copied.is_empty() {
+                part.notes.extend(copied);
+                any_copied = true;
+            }
+        }
+        if any_copied {
+            let measure_of = |onset: f64| -> usize {
+                let mut m_idx = 0usize;
+                for (k, &bs) in measure_bar_starts[..num_measures].iter().enumerate() {
+                    if onset >= bs - 1e-5 {
+                        m_idx = k;
+                    } else {
+                        break;
+                    }
+                }
+                m_idx
+            };
+            part.notes.sort_by_key(|n| measure_of(n.onset));
+        }
     }
 }
 
@@ -1911,6 +2010,7 @@ fn decode_inner(
                     t,
                     "rest"
                         | "bar-rest"
+                        | "<brest>"
                         | "grace"
                         | "grace-slash"
                         | "unpitched"
@@ -1935,6 +2035,7 @@ fn decode_inner(
                             lt,
                             "rest"
                                 | "bar-rest"
+                                | "<brest>"
                                 | "grace"
                                 | "grace-slash"
                                 | "unpitched"
@@ -2016,7 +2117,7 @@ fn decode_inner(
     let stream_has_explicit_staff = toks[i..]
         .iter()
         .take_while(|&&t| !lenient || t != "<eos>")
-        .any(|&t| t == "<staff>");
+        .any(|&t| t == "<staff>" || t == "<brest>");
     let mut has_explicit_staff = false;
     let mut cur_staff_idx: usize = 0;
     let mut max_staff_idx: usize = 0;
@@ -2046,12 +2147,15 @@ fn decode_inner(
     let mut measure_bar_rest_indices: Vec<usize> = Vec::new();
     let mut cur_measure_multirest: Option<u32> = None;
     let mut cur_measure_has_any_event = false;
+    let mut cur_measure_has_mrep = false;
     let mut partial_bar_measure = false;
     let mut sys_staff_map: Option<Vec<usize>> = None;
     let mut sys_mapped_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut seg = 0usize;
     // Last placed note onset per segment (for `chord` tones).
     let mut last_onset: Vec<Option<f64>> = vec![None];
+    // Root note `(written_dur, dots, stem)` per segment for compact `<chord> STEP`.
+    let mut last_root_chord: Vec<Option<(f64, u32, Option<String>)>> = vec![None];
     // Open tuplet ratios per segment (mirrors to_bekern's per-key
     // stacks: within a measure, segment <-> (staff, voice) is bijective,
     // and spans never cross `bar` by encoder construction). Pending
@@ -2175,6 +2279,7 @@ fn decode_inner(
                 if t == "bar"
                     || barline_right_of(t).is_some()
                     || t == "<staff>"
+                    || t == "<brest>"
                     || t == "<sys>"
                     || t == "<eos>"
                 {
@@ -2283,7 +2388,7 @@ fn decode_inner(
                     }
                 }
             }
-            if voices.iter().any(|&v| v > 0.0) || measure_max_dur > 0.0 {
+            if voices.iter().any(|&v| v > 0.0) || measure_max_dur > 0.0 || cur_measure_has_mrep {
                 let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
                 if cur_staff_has_non_barrest {
                     measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
@@ -2346,6 +2451,7 @@ fn decode_inner(
             measure_bar_rest_indices.clear();
             cur_measure_multirest = None;
             cur_measure_has_any_event = false;
+            cur_measure_has_mrep = false;
             partial_bar_measure = false;
             prev_split_repeat = None;
             sys_staff_map = None;
@@ -2358,6 +2464,8 @@ fn decode_inner(
             seg = 0;
             last_onset.clear();
             last_onset.push(None);
+            last_root_chord.clear();
+            last_root_chord.push(None);
             for s in &mut spans {
                 s.clear();
             }
@@ -2474,6 +2582,7 @@ fn decode_inner(
                     cur_staff_has_non_barrest = false;
                     measure_bar_rest_indices.clear();
                     cur_measure_has_any_event = false;
+                    cur_measure_has_mrep = false;
                     partial_bar_measure = false;
                     voices.clear();
                     voices.push(0.0);
@@ -2482,6 +2591,8 @@ fn decode_inner(
                     seg = 0;
                     last_onset.clear();
                     last_onset.push(None);
+                    last_root_chord.clear();
+                    last_root_chord.push(None);
                     for s in &mut spans {
                         s.clear();
                     }
@@ -2522,6 +2633,7 @@ fn decode_inner(
             cur_staff_has_non_barrest = false;
             measure_bar_rest_indices.clear();
             cur_measure_has_any_event = false;
+            cur_measure_has_mrep = false;
             let explicit_pickup = measure_attrs
                 .iter()
                 .rev()
@@ -2627,6 +2739,8 @@ fn decode_inner(
             seg = 0;
             last_onset.clear();
             last_onset.push(None);
+            last_root_chord.clear();
+            last_root_chord.push(None);
             for s in &mut spans {
                 s.clear();
             }
@@ -2681,6 +2795,8 @@ fn decode_inner(
             seg = 0;
             last_onset.clear();
             last_onset.push(None);
+            last_root_chord.clear();
+            last_root_chord.push(None);
             for s in &mut spans {
                 s.clear();
             }
@@ -2690,6 +2806,172 @@ fn decode_inner(
             }
             grace_run = false;
             i += 1;
+            continue;
+        }
+        if t == "<brest>" {
+            let n_opt = toks
+                .get(i + 1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1);
+            let Some(n_run) = n_opt else {
+                if lenient {
+                    warnings.skipped_tokens += 1;
+                    i += 1;
+                    continue;
+                }
+                return Err(format!("bad <brest> run count in measure {measure}"));
+            };
+            if grace_pending {
+                if lenient {
+                    grace_pending = false;
+                    warnings.skipped_tokens += 1;
+                } else {
+                    return Err(format!("grace on <brest> in measure {measure}"));
+                }
+            }
+            grace_slash_pending = false;
+            if unpitched_pending {
+                unpitched_pending = false;
+                if lenient {
+                    warnings.skipped_tokens += 1;
+                }
+            }
+            seen_event = true;
+            if n_run > 1 || leading_clefs.len() > 1 || cur_staff_idx > 0 {
+                has_explicit_staff = true;
+            }
+            if voices.iter().any(|&v| v > 1e-6) {
+                let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
+                if cur_staff_has_non_barrest {
+                    measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
+                }
+                cur_staff_has_non_barrest = false;
+                measure_max_dur = measure_max_dur.max(cur_max);
+                has_explicit_staff = true;
+                cur_staff_idx += 1;
+                voices.clear();
+                voices.push(0.0);
+                voice_wraps.clear();
+                voice_wraps.push(0);
+                seg = 0;
+                last_onset.clear();
+                last_onset.push(None);
+                last_root_chord.clear();
+                last_root_chord.push(None);
+                for s in &mut spans {
+                    s.clear();
+                }
+                spans.truncate(1);
+                if spans.is_empty() {
+                    spans.push(Vec::new());
+                }
+                grace_run = false;
+            }
+            for rep in 0..n_run {
+                if rep > 0 {
+                    let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
+                    measure_max_dur = measure_max_dur.max(cur_max);
+                    cur_staff_has_non_barrest = false;
+                    has_explicit_staff = true;
+                    cur_staff_idx += 1;
+                    voices.clear();
+                    voices.push(0.0);
+                    voice_wraps.clear();
+                    voice_wraps.push(0);
+                    seg = 0;
+                    last_onset.clear();
+                    last_onset.push(None);
+                    last_root_chord.clear();
+                    last_root_chord.push(None);
+                    for s in &mut spans {
+                        s.clear();
+                    }
+                    spans.truncate(1);
+                    if spans.is_empty() {
+                        spans.push(Vec::new());
+                    }
+                    grace_run = false;
+                }
+                max_staff_idx = max_staff_idx.max(cur_staff_idx);
+                if let Some(cnt) = measure_staff_counts.get_mut(measure as usize) {
+                    *cnt = (*cnt).max(cur_staff_idx + 1);
+                }
+                if sys_staff_map.is_some() {
+                    sys_mapped_measures.insert(measure);
+                }
+                let eff_st = sys_staff_map
+                    .as_ref()
+                    .and_then(|m| m.get(cur_staff_idx).copied())
+                    .unwrap_or(cur_staff_idx);
+                let br_idx = tagged_notes.len();
+                push_rest(
+                    &mut tagged_notes,
+                    measure,
+                    eff_st,
+                    0,
+                    bar_start,
+                    barlen,
+                    1,
+                    &NoteMods::default(),
+                    false,
+                    None,
+                );
+                tagged_notes[br_idx]
+                    .3
+                    .full
+                    .get_or_insert_with(|| Box::new(crate::FullNoteExt::default()))
+                    .measure_rest = true;
+                measure_bar_rest_indices.push(br_idx);
+                cur_measure_has_any_event = true;
+                bar_rest_count += 1;
+                voices[0] = barlen;
+                last_onset[0] = None;
+                last_root_chord[0] = None;
+            }
+            i += 2;
+            if let Some(&next_tok) = toks.get(i) {
+                let is_boundary_or_meta = next_tok == "<staff>"
+                    || next_tok == "<sys>"
+                    || next_tok == "<eos>"
+                    || next_tok == "</txt>"
+                    || next_tok == "bar"
+                    || barline_right_of(next_tok).is_some()
+                    || next_tok == "<sys_lyr>"
+                    || next_tok == "<sys_lyr"
+                    || next_tok.starts_with("<sys_lyr:")
+                    || matches!(
+                        next_tok,
+                        "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                    );
+                if !is_boundary_or_meta {
+                    let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
+                    measure_max_dur = measure_max_dur.max(cur_max);
+                    cur_staff_has_non_barrest = false;
+                    has_explicit_staff = true;
+                    cur_staff_idx += 1;
+                    max_staff_idx = max_staff_idx.max(cur_staff_idx);
+                    if let Some(cnt) = measure_staff_counts.get_mut(measure as usize) {
+                        *cnt = (*cnt).max(cur_staff_idx + 1);
+                    }
+                    voices.clear();
+                    voices.push(0.0);
+                    voice_wraps.clear();
+                    voice_wraps.push(0);
+                    seg = 0;
+                    last_onset.clear();
+                    last_onset.push(None);
+                    last_root_chord.clear();
+                    last_root_chord.push(None);
+                    for s in &mut spans {
+                        s.clear();
+                    }
+                    spans.truncate(1);
+                    if spans.is_empty() {
+                        spans.push(Vec::new());
+                    }
+                    grace_run = false;
+                }
+            }
             continue;
         }
         if t == "bar-repeat-left" {
@@ -2764,6 +3046,7 @@ fn decode_inner(
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| n >= 1)
         {
+            cur_measure_has_mrep = true;
             let target_seg = resolve_target_seg(&toks, i + 1, seg);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -3036,6 +3319,7 @@ fn decode_inner(
                             | "<staff-def>"
                             | "<group>"
                             | "<staff>"
+                            | "<brest>"
                             | "<transpose>"
                             | "<schema:full>"
                             | "<schema:v1>"
@@ -3114,6 +3398,7 @@ fn decode_inner(
                             | "<staff-def>"
                             | "<group>"
                             | "<staff>"
+                            | "<brest>"
                             | "<transpose>"
                             | "<schema:full>"
                             | "<schema:v1>"
@@ -3246,6 +3531,7 @@ fn decode_inner(
                             | "<staff-def>"
                             | "<group>"
                             | "<staff>"
+                            | "<brest>"
                             | "<transpose>"
                             | "<schema:full>"
                             | "<schema:v1>"
@@ -4558,6 +4844,7 @@ fn decode_inner(
                 voices.push(0.0);
                 voice_wraps.push(0);
                 last_onset.push(None);
+                last_root_chord.push(None);
                 spans.push(Vec::new());
             }
             while open_slurs.len() < n {
@@ -4677,6 +4964,9 @@ fn decode_inner(
             }
             return Err(format!("dangling chord marker in measure {measure}"));
         };
+        let mut compact_chord = false;
+        let mut inherited_dots = 0u32;
+        let mut inherited_stem: Option<String> = None;
         let (pitched, written) = if *t == "rest" {
             seen_event = true;
             i += 1;
@@ -4685,6 +4975,19 @@ fn decode_inner(
             seen_event = true;
             i += 1;
             (true, w)
+        } else if chord && matches!(*t, "A" | "B" | "C" | "D" | "E" | "F" | "G") {
+            seen_event = true;
+            compact_chord = true;
+            if let Some(Some((rw, rdots, rstem))) = last_root_chord.get(seg) {
+                inherited_dots = *rdots;
+                inherited_stem = rstem.clone();
+                (true, *rw)
+            } else if lenient {
+                warnings.skipped_tokens += 1;
+                (true, 1.0)
+            } else {
+                return Err(format!("dangling chord marker in measure {measure}"));
+            }
         } else if *t == "bar-rest" {
             seen_event = true;
             let is_grace = if chord {
@@ -4742,6 +5045,7 @@ fn decode_inner(
             bar_rest_count += 1;
             voices[seg] = barlen;
             last_onset[seg] = None;
+            last_root_chord[seg] = None;
             spans[seg].append(&mut pending_spans);
             i += 1;
             continue;
@@ -4858,11 +5162,16 @@ fn decode_inner(
             }
         }
         let mut dots = 0u32;
+        let mut has_explicit_dots = false;
         if pitched {
             while toks.get(i) == Some(&"dot") {
                 dots += 1;
+                has_explicit_dots = true;
                 i += 1;
             }
+        }
+        if compact_chord && !has_explicit_dots {
+            dots = inherited_dots;
         }
         let mut dur_written = written * (2.0 - 2f64.powi(-(dots as i32)));
         // Slur/modifier marks and tie marks in any interleave (encoder
@@ -4891,6 +5200,17 @@ fn decode_inner(
         let mut tie_stop = false;
         if pitched {
             take_tail(&toks, &mut i, &mut mods, &mut tie_start, &mut tie_stop);
+            if compact_chord
+                && mods
+                    .full
+                    .as_deref()
+                    .and_then(|f| f.stem.as_ref())
+                    .is_none()
+            {
+                if let Some(st) = inherited_stem {
+                    mods.full_mut().stem = Some(st);
+                }
+            }
         } else {
             // Plain-rest duration token follows the `rest` marker.
             let Some(d) = toks.get(i) else {
@@ -4996,6 +5316,7 @@ fn decode_inner(
             voices[seg] = 0.0;
             voice_wraps[seg] = voice_wraps[seg].saturating_add(1);
             last_onset[seg] = None;
+            last_root_chord[seg] = None;
         }
         cur_staff_has_non_barrest = true;
         cur_measure_has_any_event = true;
@@ -5086,10 +5407,12 @@ fn decode_inner(
                     octave.unwrap_or(4)
                 );
                 let key = (step.unwrap(), octave.unwrap_or(4), alter);
+                let root_stem = mods.full.as_deref().and_then(|f| f.stem.clone());
                 if merge_ties {
                     if is_grace {
                         emitted_note_indices.push(None);
                         last_onset[seg] = Some(onset);
+                        last_root_chord[seg] = Some((written, dots, root_stem));
                     } else {
                         let cur_emit_idx = emitted_note_indices.len();
                         let outcome = tie_note(
@@ -5130,6 +5453,7 @@ fn decode_inner(
                             emitted_note_indices.push(None);
                         }
                         last_onset[seg] = Some(onset);
+                        last_root_chord[seg] = Some((written, dots, root_stem));
                     }
                 } else {
                     let mut note =
@@ -5145,9 +5469,11 @@ fn decode_inner(
                     emitted_note_indices.push(Some(tagged_notes.len()));
                     tagged_notes.push((measure, eff_st, seg, note));
                     last_onset[seg] = Some(onset);
+                    last_root_chord[seg] = Some((written, dots, root_stem));
                 }
             } else if merge_ties && is_grace {
                 last_onset[seg] = Some(onset);
+                last_root_chord[seg] = None;
             } else {
                 push_rest(
                     &mut tagged_notes,
@@ -5162,6 +5488,7 @@ fn decode_inner(
                     if is_grace { None } else { cur_tuplet },
                 );
                 last_onset[seg] = if is_grace { Some(onset) } else { None };
+                last_root_chord[seg] = None;
             }
             // Grace notes steal no time: the cursor holds.
             if !is_grace {
@@ -6369,6 +6696,13 @@ fn decode_inner(
             })
             .collect()
     };
+
+    resolve_self_contained_mrep(
+        &mut parts,
+        &measure_attrs,
+        &measure_bar_starts,
+        &measure_barlens,
+    );
 
     reconcile_tab_pitches(&mut parts, key_fifths);
 
@@ -10612,5 +10946,210 @@ mod tests {
             "non-complementary short bars must not be marked split-bar pickup: {:?}",
             dec_nc.measure_attrs
         );
+    }
+
+    #[test]
+    fn lossless_self_contained_mrep_and_verbose_backward_compat() {
+        // 1. Single-staff self-contained `mrep-1`, chained `mrep-1`, and `mrep-2`
+        //    with zero explicit note tokens in the repeat measures.
+        let tok_single = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 quarter C 5 quarter D 5 voice-2 half E 4 half F 4 bar \
+            mrep-1 bar \
+            mrep-1 bar \
+            voice-1 half G 5 half A 5 bar \
+            mrep-2 bar-light-heavy";
+        let dec = decode_bekern(tok_single).expect("decode single self-contained mrep");
+        assert_eq!(dec.parts.len(), 1);
+        let p = &dec.parts[0];
+        // M0: 4 notes, M1 (copy M0): 4 notes, M2 (chained copy M1): 4 notes,
+        // M3: 2 notes, M4 (copy M4-2=M2): 4 notes => total 18 notes.
+        assert_eq!(p.notes.len(), 18, "all repeated bars must materialize notes");
+        // Verify M1 copied M0 pitches, durations, and voices at offset +4.0.
+        let m1: Vec<_> = p
+            .notes
+            .iter()
+            .filter(|n| n.onset >= 4.0 - 1e-6 && n.onset < 8.0 - 1e-6)
+            .collect();
+        assert_eq!(m1.len(), 4);
+        assert_eq!(m1[0].pitch.as_deref(), Some("C5"));
+        assert_eq!(m1[0].voice, 1);
+        assert!(approx(m1[0].onset, 4.0));
+        assert!(approx(m1[0].dur, 1.0));
+        assert_eq!(m1[2].pitch.as_deref(), Some("E4"));
+        assert_eq!(m1[2].voice, 2);
+        // Verify M4 copied M2 (`mrep-2` at onset 16.0).
+        let m4: Vec<_> = p
+            .notes
+            .iter()
+            .filter(|n| n.onset >= 16.0 - 1e-6 && n.onset < 20.0 - 1e-6)
+            .collect();
+        assert_eq!(m4.len(), 4);
+        assert_eq!(m4[0].pitch.as_deref(), Some("C5"));
+        assert_eq!(m4[3].pitch.as_deref(), Some("F4"));
+
+        // 2. Multi-staff per-part `mrep-1` and `mrep-4` while sibling staff plays fresh notes.
+        let tok_multi = "<schema:full> <part> clef-G-2 key+0 time-4-4 <part> clef-F-4 key+0 time-4-4 \
+            voice-1 half C 5 half D 5 <staff> voice-1 whole C 3 bar \
+            voice-1 mrep-1 <staff> voice-1 quarter G 3 quarter F 3 quarter E 3 quarter D 3 bar \
+            voice-1 quarter E 5 quarter F 5 half G 5 <staff> voice-1 mrep-1 bar \
+            voice-1 whole A 5 <staff> voice-1 whole A 2 bar \
+            voice-1 mrep-4 <staff> voice-1 whole B 2 bar-light-heavy";
+        let dec_m = decode_bekern(tok_multi).expect("decode multi self-contained mrep");
+        assert_eq!(dec_m.parts.len(), 2);
+        // Part 0 M1 [4,8) copied from M0: half C5, half D5
+        let p0_m1: Vec<_> = dec_m.parts[0]
+            .notes
+            .iter()
+            .filter(|n| n.onset >= 4.0 - 1e-6 && n.onset < 8.0 - 1e-6)
+            .collect();
+        assert_eq!(p0_m1.len(), 2);
+        assert_eq!(p0_m1[0].pitch.as_deref(), Some("C5"));
+        assert_eq!(p0_m1[1].pitch.as_deref(), Some("D5"));
+        // Part 0 M4 [16,20) copied via `mrep-4` from M0: half C5, half D5
+        let p0_m4: Vec<_> = dec_m.parts[0]
+            .notes
+            .iter()
+            .filter(|n| n.onset >= 16.0 - 1e-6 && n.onset < 20.0 - 1e-6)
+            .collect();
+        assert_eq!(p0_m4.len(), 2);
+        assert_eq!(p0_m4[0].pitch.as_deref(), Some("C5"));
+        // Part 1 M2 [8,12) copied via `mrep-1` from M1: G3 F3 E3 D3
+        let p1_m2: Vec<_> = dec_m.parts[1]
+            .notes
+            .iter()
+            .filter(|n| n.onset >= 8.0 - 1e-6 && n.onset < 12.0 - 1e-6)
+            .collect();
+        assert_eq!(p1_m2.len(), 4);
+        assert_eq!(p1_m2[0].pitch.as_deref(), Some("G3"));
+        assert_eq!(p1_m2[3].pitch.as_deref(), Some("D3"));
+
+        // 3. Backward compatibility: verbose `mrep-1` that ALSO lists explicit notes
+        //    must NOT duplicate or overwrite its own explicit events.
+        let tok_verbose = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 5 bar \
+            mrep-1 voice-1 whole E 5 bar-light-heavy";
+        let dec_v = decode_bekern(tok_verbose).expect("decode verbose mrep-1");
+        assert_eq!(dec_v.parts[0].notes.len(), 2);
+        assert_eq!(dec_v.parts[0].notes[1].pitch.as_deref(), Some("E5"));
+    }
+
+    #[test]
+    fn lossless_brest_run_multistaff_and_52_staff_orchestral() {
+        // 1. Mix of `<brest> N` directly before music, `<brest> N` before `<staff>`,
+        //    `music <staff> <brest> N bar`, and all-rest `<brest> N bar`.
+        let tok = "<schema:full> \
+            <part> clef-G-2 key+0 time-4-4 \
+            <part> clef-G-2 key+0 time-4-4 \
+            <part> clef-C-3 key+0 time-4-4 \
+            <part> clef-F-4 key+0 time-4-4 \
+            <brest> 3 whole C 5 bar \
+            <brest> 2 <staff> whole D 4 <staff> whole E 3 bar \
+            whole G 5 <staff> <brest> 3 bar \
+            <brest> 4 bar-light-heavy";
+        let (dec, warns) = super::decode_bekern_unmerged_lenient(tok).expect("decode <brest>");
+        assert_eq!(warns.total(), 0, "clean <brest> should have zero warnings: {warns:?}");
+        assert_eq!(dec.parts.len(), 4);
+        // Check each measure on each part:
+        // M0: parts 0,1,2 rest; part 3 = whole C5
+        // M1: parts 0,1 rest; part 2 = whole D4; part 3 = whole E3
+        // M2: part 0 = whole G5; parts 1,2,3 rest
+        // M3: parts 0,1,2,3 rest
+        for (st, p) in dec.parts.iter().enumerate() {
+            assert_eq!(p.notes.len(), 4, "staff {st} should have exactly 4 bar events");
+        }
+        assert!(dec.parts[0].notes[0].rest && !dec.parts[0].notes[2].rest);
+        assert_eq!(dec.parts[0].notes[2].pitch.as_deref(), Some("G5"));
+        assert!(dec.parts[1].notes.iter().all(|n| n.rest));
+        assert!(dec.parts[2].notes[0].rest);
+        assert_eq!(dec.parts[2].notes[1].pitch.as_deref(), Some("D4"));
+        assert_eq!(dec.parts[3].notes[0].pitch.as_deref(), Some("C5"));
+        assert_eq!(dec.parts[3].notes[1].pitch.as_deref(), Some("E3"));
+        assert!(dec.parts[3].notes[2].rest && dec.parts[3].notes[3].rest);
+        for st in 0..4 {
+            for n in &dec.parts[st].notes {
+                if n.rest {
+                    assert!(
+                        n.full.as_deref().is_some_and(|f| f.measure_rest),
+                        "<brest> rests must set measure_rest = true"
+                    );
+                }
+            }
+        }
+
+        // 2. 52-staff orchestral bar using `<brest> 12` and `<brest> 39`: preserves exact 52 staves.
+        let mut toks_52 = String::from("<schema:full> ");
+        for s in 0..52 {
+            let clef = if s < 40 { "clef-G-2" } else { "clef-F-4" };
+            toks_52.push_str(&format!("<part> {clef} key+0 time-4-4 "));
+        }
+        toks_52.push_str("<brest> 12 whole A 4 <brest> 39 bar-light-heavy");
+        let dec52 = decode_bekern(&toks_52).expect("decode 52-staff <brest>");
+        assert_eq!(dec52.parts.len(), 52);
+        for s in 0..12 {
+            assert!(dec52.parts[s].notes[0].rest, "staff {s} must rest");
+        }
+        assert_eq!(dec52.parts[12].notes[0].pitch.as_deref(), Some("A4"));
+        for s in 13..52 {
+            assert!(dec52.parts[s].notes[0].rest, "staff {s} must rest");
+        }
+    }
+
+    #[test]
+    fn lossless_compact_chord_inheritance_and_verbose_backward_compat() {
+        // 1. Compact `<chord> STEP OCT [alter]` inherits root `dur`, `dots`, `stem`,
+        //    including 3-note chords, explicit stem override, and multi-voice separation.
+        let tok = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 quarter C 5 dot stem-up <chord> E 5 <chord> G 5 dot <chord> B 5 stem-down \
+            voice-1 eighth D 5 stem-down <chord> F 5 a1 tie-start \
+            voice-2 whole A 3 stem-down <chord> C 4 \
+            bar \
+            voice-1 quarter C 5 <chord> quarter E 5 dot stem-up bar-light-heavy";
+        let (dec, warns) = super::decode_bekern_unmerged_lenient(tok).expect("decode compact chord");
+        assert_eq!(warns.total(), 0, "compact <chord> must have zero warnings: {warns:?}");
+        let notes = &dec.parts[0].notes;
+        // 4 notes beat 0 (v1), 2 notes beat 1.5 (v1), 2 notes beat 0 (v2), 2 notes M1 (v1) = 10 notes.
+        assert_eq!(notes.len(), 10);
+
+        // Root C5: quarter. (1.5 beats), stem=up
+        assert_eq!(notes[0].pitch.as_deref(), Some("C5"));
+        assert!(approx(notes[0].onset, 0.0) && approx(notes[0].dur, 1.5));
+        assert_eq!(notes[0].full.as_deref().and_then(|f| f.stem.as_deref()), Some("up"));
+
+        // Compact `<chord> E 5`: inherits 1.5 beats + stem=up
+        assert_eq!(notes[1].pitch.as_deref(), Some("E5"));
+        assert!(approx(notes[1].onset, 0.0) && approx(notes[1].dur, 1.5));
+        assert_eq!(notes[1].full.as_deref().and_then(|f| f.stem.as_deref()), Some("up"));
+
+        // Compact `<chord> G 5 dot`: still inherits written dur & stem=up
+        assert_eq!(notes[2].pitch.as_deref(), Some("G5"));
+        assert!(approx(notes[2].onset, 0.0) && approx(notes[2].dur, 1.5));
+        assert_eq!(notes[2].full.as_deref().and_then(|f| f.stem.as_deref()), Some("up"));
+
+        // Compact `<chord> B 5 stem-down`: inherits 1.5 beats, overrides stem=down
+        assert_eq!(notes[3].pitch.as_deref(), Some("B5"));
+        assert!(approx(notes[3].onset, 0.0) && approx(notes[3].dur, 1.5));
+        assert_eq!(notes[3].full.as_deref().and_then(|f| f.stem.as_deref()), Some("down"));
+
+        // New root eighth D5 at onset 1.5 -> `<chord> F 5 a1 tie-start` inherits 0.5 beats & stem-down
+        assert_eq!(notes[4].pitch.as_deref(), Some("D5"));
+        assert!(approx(notes[4].onset, 1.5) && approx(notes[4].dur, 0.5));
+        assert_eq!(notes[5].pitch.as_deref(), Some("F#5"));
+        assert!(approx(notes[5].onset, 1.5) && approx(notes[5].dur, 0.5));
+        assert!(notes[5].tie_start);
+        assert_eq!(notes[5].full.as_deref().and_then(|f| f.stem.as_deref()), Some("down"));
+
+        // Voice-2 whole A3 -> `<chord> C 4` inherits 4.0 beats & stem-down on voice 2
+        assert_eq!(notes[6].voice, 2);
+        assert_eq!(notes[7].voice, 2);
+        assert_eq!(notes[7].pitch.as_deref(), Some("C4"));
+        assert!(approx(notes[7].onset, 0.0) && approx(notes[7].dur, 4.0));
+        assert_eq!(notes[7].full.as_deref().and_then(|f| f.stem.as_deref()), Some("down"));
+
+        // M1: backward-compatible verbose `<chord> quarter E 5 dot stem-up`
+        assert_eq!(notes[8].pitch.as_deref(), Some("C5"));
+        assert!(approx(notes[8].dur, 1.0));
+        assert_eq!(notes[9].pitch.as_deref(), Some("E5"));
+        assert!(approx(notes[9].onset, 4.0) && approx(notes[9].dur, 1.5));
+        assert_eq!(notes[9].full.as_deref().and_then(|f| f.stem.as_deref()), Some("up"));
     }
 }
