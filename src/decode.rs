@@ -1263,6 +1263,10 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
 
     for &sys in &systems[1..] {
         let bars = split_bars(sys);
+        if sys.iter().any(|&t| matches!(t, "<part>" | "<staff-def>" | "<part_name>")) {
+            parsed_systems.push((bars, 1));
+            continue;
+        }
         let max_st = bars.iter().map(|(st, _)| st.len()).max().unwrap_or(0);
         let n_over_1k = bars.iter().filter(|(st, _)| st.len() > hdr_staves).count();
         let n_over_2k = bars
@@ -2343,6 +2347,7 @@ fn decode_inner(
             cur_measure_multirest = None;
             cur_measure_has_any_event = false;
             partial_bar_measure = false;
+            prev_split_repeat = None;
             sys_staff_map = None;
             sys_break_measures.insert(measure);
             cur_staff_idx = 0;
@@ -2542,7 +2547,10 @@ fn decode_inner(
                 && actual < barlen - 1e-6
             {
                 if let Some((prev_m1, prev_act, prev_bl)) = prev_split_repeat {
-                    if (prev_bl - barlen).abs() < 1e-3 && ((prev_act + actual) - barlen).abs() < 0.05
+                    let tick_tol = 1.0 / crate::SCORE_DIVISIONS as f64 + 1e-6;
+                    if prev_act < prev_bl - 1e-6
+                        && (prev_bl - barlen).abs() < 1e-3
+                        && ((prev_act + actual) - barlen).abs() <= tick_tol
                     {
                         // Mark the preceding half-bar as pickup too!
                         let pf = attr_for(&mut measure_attrs, prev_m1)
@@ -2570,8 +2578,14 @@ fn decode_inner(
                 f.pickup = true;
                 f.pickup_beats = Some(actual);
             }
-            let is_split_barline = matches!(t, "bar-repeat-right" | "bar-double");
-            if lenient && is_split_barline && actual > 1e-6 && actual < barlen - 1e-6 {
+            let is_split_barline = matches!(t, "bar" | "bar-repeat-right" | "bar-double");
+            if lenient
+                && !is_pickup
+                && measure > 0
+                && is_split_barline
+                && actual > 1e-6
+                && actual < barlen - 1e-6
+            {
                 prev_split_repeat = Some((measure + 1, actual, barlen));
             } else {
                 prev_split_repeat = None;
@@ -3309,16 +3323,23 @@ fn decode_inner(
             && cur_staff_idx == 0
             && voices.iter().all(|&v| v <= 1e-6)
         {
+            struct SysHeaderGroup<'a> {
+                clef_tok: &'a str,
+                key_tok: Option<&'a str>,
+                time_tok: Option<&'a str>,
+                time_tok2: Option<&'a str>,
+                tr_tok: Option<(i32, i32)>,
+                part_name: Option<String>,
+                part_idx: Option<u32>,
+                group_symbol: Option<String>,
+                staff_lines: Option<u32>,
+                staff_tuning: Option<String>,
+            }
             let mut scan = i;
-            let mut parsed_groups: Vec<(
-                &str,
-                Option<&str>,
-                Option<&str>,
-                Option<&str>,
-                Option<(i32, i32)>,
-                Option<String>,
-            )> = Vec::new();
+            let mut parsed_groups: Vec<SysHeaderGroup<'_>> = Vec::new();
             let mut cur_grp_part_name: Option<String> = None;
+            let mut cur_grp_part_idx: Option<u32> = None;
+            let mut cur_grp_group_sym: Option<String> = None;
             while let Some(&tok) = toks.get(scan) {
                 let mut g = scan;
                 if tok == "<group>" {
@@ -3327,12 +3348,14 @@ fn decode_inner(
                         .get(g)
                         .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
                     {
+                        cur_grp_group_sym = Some(toks[g].to_string());
                         g += 1;
                     }
                 }
                 if toks.get(g) == Some(&"<part>") {
                     g += 1;
                     cur_grp_part_name = None;
+                    cur_grp_part_idx = Some(cur_grp_part_idx.map_or(0, |p| p + 1));
                     if toks.get(g) == Some(&"<part_name>") {
                         g += 1;
                         let mut pwords: Vec<&str> = Vec::new();
@@ -3355,18 +3378,31 @@ fn decode_inner(
                         }
                     }
                 }
-                if toks.get(g) == Some(&"<staff-def>") {
+                if toks.get(g) == Some(&"<group>") {
                     g += 1;
                     if toks
                         .get(g)
-                        .is_some_and(|s| s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok())
+                        .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
                     {
+                        cur_grp_group_sym = Some(toks[g].to_string());
                         g += 1;
                     }
-                    if toks
+                }
+                let mut staff_lines: Option<u32> = None;
+                let mut staff_tuning: Option<String> = None;
+                if toks.get(g) == Some(&"<staff-def>") {
+                    g += 1;
+                    if let Some(&ls) = toks.get(g).filter(|s| {
+                        s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
+                    }) {
+                        staff_lines = ls["lines-".len()..].parse::<u32>().ok().filter(|&n| n >= 1);
+                        g += 1;
+                    }
+                    if let Some(&ts) = toks
                         .get(g)
-                        .is_some_and(|s| matches!(*s, "tuning-guitar-std" | "tuning-lute-ren"))
+                        .filter(|s| matches!(**s, "tuning-guitar-std" | "tuning-lute-ren"))
                     {
+                        staff_tuning = Some(ts.to_string());
                         g += 1;
                     }
                 }
@@ -3413,14 +3449,18 @@ fn decode_inner(
                 } else {
                     None
                 };
-                parsed_groups.push((
+                parsed_groups.push(SysHeaderGroup {
                     clef_tok,
                     key_tok,
                     time_tok,
                     time_tok2,
                     tr_tok,
-                    cur_grp_part_name.clone(),
-                ));
+                    part_name: cur_grp_part_name.clone(),
+                    part_idx: cur_grp_part_idx,
+                    group_symbol: cur_grp_group_sym.take(),
+                    staff_lines,
+                    staff_tuning,
+                });
                 scan = g;
             }
             let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
@@ -3435,23 +3475,379 @@ fn decode_inner(
                 // (`align_cutaway_staves`) aligns both headers and notes cleanly.
                 let has_named_cutaway = parsed_groups.len() < n_staves
                     && !leading_clefs.is_empty()
-                    && parsed_groups.iter().any(|g| g.5.is_some());
-                let slot_map: Vec<usize> = if has_named_cutaway {
+                    && parsed_groups.iter().any(|g| g.part_name.is_some());
+                let is_expanding_cutaway = parsed_groups.len() > n_staves
+                    && (parsed_groups.iter().any(|g| g.part_name.is_some())
+                        || parsed_groups.iter().any(|g| g.part_idx.is_some())
+                        || stream_has_explicit_staff);
+                let slot_map: Vec<usize> = if is_expanding_cutaway {
+                    let old_n = n_staves;
+                    let new_len = parsed_groups.len();
+                    let new_clefs: Vec<Option<(char, u32, Option<i32>)>> = parsed_groups
+                        .iter()
+                        .map(|g| parse_clef_token(g.clef_tok).ok())
+                        .collect();
+                    let new_keys: Vec<Option<i32>> = parsed_groups
+                        .iter()
+                        .map(|g| {
+                            g.key_tok
+                                .and_then(|k| k.strip_prefix("key"))
+                                .and_then(|r| r.parse::<i32>().ok())
+                        })
+                        .collect();
+                    let old_part_staff_counts: Vec<usize> = (0..old_n)
+                        .map(|s| {
+                            match leading_part_ext
+                                .get(s)
+                                .and_then(|e| e.as_deref())
+                                .and_then(|ext| ext.part_index)
+                            {
+                                Some(pi) => leading_part_ext
+                                    .iter()
+                                    .filter(|e| {
+                                        e.as_deref().and_then(|ext| ext.part_index) == Some(pi)
+                                    })
+                                    .count(),
+                                None => 1,
+                            }
+                        })
+                        .collect();
+                    let new_part_staff_counts: Vec<usize> = (0..new_len)
+                        .map(|t| match parsed_groups[t].part_idx {
+                            Some(pi) => parsed_groups
+                                .iter()
+                                .filter(|g| g.part_idx == Some(pi))
+                                .count(),
+                            None => 1,
+                        })
+                        .collect();
+                    let has_name_or_part_signal = (leading_part_names.iter().any(Option::is_some)
+                        && parsed_groups.iter().any(|g| g.part_name.is_some()))
+                        || old_part_staff_counts.iter().any(|&c| c >= 2)
+                        || new_part_staff_counts.iter().any(|&c| c >= 2);
+                    let old_to_new: Vec<usize> = if has_name_or_part_signal {
+                        let mut used = vec![false; new_len];
+                        let mut mapped = Vec::with_capacity(old_n);
+                        let mut min_slot = 0usize;
+                        for old_s in 0..old_n {
+                            let old_clef = leading_clefs.get(old_s).copied();
+                            let old_key = leading_keys.get(old_s).copied().flatten();
+                            let old_tr = active_transposes.get(old_s).copied().flatten();
+                            let old_pname = leading_part_names
+                                .get(old_s)
+                                .and_then(|x| x.as_deref());
+                            let old_psc = old_part_staff_counts[old_s];
+                            let remaining = old_n.saturating_sub(old_s + 1);
+                            let max_slot = new_len.saturating_sub(remaining + 1);
+                            let search_lo = min_slot.min(max_slot);
+                            let chosen = old_pname
+                                .and_then(|op| {
+                                    (search_lo..=max_slot).find(|&t| {
+                                        !used[t]
+                                            && old_clef.is_some()
+                                            && old_clef == new_clefs[t]
+                                            && parsed_groups[t]
+                                                .part_name
+                                                .as_deref()
+                                                .is_some_and(|np| np.eq_ignore_ascii_case(op))
+                                    })
+                                })
+                                .or_else(|| {
+                                    old_pname.and_then(|op| {
+                                        (search_lo..=max_slot).find(|&t| {
+                                            !used[t]
+                                                && parsed_groups[t]
+                                                    .part_name
+                                                    .as_deref()
+                                                    .is_some_and(|np| np.eq_ignore_ascii_case(op))
+                                        })
+                                    })
+                                })
+                                .or_else(|| {
+                                    (old_psc >= 2).then(|| {
+                                        (search_lo..=max_slot).find(|&t| {
+                                            !used[t]
+                                                && new_part_staff_counts[t] == old_psc
+                                                && (old_clef.is_none() || old_clef == new_clefs[t])
+                                        })
+                                    }).flatten()
+                                })
+                                .or_else(|| {
+                                    (search_lo..=max_slot).find(|&t| {
+                                        !used[t]
+                                            && old_clef.is_some()
+                                            && old_clef == new_clefs[t]
+                                            && (old_key.is_none()
+                                                || new_keys[t].is_none()
+                                                || new_keys[t] == old_key)
+                                            && (old_tr.is_none()
+                                                || parsed_groups[t].tr_tok.is_none()
+                                                || parsed_groups[t].tr_tok == old_tr)
+                                    })
+                                })
+                                .or_else(|| {
+                                    (search_lo..=max_slot).find(|&t| {
+                                        !used[t] && old_clef.is_some() && old_clef == new_clefs[t]
+                                    })
+                                })
+                                .or_else(|| (search_lo..=max_slot).find(|&t| !used[t]))
+                                .unwrap_or(mapped.len());
+                            if chosen < used.len() {
+                                used[chosen] = true;
+                            }
+                            min_slot = chosen + 1;
+                            mapped.push(chosen);
+                        }
+                        mapped
+                    } else {
+                        let old_clefs_opt: Vec<Option<(char, u32, Option<i32>)>> = (0..old_n)
+                            .map(|s| leading_clefs.get(s).copied())
+                            .collect();
+                        let mut old_midi_acc = vec![(0.0f64, 0usize); old_n];
+                        let mut old_has_p = vec![false; old_n];
+                        for (m, st_idx, _, n) in &tagged_notes {
+                            if *m < measure && *st_idx < old_n && !n.rest {
+                                old_has_p[*st_idx] = true;
+                                if let Some(p_str) = n.pitch.as_deref() {
+                                    if let Ok(parsed) = crate::pitch::parse_pitch(p_str) {
+                                        let midi = crate::pitch::pitch_to_midi(
+                                            parsed.step,
+                                            parsed.alter,
+                                            parsed.octave,
+                                        );
+                                        old_midi_acc[*st_idx].0 += midi as f64;
+                                        old_midi_acc[*st_idx].1 += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let old_mean_midi: Vec<Option<f64>> = old_midi_acc
+                            .iter()
+                            .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                            .collect();
+                        let score_clefs: Vec<(char, u32, Option<i32>)> = new_clefs
+                            .iter()
+                            .map(|c| c.unwrap_or(('G', 2, None)))
+                            .collect();
+                        let active_all = vec![true; new_len];
+                        let no_running = vec![None; new_len];
+                        align_cutaway_staves(
+                            &old_clefs_opt,
+                            &old_mean_midi,
+                            &old_has_p,
+                            &score_clefs,
+                            &active_all,
+                            &no_running,
+                        )
+                    };
+
+                    // Remap all prior measures (`0..measure`) onto the expanded staff layout.
+                    for (m, st_idx, _, _) in &mut tagged_notes {
+                        if *m < measure && *st_idx < old_to_new.len() {
+                            *st_idx = old_to_new[*st_idx];
+                        }
+                    }
+                    let remap_opt = |m: u32, est: &mut Option<usize>| {
+                        if m < measure {
+                            if let Some(s) = *est {
+                                if s < old_to_new.len() {
+                                    *est = Some(old_to_new[s]);
+                                }
+                            }
+                        }
+                    };
+                    for (m, est, _, _, _, _) in &mut seg_clefs {
+                        remap_opt(*m, est);
+                    }
+                    for (m, est, _, _) in &mut seg_keys {
+                        remap_opt(*m, est);
+                    }
+                    for (m, est, _, _, _) in &mut seg_dyns {
+                        remap_opt(*m, est);
+                    }
+                    for (m, est, _, _, _) in &mut seg_hairpins {
+                        remap_opt(*m, est);
+                    }
+                    for (m, est, _, _) in &mut seg_timed {
+                        remap_opt(*m, est);
+                    }
+                    for (m, est, _) in &mut seg_inst_changes {
+                        remap_opt(*m, est);
+                    }
+                    for (m, est, _, _) in &mut seg_mrep {
+                        remap_opt(*m, est);
+                    }
+                    for (m, est, _) in &mut seg_staff_hidden {
+                        remap_opt(*m, est);
+                    }
+                    for (m, est, _, _) in &mut seg_slash_style {
+                        remap_opt(*m, est);
+                    }
+                    for (m, est, _, _) in &mut seg_transposes {
+                        remap_opt(*m, est);
+                    }
+
+                    // Insert hidden/tacet `bar-rest` measures for newly-expanded staves in `0..measure`.
+                    let mut present_per_m: std::collections::BTreeMap<u32, Vec<bool>> =
+                        std::collections::BTreeMap::new();
+                    for (m, st_idx, _, _) in &tagged_notes {
+                        if *m < measure && *st_idx < new_len {
+                            present_per_m
+                                .entry(*m)
+                                .or_insert_with(|| vec![false; new_len])[*st_idx] = true;
+                        }
+                    }
+                    for m in 0..measure {
+                        let Some(present) = present_per_m.get(&m) else {
+                            continue;
+                        };
+                        let m_onset = measure_bar_starts.get(m as usize).copied().unwrap_or(0.0);
+                        let m_dur = measure_attrs
+                            .iter()
+                            .rev()
+                            .find(|a| a.measure == m + 1)
+                            .and_then(|a| a.full.as_deref())
+                            .and_then(|f| {
+                                if f.pickup {
+                                    f.pickup_beats
+                                } else {
+                                    f.actual_beats
+                                }
+                            })
+                            .unwrap_or_else(|| {
+                                measure_barlens
+                                    .get(m as usize)
+                                    .copied()
+                                    .unwrap_or(initial_barlen)
+                            })
+                            .max(1e-6);
+                        for st in 0..new_len {
+                            if !present[st] && !old_to_new.contains(&st) {
+                                tagged_notes.push((
+                                    m,
+                                    st,
+                                    0,
+                                    NoteInput {
+                                        pitch: None,
+                                        rest: true,
+                                        onset: m_onset,
+                                        dur: m_dur,
+                                        voice: 1,
+                                        lyric: None,
+                                        grace: false,
+                                        grace_group: None,
+                                        slur_start: false,
+                                        slur_stop: false,
+                                        articulations: Vec::new(),
+                                        tie_start: false,
+                                        tie_stop: false,
+                                        tuplet: None,
+                                        cue: false,
+                                        xstaff: None,
+                                        full: Some(Box::new(FullNoteExt {
+                                            measure_rest: true,
+                                            ..Default::default()
+                                        })),
+                                    },
+                                ));
+                                bar_rest_count += 1;
+                                seg_staff_hidden.push((m, Some(st), 0));
+                            }
+                        }
+                        if let Some(cnt) = measure_staff_counts.get_mut(m as usize) {
+                            *cnt = new_len;
+                        }
+                        sys_mapped_measures.insert(m);
+                    }
+
+                    // Promote the expanded system header to be the canonical score layout.
+                    let old_clefs = std::mem::take(&mut leading_clefs);
+                    let old_keys = std::mem::take(&mut leading_keys);
+                    let old_names = std::mem::take(&mut leading_part_names);
+                    let old_ext = std::mem::take(&mut leading_part_ext);
+                    let old_tr = std::mem::take(&mut active_transposes);
+                    let mut rev_old: Vec<Option<usize>> = vec![None; new_len];
+                    for (old_s, &new_s) in old_to_new.iter().enumerate() {
+                        if new_s < new_len {
+                            rev_old[new_s] = Some(old_s);
+                        }
+                    }
+                    for t in 0..new_len {
+                        let old_s_opt = rev_old[t];
+                        let clef = old_s_opt
+                            .and_then(|s| old_clefs.get(s).copied())
+                            .or(new_clefs[t])
+                            .unwrap_or(('G', 2, None));
+                        leading_clefs.push(clef);
+                        let key = old_s_opt
+                            .and_then(|s| old_keys.get(s).copied().flatten())
+                            .or(new_keys[t]);
+                        leading_keys.push(key);
+                        let pname = parsed_groups[t].part_name.clone().or_else(|| {
+                            old_s_opt.and_then(|s| old_names.get(s).cloned().flatten())
+                        });
+                        leading_part_names.push(pname);
+                        let old_pext = old_s_opt
+                            .and_then(|s| old_ext.get(s))
+                            .and_then(|x| x.as_deref());
+                        let part_index = parsed_groups[t].part_idx;
+                        let staff_lines = parsed_groups[t]
+                            .staff_lines
+                            .or_else(|| old_pext.and_then(|e| e.staff_lines));
+                        let staff_tuning = parsed_groups[t]
+                            .staff_tuning
+                            .clone()
+                            .or_else(|| old_pext.and_then(|e| e.staff_tuning.clone()));
+                        let group_symbol = parsed_groups[t]
+                            .group_symbol
+                            .clone()
+                            .or_else(|| old_pext.and_then(|e| e.group_symbol.clone()));
+                        let transpose = parsed_groups[t]
+                            .tr_tok
+                            .or_else(|| old_pext.and_then(|e| e.transpose));
+                        let pext = if part_index.is_some()
+                            || staff_lines.is_some()
+                            || staff_tuning.is_some()
+                            || group_symbol.is_some()
+                            || transpose.is_some()
+                        {
+                            Some(Box::new(FullPartExt {
+                                part_index,
+                                staff_lines,
+                                staff_tuning,
+                                group_symbol,
+                                transpose,
+                                ..Default::default()
+                            }))
+                        } else {
+                            None
+                        };
+                        leading_part_ext.push(pext);
+                        let tr_val = parsed_groups[t]
+                            .tr_tok
+                            .or_else(|| old_s_opt.and_then(|s| old_tr.get(s).copied().flatten()));
+                        active_transposes.push(tr_val);
+                    }
+                    max_staff_idx = max_staff_idx.max(new_len - 1);
+                    has_explicit_staff = true;
+                    sys_staff_map = None;
+                    (0..new_len).collect()
+                } else if has_named_cutaway {
                     let mut used = vec![false; leading_clefs.len()];
                     let mut mapped = Vec::with_capacity(parsed_groups.len());
                     let mut min_slot = 0usize;
                     let n_groups = parsed_groups.len();
-                    for (grp_idx, (clef_tok, key_tok, _, _, tr_tok, pname_opt)) in
-                        parsed_groups.iter().enumerate()
-                    {
-                        let parsed_clef = parse_clef_token(clef_tok).ok();
-                        let parsed_key = key_tok
+                    for (grp_idx, grp) in parsed_groups.iter().enumerate() {
+                        let parsed_clef = parse_clef_token(grp.clef_tok).ok();
+                        let parsed_key = grp
+                            .key_tok
                             .and_then(|k| k.strip_prefix("key"))
                             .and_then(|r| r.parse::<i32>().ok());
                         let remaining = n_groups.saturating_sub(grp_idx + 1);
                         let max_slot = leading_clefs.len().saturating_sub(remaining + 1);
                         let search_lo = min_slot.min(max_slot);
-                        let chosen = pname_opt
+                        let chosen = grp
+                            .part_name
                             .as_deref()
                             .and_then(|pn| {
                                 (search_lo..=max_slot).find(|&s| {
@@ -3464,7 +3860,7 @@ fn decode_inner(
                                 })
                             })
                             .or_else(|| {
-                                pname_opt.as_deref().and_then(|pn| {
+                                grp.part_name.as_deref().and_then(|pn| {
                                     (search_lo..=max_slot).find(|&s| {
                                         !used[s]
                                             && leading_part_names
@@ -3480,8 +3876,9 @@ fn decode_inner(
                                         && parsed_clef == Some(leading_clefs[s])
                                         && (parsed_key.is_none()
                                             || leading_keys.get(s).copied().flatten() == parsed_key)
-                                        && (tr_tok.is_none()
-                                            || active_transposes.get(s).copied().flatten() == *tr_tok)
+                                        && (grp.tr_tok.is_none()
+                                            || active_transposes.get(s).copied().flatten()
+                                                == grp.tr_tok)
                                 })
                             })
                             .or_else(|| {
@@ -3506,11 +3903,9 @@ fn decode_inner(
                 let mut run_keys: Vec<(usize, i32)> = Vec::new();
                 let mut run_time: Option<TimeSig> = None;
                 let mut run_time2: Option<TimeSig> = None;
-                for (grp_idx, (clef_tok, key_tok, time_tok, time_tok2, tr_tok, _pname)) in
-                    parsed_groups.into_iter().enumerate()
-                {
+                for (grp_idx, grp) in parsed_groups.into_iter().enumerate() {
                     let staff_slot = slot_map[grp_idx];
-                    match parse_clef_token(clef_tok) {
+                    match parse_clef_token(grp.clef_tok) {
                         Ok((s, l, o)) => {
                             seg_clefs.push((measure, Some(staff_slot), staff_slot, s, l, o));
                         }
@@ -3519,7 +3914,7 @@ fn decode_inner(
                         }
                         Err(e) => return Err(e),
                     }
-                    if let Some(kt) = key_tok {
+                    if let Some(kt) = grp.key_tok {
                         if let Some(rest) = kt.strip_prefix("key") {
                             match rest.parse::<i32>() {
                                 Ok(f) if !lenient || (-7..=7).contains(&f) => {
@@ -3536,7 +3931,7 @@ fn decode_inner(
                             }
                         }
                     }
-                    if let Some(tt) = time_tok {
+                    if let Some(tt) = grp.time_tok {
                         if run_time.is_none() {
                             if let Some(rest) = tt.strip_prefix("time-") {
                                 let mut parts = rest.split('-');
@@ -3554,7 +3949,7 @@ fn decode_inner(
                             }
                         }
                     }
-                    if let Some(tt2) = time_tok2 {
+                    if let Some(tt2) = grp.time_tok2 {
                         if run_time2.is_none() {
                             if let Some(rest) = tt2.strip_prefix("time-") {
                                 let mut parts = rest.split('-');
@@ -3568,7 +3963,7 @@ fn decode_inner(
                             }
                         }
                     }
-                    if let Some((dia, chr)) = tr_tok {
+                    if let Some((dia, chr)) = grp.tr_tok {
                         if active_transposes.len() <= staff_slot {
                             active_transposes.resize(staff_slot + 1, None);
                         }
@@ -10037,5 +10432,185 @@ mod tests {
             );
         }
         assert!(warn.skipped_tokens >= 2, "stray voice-1 and bar should be counted as skipped");
+    }
+
+    #[test]
+    fn expanding_cutaway_sys0_piano_to_sys1_solo_plus_piano_aligns_and_inserts_tacet_rests() {
+        use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
+
+        // Mirrors aloha-oe: System 0 = Piano (2 staves, starting with a 1-beat pickup + 1 full bar),
+        // Systems 1-2 = Solo (1 staff) + Piano (2 staves).
+        let named_stream = "<schema:full> \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 eighth D 4 eighth G 4 <staff> voice-1 quarter rest bar \
+            voice-1 whole E 4 <staff> voice-1 whole G 2 bar \
+            <sys> \
+            <part> <part_name> Solo </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 whole B 4 <staff> dyn-mf voice-1 whole D 4 <staff> voice-1 whole C 2 bar \
+            <sys> \
+            <part> <part_name> Solo </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 whole A 4 <staff> voice-1 whole F 4 a+1 <staff> voice-1 whole D 2 bar";
+
+        let (dec, _) =
+            super::decode_bekern_unmerged_lenient(named_stream).expect("decode expanding cutaway");
+        assert_eq!(dec.parts.len(), 3, "expanded score must have 3 staves (Solo + Piano RH/LH)");
+        assert_eq!(dec.parts[0].name, "Solo");
+        assert_eq!(dec.parts[1].name, "Piano");
+        assert_eq!(dec.parts[2].name, "Piano");
+
+        let solo_pitches: Vec<&str> = dec.parts[0]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(
+            solo_pitches,
+            vec!["B4", "A4"],
+            "Solo must NOT receive Piano RH's System 0 notes (D4, G4, E4)"
+        );
+        // Solo must have hidden/tacet bar-rests in System 0 (m0 pickup dur=1.0, m1 dur=4.0).
+        let solo_rest_durs: Vec<f64> = dec.parts[0]
+            .notes
+            .iter()
+            .filter(|n| n.rest)
+            .map(|n| n.dur)
+            .collect();
+        assert_eq!(solo_rest_durs.len(), 2, "Solo must have 2 tacet rests in Sys0: {:?}", dec.parts[0].notes);
+        assert!((solo_rest_durs[0] - 1.0).abs() < 1e-6);
+        assert!((solo_rest_durs[1] - 4.0).abs() < 1e-6);
+        assert!(
+            dec.parts[0]
+                .measure_attrs
+                .iter()
+                .filter(|a| a.full.as_deref().is_some_and(|f| f.staff_hidden))
+                .count()
+                >= 2,
+            "Solo tacet System 0 measures must be marked staff_hidden"
+        );
+
+        let prh_pitches: Vec<&str> = dec.parts[1]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(prh_pitches, vec!["D4", "G4", "E4", "D4", "F#4"]);
+
+        let plh_pitches: Vec<&str> = dec.parts[2]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(plh_pitches, vec!["G2", "C2", "D2"]);
+
+        let (score, _) = parse_score(&dec).expect("parse expanded cutaway");
+        let xml = to_musicxml(&score, &mut Default::default());
+        assert_eq!(xml.matches("<part id=").count(), 2, "Solo + Piano(2st) must emit 2 <part>s");
+        assert!(xml.contains("<staves>2</staves>"));
+        assert!(xml.contains("<staff-details print-object=\"no\"/>"));
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+
+        // Unnamed System 0 (only 2-staff `<part>` structure, no `<part_name>`) -> named System 1
+        // must still align Piano -> [1, 2] via part-staff structure + clef.
+        let unnamed_sys0 = "<schema:full> \
+            <part> <staff-def> clef-G-2 key+1 time-4-4 <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 whole E 4 <staff> voice-1 whole G 2 bar \
+            <sys> \
+            <part> <part_name> Solo </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 whole B 4 <staff> voice-1 whole D 4 <staff> voice-1 whole C 2 bar";
+        let (dec_u, _) =
+            super::decode_bekern_unmerged_lenient(unnamed_sys0).expect("decode unnamed Sys0");
+        assert_eq!(dec_u.parts.len(), 3);
+        let u_solo: Vec<&str> = dec_u.parts[0]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        let u_prh: Vec<&str> = dec_u.parts[1]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(u_solo, vec!["B4"]);
+        assert_eq!(u_prh, vec!["E4", "D4"]);
+    }
+
+    #[test]
+    fn mid_piece_complementary_split_bar_regular_barline_emits_no_phantom_rest() {
+        use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
+
+        // Mirrors fiddle-strathspey: 4/4 score with m1 full, m2 = 1/32 split bar closed by
+        // regular `bar`, m3 = 31/32 split bar closed by regular `bar`, m4 = full 4/4 bar.
+        let bekern = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 5 bar \
+            voice-1 32nd D 5 bar \
+            voice-1 half E 5 quarter F 5 eighth G 5 16th A 5 32nd B 5 bar \
+            voice-1 whole C 5 bar-light-heavy";
+        let (dec, _) =
+            super::decode_bekern_unmerged_lenient(bekern).expect("decode regular split bar");
+        let m2_full = dec
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .and_then(|a| a.full.as_deref());
+        let m3_full = dec
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 3)
+            .and_then(|a| a.full.as_deref());
+        assert!(
+            m2_full.is_some_and(|f| f.pickup && (f.pickup_beats.unwrap_or(0.0) - 0.125).abs() < 1e-6),
+            "m2 (1/32) must be marked pickup=true with pickup_beats=0.125: {m2_full:?}"
+        );
+        assert!(
+            m3_full.is_some_and(|f| f.pickup && (f.pickup_beats.unwrap_or(0.0) - 3.875).abs() < 1e-6),
+            "m3 (31/32) must be marked pickup=true with pickup_beats=3.875: {m3_full:?}"
+        );
+
+        let (score, _) = parse_score(&dec).expect("parse split bar score");
+        let wins = score.measure_windows();
+        assert_eq!(wins.len(), 4);
+        let dur_m2 = wins[1].1 - wins[1].0;
+        let dur_m3 = wins[2].1 - wins[2].0;
+        assert_eq!(dur_m2, 60, "1/32 bar must be 60 ticks");
+        assert_eq!(dur_m3, 1860, "31/32 bar must be 1860 ticks");
+        assert_eq!(dur_m2 + dur_m3, 1920, "split pair must sum to exact 4/4 (1920 ticks)");
+
+        let xml = to_musicxml(&score, &mut Default::default());
+        assert!(
+            !xml.contains("<rest"),
+            "complementary regular split bars must emit ZERO phantom rests:\n{xml}"
+        );
+        let measures: Vec<&str> = xml.split("<measure ").skip(1).collect();
+        assert_eq!(measures.len(), 4);
+        assert!(measures[1].starts_with("number=\"0\" implicit=\"yes\""));
+        assert!(measures[2].starts_with("number=\"0\" implicit=\"yes\""));
+        assert!(measures[3].contains("<step>C</step>"));
+        assert!(!has_errors(&validate_musicxml(&xml)));
+
+        // Non-complementary short bars (1.0 + 1.0 = 2.0 != 4.0) must NOT falsely trigger mid_split_pickup.
+        let non_comp = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 5 bar \
+            voice-1 quarter D 5 bar \
+            voice-1 quarter E 5 bar \
+            voice-1 whole F 5 bar-light-heavy";
+        let (dec_nc, _) =
+            super::decode_bekern_unmerged_lenient(non_comp).expect("decode non-complementary");
+        assert!(
+            !dec_nc
+                .measure_attrs
+                .iter()
+                .any(|a| (a.measure == 2 || a.measure == 3)
+                    && a.full.as_deref().is_some_and(|f| f.pickup)),
+            "non-complementary short bars must not be marked split-bar pickup: {:?}",
+            dec_nc.measure_attrs
+        );
     }
 }

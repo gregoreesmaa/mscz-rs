@@ -972,44 +972,6 @@ pub fn quantize_duration(ticks: i64, divisions: u32) -> (&'static str, u8, i64) 
     best.unwrap_or(("64th", 0, d / 16))
 }
 
-/// Try to express a non-dyadic tick duration as a standard note type (+ dots)
-/// scaled by a common tuplet ratio `(actual_notes, normal_notes)`, i.e.
-/// `dur_ticks ~= base_ticks * normal_notes / actual_notes` (within +/- 1 tick).
-///
-/// Returns `Some((type_name, dots, base_ticks, actual_notes, normal_notes))`
-/// only when `quantize_duration(dur_ticks, divisions)` is not already exact.
-fn tuplet_duration(
-    dur_ticks: i64,
-    divisions: u32,
-) -> Option<(&'static str, u8, i64, u32, u32)> {
-    if dur_ticks <= 0 {
-        return None;
-    }
-    let (_, _, exact_shown) = quantize_duration(dur_ticks, divisions);
-    if exact_shown == dur_ticks {
-        return None;
-    }
-    const RATIOS: [(u32, u32); 8] = [
-        (3, 2),
-        (5, 4),
-        (5, 2),
-        (7, 4),
-        (7, 8),
-        (9, 8),
-        (3, 4),
-        (2, 3),
-    ];
-    for (actual, normal) in RATIOS {
-        let written_est = (dur_ticks * actual as i64 + normal as i64 / 2) / normal as i64;
-        let (name, dots, base_ticks) = quantize_duration(written_est, divisions);
-        let expected = (base_ticks * normal as i64 + actual as i64 / 2) / actual as i64;
-        if (expected - dur_ticks).abs() <= 1 {
-            return Some((name, dots, base_ticks, actual, normal));
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // Score assembly
 // ---------------------------------------------------------------------------
@@ -2159,7 +2121,7 @@ fn seg_tuplet_info(seg: &Segment, divisions: u32) -> Option<(u32, u32, i64)> {
             return Some((actual, normal, base_ticks));
         }
     }
-    tuplet_duration(seg.dur_ticks, divisions).map(|(_, _, base_ticks, a, n)| (a, n, base_ticks))
+    None
 }
 
 /// Compute `(tuplet_start, tuplet_stop)` notation edges for each segment in a voice measure.
@@ -2298,22 +2260,18 @@ fn push_note_xml(
         return;
     }
     // `<duration>` carries the exact tick count (timing is lossless).
-    // Prefer explicit rational `seg.note.tuplet` when present (exact
-    // `<time-modification>` for any ratio such as 6:4, 11:8, 13:8); otherwise
-    // fall back to the tick-based `tuplet_duration` guesser, then nearest dyadic.
-    let tuplet_mod = if let Some((actual, normal)) = seg.note.tuplet {
-        if actual > 0 && normal > 0 {
+    // Only emit `<time-modification>` when explicit `seg.note.tuplet` metadata
+    // is present; non-tuplet irregular/summed durations must never invent
+    // phantom `<time-modification>` tags.
+    let tuplet_mod = seg.note.tuplet.and_then(|(actual, normal)| {
+        (actual > 0 && normal > 0).then(|| {
             let written_est = ((seg.dur_ticks as i128 * actual as i128 + normal as i128 / 2)
                 / normal as i128)
                 .clamp(0, i64::MAX as i128) as i64;
             let (name, dots, base_ticks) = quantize_duration(written_est, divisions);
-            Some((name, dots, base_ticks, actual, normal))
-        } else {
-            tuplet_duration(seg.dur_ticks, divisions)
-        }
-    } else {
-        tuplet_duration(seg.dur_ticks, divisions)
-    };
+            (name, dots, base_ticks, actual, normal)
+        })
+    });
     let (typename, dots) = if let Some((tn, td, _, _, _)) = tuplet_mod {
         (tn, td)
     } else {
@@ -5378,9 +5336,8 @@ fn group_voice_items(segs: &[Segment]) -> Vec<MscxItem<'_>> {
     items
 }
 
-/// Resolve the tuplet ratio and written base duration for one `MscxItem`,
-/// preferring explicit `NoteInput.tuplet` when present and falling back to
-/// tick-based `tuplet_duration` guessing only when `None`.
+/// Resolve the tuplet ratio and written base duration for one `MscxItem`
+/// strictly from explicit `NoteInput.tuplet` metadata (`None` otherwise).
 fn resolve_mscx_tuplet(
     item: &MscxItem<'_>,
     divisions: u32,
@@ -5394,7 +5351,7 @@ fn resolve_mscx_tuplet(
             return Some((name, dots, base_ticks, actual, normal));
         }
     }
-    tuplet_duration(item.dur_ticks, divisions)
+    None
 }
 
 /// Render a MuseScore 4 native `.mscx` document (`version="4.20"`).
@@ -9199,5 +9156,64 @@ mod tests {
             xml.contains("<figured-bass><figure><prefix>sharp</prefix><figure-number>6</figure-number></figure><figure><figure-number>4</figure-number></figure><staff>2</staff></figured-bass>"),
             "staff-2 figured-bass missing <staff>2</staff>:\n{xml}"
         );
+    }
+
+    #[test]
+    fn non_tuplet_irregular_duration_emits_no_time_modification() {
+        // 1. Direct NoteInput with 600 ticks (1.25 beats at divisions=480) and tuplet=None
+        //    must NOT invent `<time-modification>` or `<tuplet>` or MSCX `<Tuplet>`.
+        let input = ScoreInput {
+            title: Some("No Phantom Tuplet".to_string()),
+            divisions: 480,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            notes: vec![
+                NoteInput::note("C4", 0.0, 1.25),
+                NoteInput::note("D4", 1.25, 2.75),
+            ],
+            ..Default::default()
+        };
+        let (score, mut losses) = parse_score(&input).expect("parse 600-tick non-tuplet");
+        let xml = to_musicxml(&score, &mut losses);
+        assert!(
+            xml.contains("<duration>600</duration>"),
+            "expected exact 600-tick duration:\n{xml}"
+        );
+        assert!(
+            !xml.contains("<time-modification>"),
+            "non-tuplet 600-tick note must NOT emit phantom <time-modification>:\n{xml}"
+        );
+        assert!(
+            !xml.contains("<tuplet "),
+            "non-tuplet 600-tick note must NOT emit phantom <tuplet>:\n{xml}"
+        );
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+
+        let mscx = to_mscx(&score, &mut LossTable::default());
+        assert!(
+            !mscx.contains("<Tuplet>"),
+            "non-tuplet 600-tick note must NOT emit phantom MSCX <Tuplet>:\n{mscx}"
+        );
+
+        // 2. Merged tie chain from bekern with ZERO tup-* tokens summing to 600 ticks
+        //    (quarter + 16th = 1.25 beats = 600 ticks, e.g. prelude-in-g-minor).
+        let bekern = "clef-G-2 key-2 time-4-4 \
+            voice-1 quarter C 4 tie-start 16th C 4 tie-stop \
+            half D 4 quarter E 4 16th F 4 bar";
+        let dec = crate::decode::decode_bekern(bekern).expect("decode merged tie chain");
+        let (sc_bk, mut l_bk) = parse_score(&dec).expect("parse merged tie chain");
+        let xml_bk = to_musicxml(&sc_bk, &mut l_bk);
+        assert!(
+            !xml_bk.contains("<time-modification>"),
+            "0-tup-* bekern stream must emit ZERO <time-modification>:\n{xml_bk}"
+        );
+        assert!(
+            !xml_bk.contains("<tuplet "),
+            "0-tup-* bekern stream must emit ZERO <tuplet>:\n{xml_bk}"
+        );
+        assert!(!has_errors(&validate_musicxml(&xml_bk)));
     }
 }
