@@ -962,6 +962,473 @@ fn align_cutaway_staves(
     out
 }
 
+struct SysHeaderGroup<'a> {
+    clef_tok: &'a str,
+    key_tok: Option<&'a str>,
+    time_tok: Option<&'a str>,
+    time_tok2: Option<&'a str>,
+    tr_tok: Option<(i32, i32)>,
+    part_name: Option<String>,
+    part_idx: Option<u32>,
+    group_symbol: Option<String>,
+    staff_lines: Option<u32>,
+    staff_tuning: Option<String>,
+}
+
+/// Normalize standard instrument/voice part-name abbreviations so cutaway
+/// alignment matches e.g. `Pno.` <-> `Piano`, `Vln.` <-> `Violin`,
+/// `Vla.` <-> `Viola`, `Vc.` <-> `Violoncello`, `Solo` <-> `Solo Voice`,
+/// `Sop.` <-> `Soprano`.
+fn normalize_part_name(name: &str) -> String {
+    let tokens: Vec<String> = name
+        .split_whitespace()
+        .map(|w| {
+            let clean = w.trim_end_matches('.').to_ascii_lowercase();
+            match clean.as_str() {
+                "pno" | "pf" | "piano" | "pianoforte" => "piano".to_string(),
+                "vln" | "vn" | "violin" => "violin".to_string(),
+                "vla" | "va" | "viola" => "viola".to_string(),
+                "vc" | "vlc" | "cello" | "violoncello" => "violoncello".to_string(),
+                "sop" | "soprano" => "soprano".to_string(),
+                _ => clean,
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let joined = tokens.join(" ");
+    if joined == "solo" || joined == "solo voice" {
+        "solo voice".to_string()
+    } else {
+        joined
+    }
+}
+
+fn part_names_match(a: &str, b: &str) -> bool {
+    let na = normalize_part_name(a);
+    let nb = normalize_part_name(b);
+    !na.is_empty() && na == nb
+}
+
+fn is_choir_part_name(name: &str) -> bool {
+    let norm = normalize_part_name(name);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "soprano" | "alto" | "tenor" | "choir" | "chorus" | "satb"
+        )
+    }) {
+        return true;
+    }
+    words.iter().any(|w| *w == "bass" || *w == "basses")
+        && !words.iter().any(|w| {
+            matches!(
+                *w,
+                "double"
+                    | "string"
+                    | "electric"
+                    | "acoustic"
+                    | "clarinet"
+                    | "trombone"
+                    | "tuba"
+                    | "drum"
+                    | "flute"
+                    | "sax"
+                    | "saxophone"
+                    | "guitar"
+                    | "horn"
+                    | "oboe"
+                    | "recorder"
+                    | "harp"
+                    | "organ"
+            )
+        })
+}
+
+fn is_vocal_part_name(name: &str) -> bool {
+    if is_choir_part_name(name) {
+        return true;
+    }
+    let norm = normalize_part_name(name);
+    norm.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "solo"
+                | "voice"
+                | "vocal"
+                | "vocals"
+                | "mezzo"
+                | "mezzo-soprano"
+                | "baritone"
+                | "contralto"
+                | "cantus"
+                | "lead"
+                | "melody"
+        )
+    })
+}
+
+/// Align a shrinking cutaway system header (`parsed_groups.len() < leading_clefs.len()`)
+/// onto canonical staves using:
+/// 1. Normalized part-name aliases (`Pno.` <-> `Piano`, `Solo` <-> `Solo Voice`, etc.).
+/// 2. Atomic multi-staff part blocks (a 2-staff part like `Piano [G2, F4]` never splits
+///    across two 1-staff parts like Alto + Bass).
+/// 3. Active-vocal preference when a 1-staff vocal part has no exact name match or matches
+///    a tacet all-`bar-rest` choir slot while another vocal slot (e.g. `Solo`) was active.
+fn align_named_cutaway_blocks(
+    parsed_groups: &[SysHeaderGroup<'_>],
+    leading_clefs: &[(char, u32, Option<i32>)],
+    leading_keys: &[Option<i32>],
+    active_transposes: &[Option<(i32, i32)>],
+    leading_part_names: &[Option<String>],
+    leading_part_ext: &[Option<Box<FullPartExt>>],
+    active_before: &[bool],
+) -> Vec<usize> {
+    let n_canon = leading_clefs.len();
+    let n_vis = parsed_groups.len();
+    if n_vis == 0 || n_vis >= n_canon {
+        return (0..n_vis.min(n_canon)).collect();
+    }
+
+    // Partition canonical staves `0..n_canon` into part blocks.
+    let mut canon_part_id = vec![0usize; n_canon];
+    let mut canon_part_len = vec![1usize; n_canon];
+    {
+        let mut s = 0usize;
+        let mut pid = 0usize;
+        while s < n_canon {
+            let p_idx = leading_part_ext
+                .get(s)
+                .and_then(|e| e.as_deref())
+                .and_then(|ext| ext.part_index);
+            let mut end = s + 1;
+            if let Some(pi) = p_idx {
+                while end < n_canon
+                    && leading_part_ext
+                        .get(end)
+                        .and_then(|e| e.as_deref())
+                        .and_then(|ext| ext.part_index)
+                        == Some(pi)
+                {
+                    end += 1;
+                }
+            } else if leading_part_ext
+                .get(s)
+                .and_then(|e| e.as_deref())
+                .and_then(|ext| ext.group_symbol.as_deref())
+                == Some("brace")
+                && s + 1 < n_canon
+                && leading_part_ext
+                    .get(s + 1)
+                    .and_then(|e| e.as_deref())
+                    .is_none_or(|ext| ext.part_index.is_none() && ext.group_symbol.is_none())
+            {
+                end = s + 2;
+            }
+            let len = end - s;
+            for k in s..end {
+                canon_part_id[k] = pid;
+                canon_part_len[k] = len;
+            }
+            pid += 1;
+            s = end;
+        }
+    }
+
+    // Partition visible cutaway system groups into atomic `<part>` blocks.
+    let mut vis_blocks: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut g = 0usize;
+        while g < n_vis {
+            let mut end = g + 1;
+            if let Some(pi) = parsed_groups[g].part_idx {
+                while end < n_vis && parsed_groups[end].part_idx == Some(pi) {
+                    end += 1;
+                }
+            } else if parsed_groups[g].group_symbol.as_deref() == Some("brace")
+                && g + 1 < n_vis
+                && parsed_groups[g + 1].part_idx.is_none()
+                && parsed_groups[g + 1].group_symbol.is_none()
+            {
+                end = g + 2;
+            }
+            vis_blocks.push((g, end));
+            g = end;
+        }
+    }
+
+    let n_blocks = vis_blocks.len();
+    let mut prefix_w = vec![0usize; n_blocks];
+    let mut suffix_w = vec![0usize; n_blocks];
+    for b in 1..n_blocks {
+        prefix_w[b] = prefix_w[b - 1] + (vis_blocks[b - 1].1 - vis_blocks[b - 1].0);
+    }
+    let mut acc_w = 0usize;
+    for b in (0..n_blocks).rev() {
+        acc_w += vis_blocks[b].1 - vis_blocks[b].0;
+        suffix_w[b] = acc_w;
+    }
+
+    let run_dp = |enforce_atomic_parts: bool| -> Option<Vec<usize>> {
+        let block_cost = |b: usize, s: usize| -> f64 {
+            let (gs, ge) = vis_blocks[b];
+            let w = ge - gs;
+            if s + w > n_canon {
+                return f64::INFINITY;
+            }
+            if w >= 2 && enforce_atomic_parts {
+                let has_canon_multistaff = canon_part_len.iter().any(|&l| l >= w);
+                if has_canon_multistaff && canon_part_id[s] != canon_part_id[s + w - 1] {
+                    return f64::INFINITY;
+                }
+            }
+
+            let mut cost = 0.0f64;
+            let b_name = parsed_groups[gs].part_name.as_deref();
+            let c_name = leading_part_names.get(s).and_then(|x| x.as_deref());
+            let name_matches = matches!(
+                (b_name, c_name),
+                (Some(bn), Some(cn)) if part_names_match(bn, cn)
+            );
+
+            if w >= 2 {
+                if name_matches {
+                    cost += 0.0;
+                } else if b_name.is_some() && c_name.is_some() {
+                    cost += 50.0;
+                } else {
+                    cost += 20.0;
+                }
+                if canon_part_len[s] != w {
+                    cost += 5.0;
+                }
+            } else {
+                let b_clef = parse_clef_token(parsed_groups[gs].clef_tok).ok();
+                let has_active_vocal_for_clef = (0..n_canon).any(|cs| {
+                    canon_part_len[cs] == 1
+                        && active_before.get(cs).copied().unwrap_or(false)
+                        && b_clef.is_some()
+                        && b_clef == Some(leading_clefs[cs])
+                        && leading_part_names
+                            .get(cs)
+                            .and_then(|x| x.as_deref())
+                            .is_some_and(is_vocal_part_name)
+                });
+                let b_is_vocal_or_unnamed = b_name.is_none_or(is_vocal_part_name);
+                let c_is_choir = c_name.is_some_and(is_choir_part_name);
+                let c_is_vocal = c_name.is_some_and(is_vocal_part_name);
+                let s_active = active_before.get(s).copied().unwrap_or(false);
+
+                if name_matches {
+                    if b_is_vocal_or_unnamed
+                        && c_is_choir
+                        && !s_active
+                        && has_active_vocal_for_clef
+                    {
+                        // Tacet all-bar-rest choir slot overridden when an active vocal slot
+                        // (e.g. Solo) matches the clef.
+                        cost += 60.0;
+                    }
+                } else if b_is_vocal_or_unnamed
+                    && has_active_vocal_for_clef
+                    && s_active
+                    && c_is_vocal
+                    && canon_part_len[s] == 1
+                {
+                    cost += if c_is_choir { 20.0 } else { 10.0 };
+                } else if b_is_vocal_or_unnamed
+                    && b_name.is_some_and(|bn| !is_choir_part_name(bn))
+                    && !has_active_vocal_for_clef
+                    && c_is_vocal
+                    && !c_is_choir
+                    && canon_part_len[s] == 1
+                {
+                    cost += 35.0;
+                } else {
+                    cost += 50.0;
+                }
+
+                if !name_matches && canon_part_len[s] >= 2 {
+                    cost += 40.0;
+                }
+            }
+
+            for k in 0..w {
+                let grp = &parsed_groups[gs + k];
+                let parsed_clef = parse_clef_token(grp.clef_tok).ok();
+                if parsed_clef != Some(leading_clefs[s + k]) {
+                    if parsed_clef.map(|c| c.0) == Some(leading_clefs[s + k].0) {
+                        cost += 15.0;
+                    } else {
+                        cost += 100.0;
+                    }
+                }
+                let parsed_key = grp
+                    .key_tok
+                    .and_then(|kt| kt.strip_prefix("key"))
+                    .and_then(|r| r.parse::<i32>().ok());
+                if let Some(pk) = parsed_key {
+                    if leading_keys
+                        .get(s + k)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|lk| lk != pk)
+                    {
+                        cost += 2.0;
+                    }
+                }
+                if let Some(pt) = grp.tr_tok {
+                    if active_transposes
+                        .get(s + k)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|lt| lt != pt)
+                    {
+                        cost += 5.0;
+                    }
+                }
+            }
+            cost + 0.001 * s as f64
+        };
+
+        let inf = f64::INFINITY;
+        let mut dp = vec![vec![inf; n_canon]; n_blocks];
+        let mut prev = vec![vec![0usize; n_canon]; n_blocks];
+        let w0 = vis_blocks[0].1 - vis_blocks[0].0;
+        let max_s0 = n_canon.saturating_sub(suffix_w[0]);
+        for s in 0..=max_s0 {
+            if s + w0 <= n_canon {
+                dp[0][s] = block_cost(0, s);
+            }
+        }
+        for b in 1..n_blocks {
+            let prev_w = vis_blocks[b - 1].1 - vis_blocks[b - 1].0;
+            let cur_w = vis_blocks[b].1 - vis_blocks[b].0;
+            let s_min = prefix_w[b];
+            let s_max = n_canon.saturating_sub(suffix_w[b]);
+            for s in s_min..=s_max {
+                if s + cur_w > n_canon {
+                    continue;
+                }
+                let bc = block_cost(b, s);
+                if !bc.is_finite() {
+                    continue;
+                }
+                let ps_min = prefix_w[b - 1];
+                let ps_max = s.saturating_sub(prev_w);
+                if ps_min > ps_max {
+                    continue;
+                }
+                let mut best_prev = ps_min;
+                let mut best_prev_val = inf;
+                for ps in ps_min..=ps_max {
+                    if dp[b - 1][ps] < best_prev_val {
+                        best_prev_val = dp[b - 1][ps];
+                        best_prev = ps;
+                    }
+                }
+                if best_prev_val.is_finite() {
+                    dp[b][s] = best_prev_val + bc;
+                    prev[b][s] = best_prev;
+                }
+            }
+        }
+        let last_min = prefix_w[n_blocks - 1];
+        let last_max = n_canon.saturating_sub(suffix_w[n_blocks - 1]);
+        let mut best_last = last_min;
+        let mut best_val = inf;
+        for s in last_min..=last_max {
+            if dp[n_blocks - 1][s] < best_val {
+                best_val = dp[n_blocks - 1][s];
+                best_last = s;
+            }
+        }
+        if !best_val.is_finite() {
+            return None;
+        }
+        let mut block_starts = vec![0usize; n_blocks];
+        let mut cur = best_last;
+        for b in (0..n_blocks).rev() {
+            block_starts[b] = cur;
+            if b > 0 {
+                cur = prev[b][cur];
+            }
+        }
+        let mut mapped = Vec::with_capacity(n_vis);
+        for (b, &(gs, ge)) in vis_blocks.iter().enumerate() {
+            let start = block_starts[b];
+            for k in 0..(ge - gs) {
+                mapped.push(start + k);
+            }
+        }
+        Some(mapped)
+    };
+
+    run_dp(true)
+        .or_else(|| run_dp(false))
+        .unwrap_or_else(|| (0..n_vis).collect())
+}
+
+/// Promote a Bar-0 measure that contains ONLY rests (zero pitched/unpitched notes
+/// across all staves) and has duration `< barlen` to a full-bar measure rest (`barlen`),
+/// clearing any pickup/anacrusis flags so downstream measure numbering and playback
+/// onsets are never shifted.
+#[allow(clippy::too_many_arguments)]
+fn promote_bar0_solo_rest_to_full_bar(
+    measure: u32,
+    cur_measure_has_non_rest_note: bool,
+    cur_measure_has_any_event: bool,
+    cur_measure_has_mrep: bool,
+    barlen: f64,
+    cur_max: f64,
+    measure_max_dur: &mut f64,
+    measure_non_barrest_max: &mut f64,
+    cur_staff_has_non_barrest: &mut bool,
+    tagged_notes: &mut Vec<(u32, usize, usize, NoteInput)>,
+    measure_attrs: &mut [MeasureAttr],
+    bar_rest_count: &mut usize,
+) {
+    if measure != 0
+        || cur_measure_has_non_rest_note
+        || !cur_measure_has_any_event
+        || cur_measure_has_mrep
+    {
+        return;
+    }
+    let cur_bar_dur = (*measure_max_dur).max(cur_max);
+    let has_short_rest = (cur_bar_dur > 1e-6 && cur_bar_dur < barlen - 1e-6)
+        || (*measure_non_barrest_max > 1e-6 && *measure_non_barrest_max < barlen - 1e-6);
+    if !has_short_rest {
+        return;
+    }
+    for attr in measure_attrs.iter_mut().filter(|a| a.measure == 1) {
+        if let Some(full) = attr.full.as_deref_mut() {
+            full.pickup = false;
+            full.pickup_beats = None;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    tagged_notes.retain_mut(|(m, st, seg, n)| {
+        if *m != 0 {
+            return true;
+        }
+        if !seen.insert((*st, *seg)) {
+            return false;
+        }
+        n.onset = 0.0;
+        n.dur = barlen;
+        let full = n.full.get_or_insert_with(|| Box::new(FullNoteExt::default()));
+        if !full.measure_rest {
+            full.measure_rest = true;
+            *bar_rest_count += 1;
+        }
+        true
+    });
+    *measure_max_dur = barlen;
+    *measure_non_barrest_max = 0.0;
+    *cur_staff_has_non_barrest = false;
+}
+
 /// Detect isolated single-measure `+1` staff overflow in explicit-`<staff>`
 /// streams (e.g., `[7, 6, 6, 6, 6, 6, 6]` where a single stray `<staff>` splits
 /// a voice-2 chord in one bar while the score actually has `M = 6` staves).
@@ -2147,6 +2614,7 @@ fn decode_inner(
     let mut measure_bar_rest_indices: Vec<usize> = Vec::new();
     let mut cur_measure_multirest: Option<u32> = None;
     let mut cur_measure_has_any_event = false;
+    let mut cur_measure_has_non_rest_note = false;
     let mut cur_measure_has_mrep = false;
     let mut partial_bar_measure = false;
     let mut sys_staff_map: Option<Vec<usize>> = None;
@@ -2393,6 +2861,20 @@ fn decode_inner(
                 if cur_staff_has_non_barrest {
                     measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
                 }
+                promote_bar0_solo_rest_to_full_bar(
+                    measure,
+                    cur_measure_has_non_rest_note,
+                    cur_measure_has_any_event,
+                    cur_measure_has_mrep,
+                    barlen,
+                    cur_max,
+                    &mut measure_max_dur,
+                    &mut measure_non_barrest_max,
+                    &mut cur_staff_has_non_barrest,
+                    &mut tagged_notes,
+                    &mut measure_attrs,
+                    &mut bar_rest_count,
+                );
                 let raw_actual = if preserve_errata
                     && schema_full
                     && measure_non_barrest_max > 1e-6
@@ -2451,6 +2933,7 @@ fn decode_inner(
             measure_bar_rest_indices.clear();
             cur_measure_multirest = None;
             cur_measure_has_any_event = false;
+            cur_measure_has_non_rest_note = false;
             cur_measure_has_mrep = false;
             partial_bar_measure = false;
             prev_split_repeat = None;
@@ -2582,6 +3065,7 @@ fn decode_inner(
                     cur_staff_has_non_barrest = false;
                     measure_bar_rest_indices.clear();
                     cur_measure_has_any_event = false;
+                    cur_measure_has_non_rest_note = false;
                     cur_measure_has_mrep = false;
                     partial_bar_measure = false;
                     voices.clear();
@@ -2612,6 +3096,20 @@ fn decode_inner(
             if cur_staff_has_non_barrest {
                 measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
             }
+            promote_bar0_solo_rest_to_full_bar(
+                measure,
+                cur_measure_has_non_rest_note,
+                cur_measure_has_any_event,
+                cur_measure_has_mrep,
+                barlen,
+                cur_max,
+                &mut measure_max_dur,
+                &mut measure_non_barrest_max,
+                &mut cur_staff_has_non_barrest,
+                &mut tagged_notes,
+                &mut measure_attrs,
+                &mut bar_rest_count,
+            );
             let raw_actual = if preserve_errata
                 && schema_full
                 && measure_non_barrest_max > 1e-6
@@ -2628,11 +3126,13 @@ fn decode_inner(
                 measure_max_dur.max(cur_max)
             };
             let actual = crate::snap_actual_beats(raw_actual);
+            let bar_had_non_rest_note = cur_measure_has_non_rest_note;
             measure_max_dur = 0.0;
             measure_non_barrest_max = 0.0;
             cur_staff_has_non_barrest = false;
             measure_bar_rest_indices.clear();
             cur_measure_has_any_event = false;
+            cur_measure_has_non_rest_note = false;
             cur_measure_has_mrep = false;
             let explicit_pickup = measure_attrs
                 .iter()
@@ -2643,6 +3143,7 @@ fn decode_inner(
             let implicit_pickup = lenient
                 && !explicit_pickup
                 && measure == 0
+                && bar_had_non_rest_note
                 && actual > 1e-6
                 && actual <= barlen * 0.75 + 1e-6
                 && toks[i + 1..].iter().any(|&tk| {
@@ -3609,18 +4110,6 @@ fn decode_inner(
             && cur_staff_idx == 0
             && voices.iter().all(|&v| v <= 1e-6)
         {
-            struct SysHeaderGroup<'a> {
-                clef_tok: &'a str,
-                key_tok: Option<&'a str>,
-                time_tok: Option<&'a str>,
-                time_tok2: Option<&'a str>,
-                tr_tok: Option<(i32, i32)>,
-                part_name: Option<String>,
-                part_idx: Option<u32>,
-                group_symbol: Option<String>,
-                staff_lines: Option<u32>,
-                staff_tuning: Option<String>,
-            }
             let mut scan = i;
             let mut parsed_groups: Vec<SysHeaderGroup<'_>> = Vec::new();
             let mut cur_grp_part_name: Option<String> = None;
@@ -3759,9 +4248,14 @@ fn decode_inner(
                 // when explicit `<part_name>`s are present; for unnamed multi-staff cutaway
                 // headers, preserve raw slot order so the downstream rest-skippable DP
                 // (`align_cutaway_staves`) aligns both headers and notes cleanly.
+                let parsed_groups_has_multistaff_part = parsed_groups.windows(2).any(|w| {
+                    w[0].part_idx.is_some() && w[0].part_idx == w[1].part_idx
+                });
                 let has_named_cutaway = parsed_groups.len() < n_staves
+                    && parsed_groups.len() < leading_clefs.len()
                     && !leading_clefs.is_empty()
-                    && parsed_groups.iter().any(|g| g.part_name.is_some());
+                    && (parsed_groups.iter().any(|g| g.part_name.is_some())
+                        || parsed_groups_has_multistaff_part);
                 let is_expanding_cutaway = parsed_groups.len() > n_staves
                     && (parsed_groups.iter().any(|g| g.part_name.is_some())
                         || parsed_groups.iter().any(|g| g.part_idx.is_some())
@@ -3835,7 +4329,7 @@ fn decode_inner(
                                             && parsed_groups[t]
                                                 .part_name
                                                 .as_deref()
-                                                .is_some_and(|np| np.eq_ignore_ascii_case(op))
+                                                .is_some_and(|np| part_names_match(np, op))
                                     })
                                 })
                                 .or_else(|| {
@@ -3845,7 +4339,7 @@ fn decode_inner(
                                                 && parsed_groups[t]
                                                     .part_name
                                                     .as_deref()
-                                                    .is_some_and(|np| np.eq_ignore_ascii_case(op))
+                                                    .is_some_and(|np| part_names_match(np, op))
                                         })
                                     })
                                 })
@@ -4119,66 +4613,21 @@ fn decode_inner(
                     sys_staff_map = None;
                     (0..new_len).collect()
                 } else if has_named_cutaway {
-                    let mut used = vec![false; leading_clefs.len()];
-                    let mut mapped = Vec::with_capacity(parsed_groups.len());
-                    let mut min_slot = 0usize;
-                    let n_groups = parsed_groups.len();
-                    for (grp_idx, grp) in parsed_groups.iter().enumerate() {
-                        let parsed_clef = parse_clef_token(grp.clef_tok).ok();
-                        let parsed_key = grp
-                            .key_tok
-                            .and_then(|k| k.strip_prefix("key"))
-                            .and_then(|r| r.parse::<i32>().ok());
-                        let remaining = n_groups.saturating_sub(grp_idx + 1);
-                        let max_slot = leading_clefs.len().saturating_sub(remaining + 1);
-                        let search_lo = min_slot.min(max_slot);
-                        let chosen = grp
-                            .part_name
-                            .as_deref()
-                            .and_then(|pn| {
-                                (search_lo..=max_slot).find(|&s| {
-                                    !used[s]
-                                        && parsed_clef == Some(leading_clefs[s])
-                                        && leading_part_names
-                                            .get(s)
-                                            .and_then(|x| x.as_deref())
-                                            .is_some_and(|lp| lp.eq_ignore_ascii_case(pn))
-                                })
-                            })
-                            .or_else(|| {
-                                grp.part_name.as_deref().and_then(|pn| {
-                                    (search_lo..=max_slot).find(|&s| {
-                                        !used[s]
-                                            && leading_part_names
-                                                .get(s)
-                                                .and_then(|x| x.as_deref())
-                                                .is_some_and(|lp| lp.eq_ignore_ascii_case(pn))
-                                    })
-                                })
-                            })
-                            .or_else(|| {
-                                (search_lo..=max_slot).find(|&s| {
-                                    !used[s]
-                                        && parsed_clef == Some(leading_clefs[s])
-                                        && (parsed_key.is_none()
-                                            || leading_keys.get(s).copied().flatten() == parsed_key)
-                                        && (grp.tr_tok.is_none()
-                                            || active_transposes.get(s).copied().flatten()
-                                                == grp.tr_tok)
-                                })
-                            })
-                            .or_else(|| {
-                                (search_lo..=max_slot)
-                                    .find(|&s| !used[s] && parsed_clef == Some(leading_clefs[s]))
-                            })
-                            .or_else(|| (search_lo..=max_slot).find(|&s| !used[s]))
-                            .unwrap_or(mapped.len());
-                        if chosen < used.len() {
-                            used[chosen] = true;
+                    let mut active_before = vec![false; leading_clefs.len()];
+                    for (m, st_idx, _, n) in &tagged_notes {
+                        if *m < measure && !n.rest && *st_idx < active_before.len() {
+                            active_before[*st_idx] = true;
                         }
-                        min_slot = chosen + 1;
-                        mapped.push(chosen);
                     }
+                    let mapped = align_named_cutaway_blocks(
+                        &parsed_groups,
+                        &leading_clefs,
+                        &leading_keys,
+                        &active_transposes,
+                        &leading_part_names,
+                        &leading_part_ext,
+                        &active_before,
+                    );
                     sys_staff_map = Some(mapped.clone());
                     sys_mapped_measures.insert(measure);
                     mapped
@@ -5320,6 +5769,9 @@ fn decode_inner(
         }
         cur_staff_has_non_barrest = true;
         cur_measure_has_any_event = true;
+        if pitched {
+            cur_measure_has_non_rest_note = true;
+        }
         if sys_staff_map.is_some() {
             sys_mapped_measures.insert(measure);
         }
@@ -5572,6 +6024,20 @@ fn decode_inner(
         if cur_staff_has_non_barrest {
             measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
         }
+        promote_bar0_solo_rest_to_full_bar(
+            measure,
+            cur_measure_has_non_rest_note,
+            cur_measure_has_any_event,
+            cur_measure_has_mrep,
+            barlen,
+            cur_max,
+            &mut measure_max_dur,
+            &mut measure_non_barrest_max,
+            &mut cur_staff_has_non_barrest,
+            &mut tagged_notes,
+            &mut measure_attrs,
+            &mut bar_rest_count,
+        );
         let raw_actual = if preserve_errata
             && schema_full
             && measure_non_barrest_max > 1e-6
@@ -11151,5 +11617,185 @@ mod tests {
         assert_eq!(notes[9].pitch.as_deref(), Some("E5"));
         assert!(approx(notes[9].onset, 4.0) && approx(notes[9].dur, 1.5));
         assert_eq!(notes[9].full.as_deref().and_then(|f| f.stem.as_deref()), Some("up"));
+    }
+
+    #[test]
+    fn shrinking_7_to_3_cutaway_keeps_multistaff_piano_atomic_with_aliases_and_active_vocal() {
+        use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
+
+        // Regression (leipzig-aloha-oe 7->3 cutaway):
+        // System 0: SATB (4x1st, all bar-rest) + Solo (1st, active) + Piano (2st [G2, F4], active).
+        // System 1: drops SATB and emits [Vocal (1st, G2), Pno. (2st, [G2, F4])].
+        // Must normalize `Pno.` <-> `Piano`, keep Piano atomic on P6 ([5, 6]) instead of
+        // splitting across Alto + Bass ([1, 3]), and route Vocal to active Solo (4).
+        let stream = "<schema:full> <group> bracket \
+            <part> <part_name> Soprano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Alto </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Tenor </text_span> <staff-def> clef-G-2-8vb key+1 time-4-4 \
+            <part> <part_name> Bass </text_span> <staff-def> clef-F-4 key+1 time-4-4 \
+            <part> <part_name> Solo </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 bar-rest <staff> voice-1 bar-rest <staff> voice-1 bar-rest \
+            <staff> voice-1 bar-rest <staff> voice-1 whole A 4 \
+            <staff> voice-1 whole G 4 <staff> voice-1 whole G 2 bar \
+            <sys> \
+            <part> <part_name> Vocal </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Pno. </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 whole B 4 <staff> voice-1 whole D 4 <staff> voice-1 whole C 2 bar";
+
+        let (dec, _) =
+            super::decode_bekern_unmerged_lenient(stream).expect("decode 7->3 cutaway");
+        assert_eq!(dec.parts.len(), 7);
+        for s in 0..4 {
+            assert_eq!(
+                dec.parts[s].notes.iter().filter(|n| !n.rest).count(),
+                0,
+                "SATB staff {s} must remain rest-only (no Piano split into Alto/Bass)"
+            );
+        }
+        let solo_pitches: Vec<&str> = dec.parts[4]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(solo_pitches, vec!["A4", "B4"], "Vocal must route to active Solo (4)");
+
+        let prh_pitches: Vec<&str> = dec.parts[5]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(prh_pitches, vec!["G4", "D4"], "Pno. RH must route to Piano RH (5)");
+
+        let plh_pitches: Vec<&str> = dec.parts[6]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(plh_pitches, vec!["G2", "C2"], "Pno. LH must route to Piano LH (6)");
+
+        let (score, _) = parse_score(&dec).expect("parse 7->3 cutaway");
+        let xml = to_musicxml(&score, &mut Default::default());
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+
+        // Also verify mislabeled choir name (`Soprano` on Sys 1 while Soprano was tacet all-bar-rest
+        // and `Solo` was active) routes to active Solo (4), and `Pno` (no dot) + `Solo Voice`
+        // + string aliases (`Vln.`, `Vla.`, `Vc.`, `Sop.`) normalize cleanly.
+        let mislabeled = stream.replacen("<part_name> Vocal ", "<part_name> Soprano ", 1)
+            .replacen("<part_name> Pno. ", "<part_name> Pno ", 1);
+        let (dec_m, _) =
+            super::decode_bekern_unmerged_lenient(&mislabeled).expect("decode mislabeled cutaway");
+        for s in 0..4 {
+            assert_eq!(dec_m.parts[s].notes.iter().filter(|n| !n.rest).count(), 0);
+        }
+        assert_eq!(
+            dec_m.parts[4]
+                .notes
+                .iter()
+                .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+                .collect::<Vec<_>>(),
+            vec!["A4", "B4"]
+        );
+        assert_eq!(
+            dec_m.parts[5]
+                .notes
+                .iter()
+                .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+                .collect::<Vec<_>>(),
+            vec!["G4", "D4"]
+        );
+        assert_eq!(
+            dec_m.parts[6]
+                .notes
+                .iter()
+                .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+                .collect::<Vec<_>>(),
+            vec!["G2", "C2"]
+        );
+        assert!(super::part_names_match("Vln.", "Violin"));
+        assert!(super::part_names_match("Vla.", "Viola"));
+        assert!(super::part_names_match("Vc.", "Violoncello"));
+        assert!(super::part_names_match("Solo", "Solo Voice"));
+        assert!(super::part_names_match("Sop.", "Soprano"));
+        assert!(super::part_names_match("Pno.", "Piano"));
+    }
+
+    #[test]
+    fn bar0_lone_rest_is_promoted_to_full_bar_rest_not_implicit_pickup() {
+        use crate::{parse_score, to_musicxml, validate_musicxml};
+
+        // Regression (rwp-v03-rep-tab-01):
+        // Bar 0 containing ONLY a rest (e.g. `rest half` in 4/4, 0 pitched/unpitched notes)
+        // must NEVER be marked as `implicit="yes"` pickup; it must be promoted to a full-bar
+        // measure rest (`dur = 4.0`) so downstream bars are not shifted by -1/2 bar.
+        let solo_rest = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 rest half bar \
+            voice-1 whole C 4 bar";
+        let (dec, _) =
+            super::decode_bekern_unmerged_lenient(solo_rest).expect("decode solo rest m0");
+        assert!(
+            dec.measure_attrs.iter().all(|a| !a.full.as_deref().is_some_and(|f| f.pickup)),
+            "solo-rest Bar 0 must NOT set pickup=true: {:?}",
+            dec.measure_attrs
+        );
+        assert!(
+            approx(dec.parts[0].notes[0].dur, 4.0),
+            "solo-rest Bar 0 must promote to full barlen (4.0), got {}",
+            dec.parts[0].notes[0].dur
+        );
+        assert!(
+            dec.parts[0].notes[0].full.as_deref().is_some_and(|f| f.measure_rest),
+            "solo-rest Bar 0 must mark measure_rest=true"
+        );
+        let c4 = dec.parts[0]
+            .notes
+            .iter()
+            .find(|n| n.pitch.as_deref() == Some("C4"))
+            .expect("C4 in bar 1");
+        assert!(approx(c4.onset, 4.0), "Bar 1 C4 must remain at onset 4.0, got {}", c4.onset);
+
+        let (sc, _) = parse_score(&dec).expect("parse solo-rest m0");
+        assert_eq!(sc.measure_windows()[0], (0, 1920), "m0 window must be full 4/4 bar");
+        let xml = to_musicxml(&sc, &mut Default::default());
+        assert!(
+            !xml.contains("implicit=\"yes\""),
+            "solo-rest Bar 0 must NOT emit implicit=\"yes\":\n{xml}"
+        );
+        assert!(
+            xml.contains("<measure number=\"1\">"),
+            "solo-rest Bar 0 must emit regular measure number=\"1\":\n{xml}"
+        );
+        assert!(
+            xml.contains("<rest measure=\"yes\"/>"),
+            "solo-rest Bar 0 must emit full-bar measure rest:\n{xml}"
+        );
+        assert!(validate_musicxml(&xml).is_empty());
+
+        // Also verify `preserve_errata=true` mode promotes solo-rest Bar 0 cleanly without
+        // emitting `printed_meter_mismatch` / `actual_beats`.
+        let (dec_err, _) =
+            super::decode_bekern_with_errata(solo_rest, false, true, true).expect("errata mode");
+        assert!(
+            dec_err.measure_attrs.iter().all(|a| !a.full.as_deref().is_some_and(|f| f.pickup || f.actual_beats.is_some())),
+            "errata mode must also promote solo-rest Bar 0 cleanly: {:?}",
+            dec_err.measure_attrs
+        );
+
+        // Genuine note pickup (`quarter C 4`) MUST still emit `implicit="yes"`.
+        let note_pickup = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 quarter C 4 bar \
+            voice-1 whole D 4 bar";
+        let (dec_p, _) =
+            super::decode_bekern_unmerged_lenient(note_pickup).expect("decode note pickup");
+        let (sc_p, _) = parse_score(&dec_p).expect("parse note pickup");
+        let xml_p = to_musicxml(&sc_p, &mut Default::default());
+        assert!(
+            xml_p.contains("<measure number=\"0\" implicit=\"yes\">"),
+            "genuine note pickup must still emit implicit=\"yes\":\n{xml_p}"
+        );
+        assert!(validate_musicxml(&xml_p).is_empty());
     }
 }
