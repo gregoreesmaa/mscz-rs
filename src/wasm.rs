@@ -111,6 +111,7 @@ fn is_text_span_start(tok: &str) -> bool {
 
 fn is_text_span_stop(tok: &str) -> bool {
     tok == "<sys>"
+        || tok == "<page>"
         || tok == "<eos>"
         || tok == "<staff>"
         || tok == "<group>"
@@ -121,11 +122,11 @@ fn is_text_span_stop(tok: &str) -> bool {
 }
 
 /// Stitch a UniOMR full-page `bekern+` token stream (which may contain `<sys>`
-/// system separators and `<bos>`/`<eos>`/`<pad>` special tokens) into a single
+/// / `<page>` separators and `<bos>`/`<eos>`/`<pad>` special tokens) into a single
 /// clean `bekern+` stream suitable for [`decode::decode_bekern_unmerged`].
 ///
 /// - Drops `<bos>`, `<eos>`, `<pad>`.
-/// - Splits on `<sys>` into per-system chunks.
+/// - Splits on `<sys>` and `<page>` into per-system chunks, preserving `<page>` boundaries.
 /// - Deduplicates unchanged leading courtesy headers (`clef-*`, per-staff `key*`,
 ///   `time-*`, `<transpose>`) and structural headers (`<group>`, `<part>`,
 ///   `<part_name> ... </text_span>`, `<staff-def>`) on subsequent systems while
@@ -171,19 +172,23 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
         }
     }
 
-    let mut systems: Vec<Vec<&str>> = Vec::new();
+    let mut systems: Vec<(bool, Vec<&str>)> = Vec::new();
     let mut cur: Vec<&str> = Vec::new();
+    let mut cur_is_page = false;
     for &tok in &all_toks[start_idx..] {
-        if tok == "<sys>" {
+        if tok == "<sys>" || tok == "<page>" {
             if !cur.is_empty() {
-                systems.push(std::mem::take(&mut cur));
+                systems.push((cur_is_page, std::mem::take(&mut cur)));
+                cur_is_page = tok == "<page>";
+            } else if !systems.is_empty() && tok == "<page>" {
+                cur_is_page = true;
             }
         } else {
             cur.push(tok);
         }
     }
     if !cur.is_empty() {
-        systems.push(cur);
+        systems.push((cur_is_page, cur));
     }
 
     if systems.is_empty() {
@@ -191,7 +196,7 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
     }
     if systems.len() == 1 {
         let mut out = leading_prefix;
-        out.extend_from_slice(&systems[0]);
+        out.extend_from_slice(&systems[0].1);
         return out.join(" ");
     }
 
@@ -201,7 +206,7 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
     let mut active_transposes: Vec<Option<(&str, &str)>> = Vec::new();
     let mut active_time: Vec<&str> = Vec::new();
 
-    for (sys_idx, sys) in systems.iter().enumerate() {
+    for (sys_idx, (is_page, sys)) in systems.iter().enumerate() {
         let mut idx = 0usize;
         if sys_idx == 0 {
             while idx < sys.len() && is_header_start(sys[idx]) {
@@ -312,7 +317,7 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
             if last_non_l3_token(&out).is_some_and(|t| !is_bar_token(t)) {
                 out.push("bar");
             }
-            out.push("<sys>");
+            out.push(if *is_page { "<page>" } else { "<sys>" });
             // Strip unchanged courtesy headers at the start of system 2+,
             // supporting multi-staff clef/key/transpose sequences, cutaway
             // reduced/expanded systems, and `bekern-full` structural headers
@@ -1047,7 +1052,7 @@ pub unsafe extern "C" fn validate_bekern_syntax(
     }
 }
 
-/// Stitch newline-separated per-page `bekern+` streams into a single `<sys>`-joined
+/// Stitch newline-separated per-page `bekern+` streams into a single `<page>`-joined
 /// multi-page `bekern+` stream with carried-over headers.
 /// Returns the output byte length on success, or `0` on error.
 ///
@@ -1194,7 +1199,7 @@ mod tests {
         };
         assert_eq!(
             stitched,
-            "clef-G-2 key-1 time-3-4 quarter F 4 half A 4 bar <sys> clef-G-2 key-1 time-3-4 quarter C 5 half F 5 bar-light-heavy"
+            "clef-G-2 key-1 time-3-4 quarter F 4 half A 4 bar <page> clef-G-2 key-1 time-3-4 quarter C 5 half F 5 bar-light-heavy"
         );
         let mscz_bytes = compile_bekern_to_mscz(&stitched, Some("Two-Page Waltz")).unwrap();
         assert!(!has_errors(&validate_mscz(&mscz_bytes)));
@@ -1416,5 +1421,22 @@ mod tests {
             .expect("lenient compile should succeed");
         assert!(mscz.len() > 100 && &mscz[0..2] == b"PK");
         assert!(xml.contains("<step>C</step>"));
+    }
+
+    #[test]
+    fn wasm_stitch_uni_bekern_preserves_page_and_sys_boundaries() {
+        let raw = "<bos> clef-G-2 key+0 time-4-4 whole C 4 bar <sys> clef-G-2 key+0 whole D 4 bar <page> clef-G-2 key+0 time-4-4 whole E 4 bar-light-heavy <eos>";
+        let stitched = stitch_uni_bekern(raw);
+        assert_eq!(
+            stitched,
+            "clef-G-2 key+0 time-4-4 whole C 4 bar <sys> whole D 4 bar <page> whole E 4 bar-light-heavy"
+        );
+        let (mscz_bytes, xml) = compile_bekern_to_mscz_and_musicxml(raw, Some("Page Break Test"))
+            .expect("compile_bekern_to_mscz_and_musicxml");
+        let contents = crate::read_mscz(&mscz_bytes).expect("read_mscz");
+        assert!(contents.mscx.contains("<subtype>line</subtype>"));
+        assert!(contents.mscx.contains("<subtype>page</subtype>"));
+        assert!(xml.contains("<print new-system=\"yes\"/>"));
+        assert!(xml.contains("<print new-page=\"yes\"/>"));
     }
 }

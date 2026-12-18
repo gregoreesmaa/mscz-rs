@@ -150,6 +150,7 @@ fn is_text_span_start(tok: &str) -> bool {
 
 fn is_text_span_stop(tok: &str) -> bool {
     tok == "<sys>"
+        || tok == "<page>"
         || tok == "<eos>"
         || tok == "<staff>"
         || tok == "<group>"
@@ -252,7 +253,7 @@ fn count_noteheads_in_slice(toks: &[String]) -> usize {
             i += 1;
             continue;
         }
-        if is_barline_tok(t) || t == "<staff>" || t == "<sys>" {
+        if is_barline_tok(t) || t == "<staff>" || t == "<sys>" || t == "<page>" {
             in_grace = false;
         }
         i += 1;
@@ -378,7 +379,7 @@ fn header_end_of_sys(toks: &[String]) -> usize {
                 }
                 if matches!(
                     p,
-                    "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>" | "<staff>"
+                    "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>" | "<page>" | "<staff>"
                 ) || p.starts_with("clef-")
                     || is_barline_tok(p)
                 {
@@ -416,10 +417,10 @@ fn header_end_of_sys(toks: &[String]) -> usize {
 }
 
 fn try_merge_partial_bar(prev_page: &mut Vec<String>, next_page: &mut Vec<String>) -> bool {
-    // Find S_last in prev_page (after its last `<sys>`).
+    // Find S_last in prev_page (after its last `<sys>` / `<page>`).
     let prev_sys_start = prev_page
         .iter()
-        .rposition(|t| t == "<sys>")
+        .rposition(|t| t == "<sys>" || t == "<page>")
         .map(|p| p + 1)
         .unwrap_or(0);
     let s_last_slice = &prev_page[prev_sys_start..];
@@ -432,10 +433,10 @@ fn try_merge_partial_bar(prev_page: &mut Vec<String>, next_page: &mut Vec<String
     };
     let pb_pos = tail_start + pb_rel;
 
-    // Find S_1 in next_page (before its first `<sys>`).
+    // Find S_1 in next_page (before its first `<sys>` / `<page>`).
     let next_sys_end = next_page
         .iter()
-        .position(|t| t == "<sys>")
+        .position(|t| t == "<sys>" || t == "<page>")
         .unwrap_or(next_page.len());
     let s1_slice = &next_page[..next_sys_end];
     let (s1_music, s1_l3) = split_sys_music_and_l3(s1_slice);
@@ -579,6 +580,7 @@ fn try_merge_partial_bar(prev_page: &mut Vec<String>, next_page: &mut Vec<String
     } else {
         Vec::new()
     };
+    let next_sep = next_page.get(next_sys_end).cloned();
     if s1_rest.is_empty() && remaining_s1_l3.is_empty() {
         // Omit empty `S_1` and its `<sys>` separator.
         *next_page = tail_after_s1;
@@ -587,7 +589,7 @@ fn try_merge_partial_bar(prev_page: &mut Vec<String>, next_page: &mut Vec<String
         rebuilt.extend_from_slice(s1_rest);
         rebuilt.extend(remaining_s1_l3);
         if !tail_after_s1.is_empty() {
-            rebuilt.push("<sys>".to_string());
+            rebuilt.push(next_sep.unwrap_or_else(|| "<sys>".to_string()));
             rebuilt.extend(tail_after_s1);
         }
         *next_page = rebuilt;
@@ -595,14 +597,14 @@ fn try_merge_partial_bar(prev_page: &mut Vec<String>, next_page: &mut Vec<String
     true
 }
 
-/// Stitch consecutive pages of `bekern+` / `bekern-full` into a single `<sys>`-joined stream.
+/// Stitch consecutive pages of `bekern+` / `bekern-full` into a single `<page>`-joined stream.
 ///
 /// Walks `pages` in order, strips `<bos>`/`<pad>` (stopping each page at
 /// `<eos>`), tracks active per-staff `clef-*`, `key*`, `<transpose>`, and
 /// score `time-*` (including alternating dual meters with parity) across each
 /// page, skips duplicate `<score_meta>...</score_meta>` on Page 2+, merges
 /// cross-page `<partial_bar>` splits with 3-part `@i` remapping, and joins
-/// non-empty pages with `<sys>`.
+/// non-empty pages with `<page>`.
 pub fn stitch_pages_bekern(pages: &[&str]) -> String {
     let mut active_clefs: Vec<&str> = Vec::new();
     let mut active_keys: Vec<Option<&str>> = Vec::new();
@@ -994,7 +996,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
         let mut body_staff = 0usize;
         while idx < page_out.len() {
             let tok = page_out[idx];
-            if tok == "<sys>" {
+            if tok == "<sys>" || tok == "<page>" {
                 in_sys_header = true;
                 hdr_clef_pos = 0;
                 body_staff = 0;
@@ -1035,7 +1037,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                         if matches!(
                             ptk,
-                            "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>"
+                            "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>" | "<page>"
                         ) || ptk.starts_with("clef-")
                             || is_barline_tok(ptk)
                         {
@@ -1180,7 +1182,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
     let mut joined: Vec<&str> = Vec::with_capacity(total_toks);
     for (idx, p) in stitched_pages.iter().enumerate() {
         if idx > 0 {
-            joined.push("<sys>");
+            joined.push("<page>");
         }
         for tok in p {
             joined.push(tok.as_str());
@@ -5360,16 +5362,16 @@ mod tests {
             stitched,
             concat!(
                 "clef-G-2 key+1 time-3-4 quarter G 4 half A 4 bar time-6-8 quarter B 4 dot quarter C 5 dot bar ",
-                "<sys> ",
+                "<page> ",
                 "clef-G-2 key+1 time-6-8 quarter D 5 dot quarter E 5 dot bar ",
-                "<sys> ",
+                "<page> ",
                 "clef-G-2 key+1 time-2-4 quarter F 5 quarter G 5 bar-light-heavy"
             )
         );
         // Empty pages are ignored cleanly; missing clef/key/time all carry forward.
         let bare_p2 = "quarter A 4 quarter B 4 bar";
         let stitched2 = super::stitch_pages_bekern(&["   ", page1, "", bare_p2]);
-        assert!(stitched2.ends_with("<sys> clef-G-2 key+1 time-6-8 quarter A 4 quarter B 4 bar"));
+        assert!(stitched2.ends_with("<page> clef-G-2 key+1 time-6-8 quarter A 4 quarter B 4 bar"));
     }
 
     #[test]
@@ -5472,7 +5474,7 @@ mod tests {
         // and staff 1 must carry clef-G-2 (not clef-F-4).
         let p2 = "clef-G-2 clef-G-2 voice-1 whole D 5 <staff> voice-1 whole E 4 bar-light-heavy";
         let stitched = super::stitch_pages_bekern(&[p1, p2]);
-        let parts: Vec<&str> = stitched.split("<sys>").collect();
+        let parts: Vec<&str> = stitched.split("<page>").collect();
         assert_eq!(parts.len(), 2, "stitched: {stitched}");
         let p2_out = parts[1].trim();
         assert!(
@@ -5495,7 +5497,7 @@ mod tests {
         let p1 = "clef-G-2 key+0 time-4-4 voice-1 whole C 5 <dir> @0 next bar key+5 </text_span> bar";
         let p2 = "clef-G-2 voice-1 whole D 5 bar-light-heavy";
         let stitched = super::stitch_pages_bekern(&[p1, p2]);
-        let parts: Vec<&str> = stitched.split("<sys>").collect();
+        let parts: Vec<&str> = stitched.split("<page>").collect();
         assert_eq!(parts.len(), 2, "stitched: {stitched}");
         let p2_out = parts[1].trim();
         assert!(

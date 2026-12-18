@@ -582,7 +582,7 @@ fn r2_stitch_pages_bekern_full_preserves_schema_and_per_staff_headers() {
     let p1 = "<bos> <schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <staff> voice-1 whole D 4 bar <eos>";
     let p2 = "<bos> <schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole E 5 <staff> voice-1 whole F 4 bar-light-heavy <eos>";
     let stitched = mscz::bekern::stitch_pages_bekern(&[p1, p2]);
-    let parts: Vec<&str> = stitched.split(" <sys> ").collect();
+    let parts: Vec<&str> = stitched.split(" <page> ").collect();
     assert_eq!(parts.len(), 2, "stitched: {stitched}");
     assert!(
         parts[1].starts_with("<schema:full> "),
@@ -1205,7 +1205,10 @@ fn alternating_dual_meter_and_cross_page_partial_bar_at_remap() {
     let p1 = "<schema:full> clef-G-2 time-4-4 whole C 4 bar <partial_bar> half D 4 <dir> @1 p </text_span>";
     let p2 = "<schema:full> clef-G-2 <partial_bar> half E 4 bar <dir> @0 f </text_span>";
     let stitched = mscz::bekern::stitch_pages_bekern(&[p1, p2]);
-    assert!(!stitched.contains("<sys>"), "empty S1 must be omitted: {stitched}");
+    assert!(
+        !stitched.contains("<sys>") && !stitched.contains("<page>"),
+        "empty S1 must be omitted: {stitched}"
+    );
     assert!(stitched.contains("@2 f"), "hoisted @0 must remap to @(1 + 1 + 0) = @2: {stitched}");
     let dec = mscz::decode::decode_bekern(&stitched).unwrap();
     let (sc, _) = mscz::parse_score(&dec).unwrap();

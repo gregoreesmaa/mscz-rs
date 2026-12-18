@@ -285,10 +285,10 @@ fn parity_multipage_stitch_pages_bekern_preserves_multistaff_headers() {
     let page2 = "<bos> clef-G-2 key-1 clef-F-4 key-1 voice-1 half A 4 half C 5 voice-2 half C 3 half F 2 bar-light-heavy <eos>";
 
     let stitched = stitch_pages_bekern(&[page1, page2]);
-    assert!(stitched.contains("<sys>"));
+    assert!(stitched.contains("<page>"));
     // Compile through the WASM-style single-entry stitcher when wasm feature is enabled,
-    // or strip <sys> via manual check; verify both decode cleanly with 2 staves.
-    let single_stream = stitched.replace(" <sys> clef-G-2 key-1 clef-F-4 key-1 time-4-4 ", " ");
+    // or strip <page> via manual check; verify both decode cleanly with 2 staves.
+    let single_stream = stitched.replace(" <page> clef-G-2 key-1 clef-F-4 key-1 time-4-4 ", " ");
     let (dec, xml, mscx, _) = compile_and_validate(&single_stream, "Multi-Page Piano");
     assert_eq!(dec.parts.len(), 2);
     let hdrs = staff_headers(&xml).expect("staff_headers");

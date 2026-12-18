@@ -1623,9 +1623,10 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
     let active = &body[..eos_pos];
     let tail = &body[eos_pos..];
 
-    // Split active tokens into systems by `<sys>` (ignoring tokens inside `<txt>..</txt>`).
-    let mut systems: Vec<&[&'a str]> = Vec::new();
+    // Split active tokens into systems by `<sys>` / `<page>` (ignoring tokens inside `<txt>..</txt>`).
+    let mut systems: Vec<(bool, &[&'a str])> = Vec::new();
     let mut sys_start = 0usize;
+    let mut sys_is_page = false;
     let mut in_txt = false;
     for (idx, &t) in active.iter().enumerate() {
         if in_txt {
@@ -1641,12 +1642,13 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
             in_txt = true;
             continue;
         }
-        if t == "<sys>" {
-            systems.push(&active[sys_start..idx]);
+        if t == "<sys>" || t == "<page>" {
+            systems.push((sys_is_page, &active[sys_start..idx]));
             sys_start = idx + 1;
+            sys_is_page = t == "<page>";
         }
     }
-    systems.push(&active[sys_start..]);
+    systems.push((sys_is_page, &active[sys_start..]));
 
     // Helper: split one system slice into bars `(staff_chunks, trailing_barline)`.
     let split_bars = |sys: &[&'a str]| -> Vec<(Vec<Vec<&'a str>>, Option<&'a str>)> {
@@ -1692,7 +1694,7 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
     // System 0 must either stay within declared header staves OR be an exact
     // 2*K / 3*K merged stack across >= 2 bars (never touch omitted-header
     // scores with non-multiple extra staves or single-bar anomalies).
-    let sys0_bars = split_bars(systems[0]);
+    let sys0_bars = split_bars(systems[0].1);
     let sys0_max = sys0_bars.iter().map(|(st, _)| st.len()).max().unwrap_or(0);
     let sys0_layers: usize = if sys0_max == 0 {
         return None;
@@ -1723,15 +1725,15 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
     };
 
     // Check System 0 and any later system `s >= 1` for merged double/triple stacks.
-    let mut parsed_systems: Vec<(Vec<(Vec<Vec<&'a str>>, Option<&'a str>)>, usize)> =
+    let mut parsed_systems: Vec<(bool, Vec<(Vec<Vec<&'a str>>, Option<&'a str>)>, usize)> =
         Vec::with_capacity(systems.len());
     let mut any_unstacked = sys0_layers > 1;
-    parsed_systems.push((sys0_bars, sys0_layers));
+    parsed_systems.push((systems[0].0, sys0_bars, sys0_layers));
 
-    for &sys in &systems[1..] {
+    for &(is_page, sys) in &systems[1..] {
         let bars = split_bars(sys);
         if sys.iter().any(|&t| matches!(t, "<part>" | "<staff-def>" | "<part_name>")) {
-            parsed_systems.push((bars, 1));
+            parsed_systems.push((is_page, bars, 1));
             continue;
         }
         let max_st = bars.iter().map(|(st, _)| st.len()).max().unwrap_or(0);
@@ -1753,7 +1755,7 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
         if layers > 1 {
             any_unstacked = true;
         }
-        parsed_systems.push((bars, layers));
+        parsed_systems.push((is_page, bars, layers));
     }
 
     if !any_unstacked {
@@ -1773,9 +1775,9 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
         }
     };
 
-    for (sys_idx, (bars, layers)) in parsed_systems.into_iter().enumerate() {
+    for (sys_idx, (is_page, bars, layers)) in parsed_systems.into_iter().enumerate() {
         if sys_idx > 0 {
-            out.push("<sys>");
+            out.push(if is_page { "<page>" } else { "<sys>" });
         }
         if layers <= 1 {
             for (staves, bl) in bars {
@@ -2286,6 +2288,7 @@ fn decode_inner(
                     || matches!(
                         tk,
                         "<sys>"
+                            | "<page>"
                             | "<eos>"
                             | "<part>"
                             | "<staff-def>"
@@ -2483,6 +2486,7 @@ fn decode_inner(
                         | "unpitched"
                         | "<staff>"
                         | "<sys>"
+                        | "<page>"
                         | "<eos>"
                         | "<pickup>"
                         | "<multirest>"
@@ -2508,6 +2512,7 @@ fn decode_inner(
                                 | "unpitched"
                                 | "<staff>"
                                 | "<sys>"
+                                | "<page>"
                                 | "<eos>"
                                 | "<pickup>"
                                 | "<multirest>"
@@ -2590,6 +2595,7 @@ fn decode_inner(
     let mut max_staff_idx: usize = 0;
     let mut measure_staff_counts: Vec<usize> = vec![1];
     let mut sys_break_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut page_break_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
     if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
         if let Some((sign, line, oct)) = leading_clef_oct {
             let a = attr_for(&mut measure_attrs, 1);
@@ -2749,6 +2755,7 @@ fn decode_inner(
                     || t == "<staff>"
                     || t == "<brest>"
                     || t == "<sys>"
+                    || t == "<page>"
                     || t == "<eos>"
                 {
                     in_txt = false;
@@ -2778,13 +2785,13 @@ fn decode_inner(
                 }
             }
         }
-        if t == "<sys>" {
+        if t == "<sys>" || t == "<page>" {
             if grace_pending {
                 if lenient {
                     grace_pending = false;
                     warnings.skipped_tokens += 1;
                 } else {
-                    return Err(format!("dangling grace marker before <sys> in measure {measure}"));
+                    return Err(format!("dangling grace marker before {t} in measure {measure}"));
                 }
             }
             grace_slash_pending = false;
@@ -2939,6 +2946,9 @@ fn decode_inner(
             prev_split_repeat = None;
             sys_staff_map = None;
             sys_break_measures.insert(measure);
+            if t == "<page>" {
+                page_break_measures.insert(measure);
+            }
             cur_staff_idx = 0;
             voices.clear();
             voices.push(0.0);
@@ -3433,6 +3443,7 @@ fn decode_inner(
             if let Some(&next_tok) = toks.get(i) {
                 let is_boundary_or_meta = next_tok == "<staff>"
                     || next_tok == "<sys>"
+                    || next_tok == "<page>"
                     || next_tok == "<eos>"
                     || next_tok == "</txt>"
                     || next_tok == "bar"
@@ -3804,6 +3815,7 @@ fn decode_inner(
                     break;
                 }
                 if tk == "<sys>"
+                    || tk == "<page>"
                     || tk == "<eos>"
                     || tk == "<sys_lyr>"
                     || tk == "<sys_lyr"
@@ -3882,6 +3894,7 @@ fn decode_inner(
                     break;
                 }
                 if tk == "<sys>"
+                    || tk == "<page>"
                     || tk == "<eos>"
                     || tk == "<sys_lyr>"
                     || tk == "<sys_lyr"
@@ -4016,6 +4029,7 @@ fn decode_inner(
                     break;
                 }
                 if tk == "<sys>"
+                    || tk == "<page>"
                     || tk == "<eos>"
                     || tk == "<sys_lyr>"
                     || tk == "<sys_lyr"
@@ -4141,7 +4155,7 @@ fn decode_inner(
                             }
                             if matches!(
                                 ptk,
-                                "<sys>" | "<eos>" | "<group>" | "<part>" | "<staff-def>"
+                                "<sys>" | "<page>" | "<eos>" | "<group>" | "<part>" | "<staff-def>"
                             ) {
                                 g -= 1;
                                 break;
@@ -6115,6 +6129,13 @@ fn decode_inner(
         for &m in &sys_break_measures {
             if m > 0 {
                 attr_for(&mut measure_attrs, m + 1).new_system = true;
+            }
+        }
+        for &m in &page_break_measures {
+            if m > 0 {
+                let a = attr_for(&mut measure_attrs, m + 1);
+                a.new_page = true;
+                a.new_system = true;
             }
         }
     }
@@ -11797,5 +11818,80 @@ mod tests {
             "genuine note pickup must still emit implicit=\"yes\":\n{xml_p}"
         );
         assert!(validate_musicxml(&xml_p).is_empty());
+    }
+
+    #[test]
+    fn page_break_preserves_mscx_layoutbreak_and_musicxml_print_new_page_while_sys_stays_line() {
+        // 2-page score with an intra-page `<sys>` break on page 1 and a `<page>` break to page 2.
+        let p1 = "<bos> clef-G-2 key+0 time-4-4 whole C 4 bar <sys> whole D 4 bar <eos>";
+        let p2 = "<bos> clef-G-2 key+0 whole E 4 bar-light-heavy <eos>";
+        let stitched = crate::bekern::stitch_pages_bekern(&[p1, p2]);
+        assert!(
+            stitched.contains(" <page> "),
+            "stitch_pages_bekern must join pages with <page>: {stitched}"
+        );
+
+        let decoded = super::decode_bekern_unmerged(&stitched).expect("decode 2-page <page> stream");
+        assert!(
+            decoded.measure_attrs.iter().any(|a| a.measure == 2 && a.new_system && !a.new_page),
+            "measure 2 (<sys>) must have new_system=true, new_page=false: {:?}",
+            decoded.measure_attrs
+        );
+        assert!(
+            decoded.measure_attrs.iter().any(|a| a.measure == 3 && a.new_page && a.new_system),
+            "measure 3 (<page>) must have new_page=true and new_system=true: {:?}",
+            decoded.measure_attrs
+        );
+
+        let (score, mut losses) = crate::parse_score(&decoded).expect("parse 2-page score");
+        let mscx = crate::to_mscx(&score, &mut losses);
+        assert!(
+            mscx.contains("<LayoutBreak>\n          <subtype>line</subtype>\n          </LayoutBreak>"),
+            "expected <LayoutBreak><subtype>line</subtype></LayoutBreak> for <sys>:\n{mscx}"
+        );
+        assert!(
+            mscx.contains("<LayoutBreak>\n          <subtype>page</subtype>\n          </LayoutBreak>"),
+            "expected <LayoutBreak><subtype>page</subtype></LayoutBreak> for <page>:\n{mscx}"
+        );
+        assert_eq!(mscx.matches("<subtype>line</subtype>").count(), 1);
+        assert_eq!(mscx.matches("<subtype>page</subtype>").count(), 1);
+
+        let xml = crate::to_musicxml(&score, &mut losses);
+        assert!(
+            xml.contains("<measure number=\"2\">\n      <print new-system=\"yes\"/>"),
+            "expected <print new-system=\"yes\"/> at measure 2:\n{xml}"
+        );
+        assert!(
+            xml.contains("<measure number=\"3\">\n      <print new-page=\"yes\"/>"),
+            "expected <print new-page=\"yes\"/> at measure 3:\n{xml}"
+        );
+        assert_eq!(xml.matches("<print new-system=\"yes\"/>").count(), 1);
+        assert_eq!(xml.matches("<print new-page=\"yes\"/>").count(), 1);
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml)));
+    }
+
+    #[test]
+    fn multirest_emits_create_multi_measure_rests_in_score_style_mss() {
+        let with_mr = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 4 bar <multirest> multirest-8 bar voice-1 whole D 4 bar-light-heavy";
+        let dec = super::decode_bekern_unmerged(with_mr).expect("decode multirest-8");
+        let (sc, mut losses) = crate::parse_score(&dec).expect("parse multirest-8");
+        let mscz_bytes = crate::pack_mscz_bytes(&sc, &mut losses).expect("pack multirest-8");
+        let contents = crate::read_mscz(&mscz_bytes).expect("read_mscz");
+        let style = contents.style_mss.expect("missing score_style.mss");
+        assert!(
+            style.contains("<createMultiMeasureRests>1</createMultiMeasureRests>"),
+            "expected <createMultiMeasureRests>1</createMultiMeasureRests> in score_style.mss:\n{style}"
+        );
+
+        let without_mr = "clef-G-2 key+0 time-4-4 whole C 4 bar whole D 4 bar-light-heavy";
+        let dec_plain = super::decode_bekern_unmerged(without_mr).expect("decode plain");
+        let (sc_plain, mut losses_plain) = crate::parse_score(&dec_plain).expect("parse plain");
+        let plain_bytes = crate::pack_mscz_bytes(&sc_plain, &mut losses_plain).expect("pack plain");
+        let plain_style = crate::read_mscz(&plain_bytes).unwrap().style_mss.unwrap();
+        assert!(
+            !plain_style.contains("<createMultiMeasureRests>"),
+            "score without multirests should not enable createMultiMeasureRests:\n{plain_style}"
+        );
     }
 }

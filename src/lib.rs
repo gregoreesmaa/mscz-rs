@@ -450,6 +450,10 @@ pub struct MeasureAttr {
     /// emitted as `<print new-system="yes"/>` at the top of `<measure>`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub new_system: bool,
+    /// True when this measure starts a new engraved page (`<page>` in bekern),
+    /// emitted as `<print new-page="yes"/>` in MusicXML and `<LayoutBreak><subtype>page</subtype></LayoutBreak>` in `.mscx`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_page: bool,
 }
 
 impl MeasureAttr {
@@ -3764,11 +3768,16 @@ pub fn to_musicxml_version(
             } else {
                 let _ = writeln!(out, "    <measure number=\"{}\">", m + 1);
             }
-            if m > 0
-                && (s_attrs.is_some_and(|a| a.new_system)
-                    || p_attrs.is_some_and(|a| a.new_system))
-            {
-                out.push_str("      <print new-system=\"yes\"/>\n");
+            if m > 0 {
+                let is_new_page =
+                    s_attrs.is_some_and(|a| a.new_page) || p_attrs.is_some_and(|a| a.new_page);
+                let is_new_sys =
+                    s_attrs.is_some_and(|a| a.new_system) || p_attrs.is_some_and(|a| a.new_system);
+                if is_new_page {
+                    out.push_str("      <print new-page=\"yes\"/>\n");
+                } else if is_new_sys {
+                    out.push_str("      <print new-system=\"yes\"/>\n");
+                }
             }
             if m == 0 {
                 let (clef_s, clef_l, clef_oct) = if let Some(s) = part.clef_sign {
@@ -4166,12 +4175,18 @@ pub fn to_musicxml_version(
             } else {
                 let _ = writeln!(out, "    <measure number=\"{}\">", m + 1);
             }
-            if m > 0
-                && (s_attrs.is_some_and(|a| a.new_system)
+            if m > 0 {
+                let is_new_page = s_attrs.is_some_and(|a| a.new_page)
+                    || p1_attrs.is_some_and(|a| a.new_page)
+                    || p2_attrs.is_some_and(|a| a.new_page);
+                let is_new_sys = s_attrs.is_some_and(|a| a.new_system)
                     || p1_attrs.is_some_and(|a| a.new_system)
-                    || p2_attrs.is_some_and(|a| a.new_system))
-            {
-                out.push_str("      <print new-system=\"yes\"/>\n");
+                    || p2_attrs.is_some_and(|a| a.new_system);
+                if is_new_page {
+                    out.push_str("      <print new-page=\"yes\"/>\n");
+                } else if is_new_sys {
+                    out.push_str("      <print new-system=\"yes\"/>\n");
+                }
             }
             if m == 0 {
                 let key = p1_attrs
@@ -4650,13 +4665,20 @@ pub fn to_musicxml_version(
                 } else {
                     let _ = writeln!(out, "    <measure number=\"{m1}\">");
                 }
-                if m > 0
-                    && (s_attrs.is_some_and(|a| a.new_system)
+                if m > 0 {
+                    let is_new_page = s_attrs.is_some_and(|a| a.new_page)
                         || group_parts
                             .iter()
-                            .any(|sp| part_measure_attr(sp, m1).is_some_and(|a| a.new_system)))
-                {
-                    out.push_str("      <print new-system=\"yes\"/>\n");
+                            .any(|sp| part_measure_attr(sp, m1).is_some_and(|a| a.new_page));
+                    let is_new_sys = s_attrs.is_some_and(|a| a.new_system)
+                        || group_parts
+                            .iter()
+                            .any(|sp| part_measure_attr(sp, m1).is_some_and(|a| a.new_system));
+                    if is_new_page {
+                        out.push_str("      <print new-page=\"yes\"/>\n");
+                    } else if is_new_sys {
+                        out.push_str("      <print new-system=\"yes\"/>\n");
+                    }
                 }
                 if m == 0 {
                     out.push_str("      <attributes>\n");
@@ -6652,9 +6674,12 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 out.push_str("          </voice>\n");
             }
             if i == 0 {
-                let next_new_sys = measure_attr(score, (m + 2) as u32)
-                    .is_some_and(|a| a.new_system);
-                if next_new_sys {
+                let next_attr = measure_attr(score, (m + 2) as u32);
+                let next_new_page = next_attr.is_some_and(|a| a.new_page);
+                let next_new_sys = next_attr.is_some_and(|a| a.new_system);
+                if next_new_page {
+                    out.push_str("        <LayoutBreak>\n          <subtype>page</subtype>\n          </LayoutBreak>\n");
+                } else if next_new_sys {
                     out.push_str("        <LayoutBreak>\n          <subtype>line</subtype>\n          </LayoutBreak>\n");
                 }
             }
@@ -6816,8 +6841,12 @@ fn check_mscx_structure(xml: &str) -> Result<(usize, usize), String> {
     Ok((part_count, top_staff_count))
 }
 
-fn score_style_mss() -> &'static str {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.20\">\n  <Style>\n    <Spatium>1.74978</Spatium>\n  </Style>\n</museScore>\n"
+fn score_style_mss(has_multirest: bool) -> &'static str {
+    if has_multirest {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.20\">\n  <Style>\n    <createMultiMeasureRests>1</createMultiMeasureRests>\n    <Spatium>1.74978</Spatium>\n  </Style>\n</museScore>\n"
+    } else {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.20\">\n  <Style>\n    <Spatium>1.74978</Spatium>\n  </Style>\n</museScore>\n"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6917,8 +6946,11 @@ pub fn ser_for_inputs(
     Ok((report, ref_syms, hyp_syms))
 }
 
-/// Pack rendered `.mscx` into `.mscz` bytes using an explicit title stem.
-pub fn pack_mscz_for_title(title: &str, mscx: &str) -> Result<Vec<u8>, String> {
+fn pack_mscz_with_style(
+    title: &str,
+    mscx: &str,
+    has_multirest: bool,
+) -> Result<Vec<u8>, String> {
     let stem = score_stem(title);
     let mscx_name = format!("{stem}.mscx");
     let mut buf = Cursor::new(Vec::with_capacity(mscx.len() / 4 + 512));
@@ -6939,17 +6971,27 @@ pub fn pack_mscz_for_title(title: &str, mscx: &str) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("zip score: {e}"))?;
         zip.start_file("score_style.mss", stored)
             .map_err(|e| format!("zip score_style.mss: {e}"))?;
-        zip.write_all(score_style_mss().as_bytes())
+        zip.write_all(score_style_mss(has_multirest).as_bytes())
             .map_err(|e| format!("zip score_style.mss: {e}"))?;
         zip.finish().map_err(|e| format!("zip finish: {e}"))?;
     }
     Ok(buf.into_inner())
 }
 
+/// Pack rendered `.mscx` into `.mscz` bytes using an explicit title stem.
+pub fn pack_mscz_for_title(title: &str, mscx: &str) -> Result<Vec<u8>, String> {
+    pack_mscz_with_style(title, mscx, false)
+}
+
 /// Pack rendered `.mscx` into `.mscz` bytes (deflated zip with
 /// `META-INF/container.xml`, `<stem>.mscx`, and `score_style.mss`).
 pub fn pack_mscz(score: &Score, mscx: &str) -> Result<Vec<u8>, String> {
-    pack_mscz_for_title(&score.title, mscx)
+    let has_multirest = score
+        .measure_attrs
+        .iter()
+        .chain(score.parts.iter().flat_map(|p| p.measure_attrs.iter()))
+        .any(|a| a.full.as_deref().and_then(|f| f.multirest).is_some());
+    pack_mscz_with_style(&score.title, mscx, has_multirest)
 }
 
 /// Render a [`Score`] to `.mscx` and pack it directly into `.mscz` bytes in
