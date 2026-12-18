@@ -2585,6 +2585,8 @@ fn decode_inner(
         .iter()
         .map(|e| e.as_deref().and_then(|ext| ext.transpose))
         .collect();
+    let mut active_time: Option<TimeSig> = Some(time);
+    let mut active_key: i32 = key_fifths;
     let mut bar_rest_count: usize = 0;
     let stream_has_explicit_staff = toks[i..]
         .iter()
@@ -2929,6 +2931,7 @@ fn decode_inner(
                     let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
                     barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
                     attr_for(&mut measure_attrs, measure + 1).time = Some(next_ts);
+                    active_time = Some(next_ts);
                 }
                 measure_bar_starts.push(bar_start);
                 measure_barlens.push(barlen);
@@ -3048,6 +3051,7 @@ fn decode_inner(
                                 let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
                                 barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
                                 attr_for(&mut measure_attrs, m_cur + 2).time = Some(next_ts);
+                                active_time = Some(next_ts);
                             }
                             measure_bar_starts.push(bar_start);
                             measure_barlens.push(barlen);
@@ -3065,6 +3069,7 @@ fn decode_inner(
                         let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
                         barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
                         attr_for(&mut measure_attrs, measure + 1).time = Some(next_ts);
+                        active_time = Some(next_ts);
                     }
                     measure_bar_starts.push(bar_start);
                     measure_barlens.push(barlen);
@@ -3238,6 +3243,7 @@ fn decode_inner(
                 let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
                 barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
                 attr_for(&mut measure_attrs, measure + 1).time = Some(next_ts);
+                active_time = Some(next_ts);
             }
             measure_bar_starts.push(bar_start);
             measure_barlens.push(barlen);
@@ -4733,8 +4739,9 @@ fn decode_inner(
                         for (st, fk) in run_keys {
                             seg_keys.push((measure, Some(st), st, fk));
                         }
-                    } else {
+                    } else if active_key != first_k {
                         attr_for(&mut measure_attrs, measure + 1).key_fifths = Some(first_k);
+                        active_key = first_k;
                     }
                 }
                 if let Some(ts) = run_time {
@@ -4744,7 +4751,10 @@ fn decode_inner(
                     } else {
                         alt_time_pair = None;
                     }
-                    attr_for(&mut measure_attrs, measure + 1).time = Some(ts);
+                    if active_time.as_ref() != Some(&ts) {
+                        attr_for(&mut measure_attrs, measure + 1).time = Some(ts);
+                        active_time = Some(ts);
+                    }
                     barlen = ts.beats as f64 * 4.0 / ts.beat_type.max(1) as f64;
                     if let Some(bl) = measure_barlens.get_mut(measure as usize) {
                         *bl = barlen;
@@ -4913,6 +4923,7 @@ fn decode_inner(
                     *slot = Some(fifths);
                     if leading_keys.len() == 1 {
                         key_fifths = fifths;
+                        active_key = fifths;
                     } else if !seen_part_tok
                         && leading_keys[..leading_keys.len() - 1]
                             .iter()
@@ -4924,9 +4935,11 @@ fn decode_inner(
                             }
                         }
                         key_fifths = fifths;
+                        active_key = fifths;
                     }
                 } else {
                     key_fifths = fifths;
+                    active_key = fifths;
                 }
             } else if onset_beats > 1e-6 {
                 let te = TimedEvent {
@@ -4950,8 +4963,9 @@ fn decode_inner(
                     || (stream_has_explicit_staff && cur_staff_idx > 0 && measure == 0)
                 {
                     seg_keys.push((measure, explicit_st, target_seg, fifths));
-                } else {
+                } else if active_key != fifths {
                     attr_for(&mut measure_attrs, measure + 1).key_fifths = Some(fifths);
+                    active_key = fifths;
                 }
             }
             i += 1;
@@ -4974,6 +4988,7 @@ fn decode_inner(
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             if !seen_event && measure == 0 {
                 time = TimeSig { beats, beat_type };
+                active_time = Some(time);
                 barlen = beats as f64 * 4.0 / beat_type.max(1) as f64;
                 if let Some(bl) = measure_barlens.get_mut(measure as usize) {
                     *bl = barlen;
@@ -5008,7 +5023,10 @@ fn decode_inner(
                 } else {
                     alt_time_pair = None;
                 }
-                attr_for(&mut measure_attrs, measure + 1).time = Some(ts1);
+                if active_time.as_ref() != Some(&ts1) {
+                    attr_for(&mut measure_attrs, measure + 1).time = Some(ts1);
+                    active_time = Some(ts1);
+                }
                 barlen = beats as f64 * 4.0 / beat_type.max(1) as f64;
                 if let Some(bl) = measure_barlens.get_mut(measure as usize) {
                     *bl = barlen;
@@ -11892,6 +11910,72 @@ mod tests {
         assert!(
             !plain_style.contains("<createMultiMeasureRests>"),
             "score without multirests should not enable createMultiMeasureRests:\n{plain_style}"
+        );
+    }
+
+    #[test]
+    fn repeated_sys_header_suppresses_redundant_courtesy_time_and_key_sig_in_mscx() {
+        let same_hdr = "<schema:full> <sys> <part> <staff-def> clef-G-2 key-2 time-4-4 \
+            voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar \
+            <sys> <part> <staff-def> clef-G-2 key-2 time-4-4 \
+            voice-1 quarter G 4 quarter A 4 quarter B 4 quarter C 5 bar";
+        let (dec_same, _w) =
+            super::decode_bekern_unmerged_lenient(same_hdr).expect("decode same_hdr");
+        let (sc_same, mut losses_same) = crate::parse_score(&dec_same).expect("parse same_hdr");
+        let mscx_same = crate::to_mscx(&sc_same, &mut losses_same);
+        assert_eq!(
+            mscx_same.matches("<TimeSig>").count(),
+            1,
+            "unchanged time-4-4 on system 2 must emit <TimeSig> only once (Measure 1):\n{mscx_same}"
+        );
+        assert_eq!(
+            mscx_same.matches("<KeySig>").count(),
+            1,
+            "unchanged key-2 on system 2 must emit <KeySig> only once (Measure 1):\n{mscx_same}"
+        );
+
+        let changed_hdr = "<schema:full> <sys> <part> <staff-def> clef-G-2 key-2 time-4-4 \
+            voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar \
+            <sys> <part> <staff-def> clef-G-2 key+1 time-3-4 \
+            voice-1 quarter G 4 quarter A 4 quarter B 4 bar";
+        let (dec_chg, _w2) =
+            super::decode_bekern_unmerged_lenient(changed_hdr).expect("decode changed_hdr");
+        let (sc_chg, mut losses_chg) = crate::parse_score(&dec_chg).expect("parse changed_hdr");
+        let mscx_chg = crate::to_mscx(&sc_chg, &mut losses_chg);
+        assert_eq!(
+            mscx_chg.matches("<TimeSig>").count(),
+            2,
+            "genuine time-3-4 change on system 2 must emit <TimeSig> twice:\n{mscx_chg}"
+        );
+        assert_eq!(
+            mscx_chg.matches("<KeySig>").count(),
+            2,
+            "genuine key+1 change on system 2 must emit <KeySig> twice:\n{mscx_chg}"
+        );
+
+        // Multi-staff uniform header across 2 systems: 2 staves -> Measure 1 emits 2 <TimeSig>/<KeySig>;
+        // System 2 unchanged header must emit 0 additional <TimeSig>/<KeySig>.
+        let multi_same = "<schema:full> <sys> \
+            <part> <staff-def> clef-G-2 key-2 time-4-4 \
+            <part> <staff-def> clef-F-4 key-2 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            <sys> \
+            <part> <staff-def> clef-G-2 key-2 time-4-4 \
+            <part> <staff-def> clef-F-4 key-2 time-4-4 \
+            voice-1 whole D 5 <staff> voice-1 whole D 3 bar";
+        let (dec_multi, _w3) =
+            super::decode_bekern_unmerged_lenient(multi_same).expect("decode multi_same");
+        let (sc_multi, mut losses_multi) = crate::parse_score(&dec_multi).expect("parse multi_same");
+        let mscx_multi = crate::to_mscx(&sc_multi, &mut losses_multi);
+        assert_eq!(
+            mscx_multi.matches("<TimeSig>").count(),
+            2,
+            "2-staff unchanged time-4-4 on system 2 must emit <TimeSig> only once per staff:\n{mscx_multi}"
+        );
+        assert_eq!(
+            mscx_multi.matches("<KeySig>").count(),
+            2,
+            "2-staff unchanged key-2 on system 2 must emit <KeySig> only once per staff:\n{mscx_multi}"
         );
     }
 }
