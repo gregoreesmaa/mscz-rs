@@ -2802,7 +2802,7 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
         "6" | "6/9" | "69" => "major-sixth",
         "m6" | "min6" | "-6" | "m6/9" | "min6/9" | "-6/9" => "minor-sixth",
         "9" => "dominant-ninth",
-        "maj9" | "M9" => "major-ninth",
+        "maj9" | "M9" | "Δ9" | "\u{2206}9" => "major-ninth",
         "m9" | "min9" | "-9" => "minor-ninth",
         "11" => "dominant-11th",
         "maj11" | "M11" => "major-11th",
@@ -2813,7 +2813,7 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
         "sus2" => "suspended-second",
         "sus4" | "sus" | "7sus4" | "7sus" | "9sus4" => "suspended-fourth",
         "5" => "power",
-        "m(maj7)" | "mmaj7" | "mM7" => "major-minor",
+        "m(maj7)" | "mmaj7" | "mM7" | "m(Δ7)" | "m(\u{2206}7)" | "mΔ7" | "m\u{2206}7" => "major-minor",
         "ped" => "pedal",
         s => {
             // Map base quality prefixes before degree alterations (e.g. `7b9`, `maj7#11`, `add9`, `m(add9)`).
@@ -2827,8 +2827,21 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
                 "major-13th"
             } else if s.starts_with("maj11") || s.starts_with("M11") {
                 "major-11th"
-            } else if s.starts_with("maj9") || s.starts_with("M9") {
+            } else if s.starts_with("maj9")
+                || s.starts_with("M9")
+                || s.starts_with("Δ9")
+                || s.starts_with("\u{2206}9")
+            {
                 "major-ninth"
+            } else if s.starts_with("m(maj7)")
+                || s.starts_with("mmaj7")
+                || s.starts_with("mM7")
+                || s.starts_with("m(Δ7)")
+                || s.starts_with("m(\u{2206}7)")
+                || s.starts_with("mΔ7")
+                || s.starts_with("m\u{2206}7")
+            {
+                "major-minor"
             } else if s.starts_with("maj7")
                 || s.starts_with("M7")
                 || s.starts_with("Δ7")
@@ -8973,6 +8986,13 @@ mod tests {
         assert_eq!(chord_suffix_to_kind_enum("\u{2206}7"), "major-seventh");
         assert_eq!(chord_suffix_to_kind_enum("\u{2206}7#11"), "major-seventh");
         assert_eq!(chord_suffix_to_kind_enum("Δ7"), "major-seventh");
+        assert_eq!(chord_suffix_to_kind_enum("Δ9"), "major-ninth");
+        assert_eq!(chord_suffix_to_kind_enum("\u{2206}9"), "major-ninth");
+        assert_eq!(chord_suffix_to_kind_enum("\u{2206}9#11"), "major-ninth");
+        assert_eq!(chord_suffix_to_kind_enum("m(Δ7)"), "major-minor");
+        assert_eq!(chord_suffix_to_kind_enum("m(\u{2206}7)"), "major-minor");
+        assert_eq!(chord_suffix_to_kind_enum("mΔ7"), "major-minor");
+        assert_eq!(chord_suffix_to_kind_enum("m\u{2206}7"), "major-minor");
 
         let parsed = parse_metronome_tempo("quarter=80 SWING");
         assert_eq!(parsed, Some(("quarter", 0, "80", 80.0, Some("SWING"))));
