@@ -2660,12 +2660,10 @@ fn decode_inner(
     // `bar-double` `(measure_1based, actual_beats, expected_barlen)` so a complementary
     // immediately-following mid-piece anacrusis bar is recovered as a split-repeat pickup.
     let mut prev_split_repeat: Option<(u32, f64, f64)> = None;
-    // Tracks whether the current measure opened with `bar-repeat-left`, whether the previous
-    // measure closed on a repeat/double barline (`bar-repeat-right`, `bar-repeat-both`,
-    // `bar-double`), and any opening measure-0 pickup duration (for complementary final bars).
+    // Tracks whether the current measure opened with `bar-repeat-left` (or follows
+    // `bar-repeat-both`) so genuine single-staff repeat-split partial bars skip
+    // phantom rest padding.
     let mut cur_measure_has_repeat_left = false;
-    let mut prev_ended_on_repeat_or_double = false;
-    let mut measure0_pickup_beats: Option<(f64, f64)> = None;
     // Open tie chain: ((step, octave, alter), seg, onset, dur_acc,
     // marks). Only used when `merge_ties` is set.
     let mut pending_tie: PendingTies = std::collections::BTreeMap::new();
@@ -2944,7 +2942,6 @@ fn decode_inner(
                 measure_barlens.push(barlen);
                 measure_staff_counts.push(1);
                 prev_split_repeat = None;
-                prev_ended_on_repeat_or_double = false;
             }
             measure_max_dur = 0.0;
             measure_non_barrest_max = 0.0;
@@ -3182,55 +3179,15 @@ fn decode_inner(
                         || tk == "bar-rest"
                 });
             let tick_tol = 1.0 / crate::SCORE_DIVISIONS as f64 + 1e-6;
-            let closes_on_repeat_or_double =
-                matches!(t, "bar-repeat-right" | "bar-repeat-both" | "bar-double");
-            let next_starts_with_repeat_left = {
-                let mut j = i + 1;
-                let mut found = false;
-                while j < toks.len() {
-                    let nt = toks[j];
-                    if nt == "bar-repeat-left" {
-                        found = true;
-                        break;
-                    }
-                    if matches!(
-                        nt,
-                        "<sys>"
-                            | "<page>"
-                            | "<part>"
-                            | "<staff-def>"
-                            | "<group>"
-                            | "<staff>"
-                            | "<pickup>"
-                            | "volta-1"
-                            | "volta-2"
-                            | "volta-stop"
-                    ) || nt.starts_with("clef-")
-                        || nt.starts_with("key")
-                        || nt.starts_with("time-")
-                        || nt.starts_with("voice-")
-                    {
-                        j += 1;
-                        continue;
-                    }
-                    break;
-                }
-                found
-            };
+            let is_single_staff = leading_clefs.len() <= 1 && !stream_has_explicit_staff;
+            let closes_on_repeat = matches!(t, "bar-repeat-right" | "bar-repeat-both");
             let repeat_adjacent_split = lenient
+                && is_single_staff
                 && !explicit_pickup
                 && bar_had_non_rest_note
                 && actual > 1e-6
                 && actual < barlen - 1e-6
-                && (closes_on_repeat_or_double
-                    || cur_measure_has_repeat_left
-                    || prev_ended_on_repeat_or_double
-                    || next_starts_with_repeat_left
-                    || (t == "bar-light-heavy"
-                        && measure0_pickup_beats.is_some_and(|(m0_act, m0_bl)| {
-                            (m0_bl - barlen).abs() < 1e-3
-                                && ((m0_act + actual) - barlen).abs() <= tick_tol
-                        })));
+                && (closes_on_repeat || cur_measure_has_repeat_left);
             let mid_split_pickup = if lenient
                 && !explicit_pickup
                 && !repeat_adjacent_split
@@ -3271,16 +3228,12 @@ fn decode_inner(
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
                 f.pickup = true;
                 f.pickup_beats = Some(actual);
-                if measure == 0 {
-                    measure0_pickup_beats = Some((actual, barlen));
-                }
             }
             cur_measure_has_repeat_left = t == "bar-repeat-both";
-            prev_ended_on_repeat_or_double = closes_on_repeat_or_double;
             let is_split_barline =
                 matches!(t, "bar" | "bar-repeat-right" | "bar-repeat-both" | "bar-double");
             if lenient
-                && !is_pickup
+                && (!is_pickup || repeat_adjacent_split)
                 && measure > 0
                 && is_split_barline
                 && actual > 1e-6

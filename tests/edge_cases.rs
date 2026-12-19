@@ -1585,40 +1585,38 @@ fn harm_and_dir_anchors_and_inline_spans_align_to_exact_note_onset() {
 #[cfg(feature = "bekern")]
 #[test]
 fn mid_piece_repeat_adjacent_short_bar_emits_no_phantom_rest_padding() {
-    // Mirrors fiddle-strathspey & oneills-tune:
+    // Mirrors single-staff fiddle-strathspey & oneills-tune repeat-split bars:
     //  - m1: opening 1/8 pickup
     //  - m2: full 4/4
-    //  - m3: 1/32nd bar before `bar-repeat-right` followed by <sys> + 1/8 pickup + full 4/4
-    //  - m4 (after <sys>): 1/8 pickup after `bar-repeat-right`
+    //  - m3: 3.5-beat bar before `bar-repeat-right`
+    //  - m4 (after <sys>): complementary 0.5-beat anacrusis bar
     //  - m5: 1/32nd bar before `bar-repeat-both`
-    //  - m6: full 4/4
-    //  - m7: 1/16th bar before `bar bar-repeat-left`
+    //  - m6: 1/8th bar immediately after `bar-repeat-both` (inherits repeat-left)
+    //  - m7: full 4/4
     //  - m8: 1/8th bar starting with `bar-repeat-left`
-    //  - m9: final 3.5-beat bar before `bar-light-heavy` (complements m1 0.5-beat pickup)
     let bekern = "<schema:full> clef-G-2 key+0 time-4-4 \
         voice-1 eighth E 5 bar \
         voice-1 whole C 5 bar \
-        voice-1 32nd D 5 bar-repeat-right \
+        voice-1 half D 5 quarter E 5 eighth F 5 bar-repeat-right \
         <sys> \
-        voice-1 eighth F 5 bar \
+        voice-1 eighth G 5 bar \
         voice-1 32nd G 5 bar-repeat-both \
+        voice-1 eighth A 4 bar \
         voice-1 whole A 4 bar \
-        voice-1 16th B 4 bar \
-        bar-repeat-left voice-1 eighth C 5 bar \
-        voice-1 half D 5 quarter E 5 eighth F 5 bar-light-heavy";
+        bar-repeat-left voice-1 eighth C 5 bar";
     let (dec, _) = mscz::decode::decode_bekern_unmerged_lenient(bekern).unwrap();
     let (score, _) = mscz::parse_score(&dec).unwrap();
     let xml = mscz::to_musicxml(&score, &mut mscz::LossTable::default());
     assert!(
         !xml.contains("<rest"),
-        "repeat/double-adjacent split bars & complementary final bar must emit ZERO phantom rests:\n{xml}"
+        "single-staff repeat-split partial bars must emit ZERO phantom rests:\n{xml}"
     );
     let wins = score.measure_windows();
-    assert_eq!(wins.len(), 9, "expected 9 measures, got {wins:?}");
+    assert_eq!(wins.len(), 8, "expected 8 measures, got {wins:?}");
     let durs: Vec<i64> = wins.iter().map(|&(a, b)| b - a).collect();
     assert_eq!(
         durs,
-        vec![240, 1920, 60, 240, 60, 1920, 120, 240, 1680],
+        vec![240, 1920, 1680, 240, 60, 240, 1920, 240],
         "exact measure tick durations must preserve every partial split bar"
     );
     assert!(
@@ -1626,5 +1624,53 @@ fn mid_piece_repeat_adjacent_short_bar_emits_no_phantom_rest_padding() {
         "validation errors: {:?}",
         mscz::validate_musicxml(&xml)
     );
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn final_bar_light_heavy_complementing_pickup_is_not_marked_implicit() {
+    // Reproduces bach-bwv66.6 regression: a final `bar-light-heavy` measure complementing
+    // an opening pickup must NOT be marked `pickup = true` (`implicit="yes"`).
+    let bekern = "<schema:full> clef-G-2 key+0 time-4-4 \
+        voice-1 quarter A 4 bar \
+        voice-1 whole B 4 bar \
+        voice-1 half C 5 quarter D 5 bar-light-heavy";
+    let (dec, _) = mscz::decode::decode_bekern_unmerged_lenient(bekern).unwrap();
+    let m3_is_pickup = dec
+        .measure_attrs
+        .iter()
+        .find(|a| a.measure == 3)
+        .and_then(|a| a.full.as_deref())
+        .is_some_and(|f| f.pickup);
+    assert!(
+        !m3_is_pickup,
+        "final bar-light-heavy measure must NOT be marked pickup/implicit"
+    );
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn multi_staff_short_bar_at_double_or_repeat_is_not_marked_pickup() {
+    // Reproduces bois-pais-amadis-jean-ba regression: multi-staff conductor scores with
+    // non-complementary underfilled bars ending on `bar-double` or `bar-repeat-right`
+    // must NOT be marked `pickup = true` (`implicit="yes"`).
+    let bekern = "<schema:full> <part> clef-G-2 key+0 time-4-4 <part> clef-F-4 key+0 time-4-4 \
+        voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+        voice-1 half D 5 quarter E 5 <staff> voice-1 half D 3 quarter E 3 bar-double \
+        voice-1 half E 5 quarter F 5 <staff> voice-1 half E 3 quarter F 3 bar-repeat-right \
+        voice-1 whole F 5 <staff> voice-1 whole F 3 bar";
+    let (dec, _) = mscz::decode::decode_bekern_unmerged_lenient(bekern).unwrap();
+    for m in [2u32, 3u32] {
+        let is_pickup = dec
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == m)
+            .and_then(|a| a.full.as_deref())
+            .is_some_and(|f| f.pickup);
+        assert!(
+            !is_pickup,
+            "multi-staff measure {m} must NOT be marked pickup/implicit"
+        );
+    }
 }
 
