@@ -624,7 +624,7 @@ fn is_barline_token(t: &str) -> bool {
 fn barline_right_of(t: &str) -> Option<&'static str> {
     match t {
         "bar-light-heavy" => Some("light-heavy"),
-        "bar-repeat-right" => Some("repeat-right"),
+        "bar-repeat-right" | "bar-repeat-both" => Some("repeat-right"),
         "bar-double" => Some("double"),
         _ => None,
     }
@@ -2656,10 +2656,16 @@ fn decode_inner(
         (u32, Option<usize>, usize, f64),
     > = std::collections::BTreeMap::new();
     let mut in_txt = false;
-    // Tracks an underfilled bar ending on `bar-repeat-right` or `bar-double`
-    // `(measure_1based, actual_beats, expected_barlen)` so a complementary
+    // Tracks an underfilled bar ending on `bar`, `bar-repeat-right`, `bar-repeat-both`, or
+    // `bar-double` `(measure_1based, actual_beats, expected_barlen)` so a complementary
     // immediately-following mid-piece anacrusis bar is recovered as a split-repeat pickup.
     let mut prev_split_repeat: Option<(u32, f64, f64)> = None;
+    // Tracks whether the current measure opened with `bar-repeat-left`, whether the previous
+    // measure closed on a repeat/double barline (`bar-repeat-right`, `bar-repeat-both`,
+    // `bar-double`), and any opening measure-0 pickup duration (for complementary final bars).
+    let mut cur_measure_has_repeat_left = false;
+    let mut prev_ended_on_repeat_or_double = false;
+    let mut measure0_pickup_beats: Option<(f64, f64)> = None;
     // Open tie chain: ((step, octave, alter), seg, onset, dur_acc,
     // marks). Only used when `merge_ties` is set.
     let mut pending_tie: PendingTies = std::collections::BTreeMap::new();
@@ -2905,12 +2911,13 @@ fn decode_inner(
                     .rev()
                     .find(|a| a.measure == measure + 1)
                     .and_then(|a| a.full.as_deref())
-                    .is_some_and(|f| f.pickup);
+                    .is_some_and(|f| f.pickup)
+                    && actual > 1e-6
+                    && actual < barlen;
                 let step_beats = if !is_pickup
                     && actual > 1e-6
-                    && ((preserve_errata
-                        && (actual > barlen + 1e-6
-                            || (schema_full && actual < barlen - 1e-6)))
+                    && (actual > barlen + 1e-6
+                        || (preserve_errata && schema_full && actual < barlen - 1e-6)
                         || (partial_bar_measure && actual < barlen - 1e-6))
                 {
                     attr_for(&mut measure_attrs, measure + 1)
@@ -2936,6 +2943,8 @@ fn decode_inner(
                 measure_bar_starts.push(bar_start);
                 measure_barlens.push(barlen);
                 measure_staff_counts.push(1);
+                prev_split_repeat = None;
+                prev_ended_on_repeat_or_double = false;
             }
             measure_max_dur = 0.0;
             measure_non_barrest_max = 0.0;
@@ -2945,8 +2954,8 @@ fn decode_inner(
             cur_measure_has_any_event = false;
             cur_measure_has_non_rest_note = false;
             cur_measure_has_mrep = false;
+            cur_measure_has_repeat_left = false;
             partial_bar_measure = false;
-            prev_split_repeat = None;
             sys_staff_map = None;
             sys_break_measures.insert(measure);
             if t == "<page>" {
@@ -3106,6 +3115,10 @@ fn decode_inner(
             }
             if let Some(style) = barline_right_of(t) {
                 attr_for(&mut measure_attrs, measure + 1).barline_right = Some(style.to_string());
+                if t == "bar-repeat-both" {
+                    attr_for(&mut measure_attrs, measure + 2).barline_left =
+                        Some("repeat-left".to_string());
+                }
             }
             let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
             if cur_staff_has_non_barrest {
@@ -3168,14 +3181,64 @@ fn decode_inner(
                         || tk == "rest"
                         || tk == "bar-rest"
                 });
+            let tick_tol = 1.0 / crate::SCORE_DIVISIONS as f64 + 1e-6;
+            let closes_on_repeat_or_double =
+                matches!(t, "bar-repeat-right" | "bar-repeat-both" | "bar-double");
+            let next_starts_with_repeat_left = {
+                let mut j = i + 1;
+                let mut found = false;
+                while j < toks.len() {
+                    let nt = toks[j];
+                    if nt == "bar-repeat-left" {
+                        found = true;
+                        break;
+                    }
+                    if matches!(
+                        nt,
+                        "<sys>"
+                            | "<page>"
+                            | "<part>"
+                            | "<staff-def>"
+                            | "<group>"
+                            | "<staff>"
+                            | "<pickup>"
+                            | "volta-1"
+                            | "volta-2"
+                            | "volta-stop"
+                    ) || nt.starts_with("clef-")
+                        || nt.starts_with("key")
+                        || nt.starts_with("time-")
+                        || nt.starts_with("voice-")
+                    {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                found
+            };
+            let repeat_adjacent_split = lenient
+                && !explicit_pickup
+                && bar_had_non_rest_note
+                && actual > 1e-6
+                && actual < barlen - 1e-6
+                && (closes_on_repeat_or_double
+                    || cur_measure_has_repeat_left
+                    || prev_ended_on_repeat_or_double
+                    || next_starts_with_repeat_left
+                    || (t == "bar-light-heavy"
+                        && measure0_pickup_beats.is_some_and(|(m0_act, m0_bl)| {
+                            (m0_bl - barlen).abs() < 1e-3
+                                && ((m0_act + actual) - barlen).abs() <= tick_tol
+                        })));
             let mid_split_pickup = if lenient
                 && !explicit_pickup
+                && !repeat_adjacent_split
                 && measure > 0
                 && actual > 1e-6
                 && actual < barlen - 1e-6
             {
                 if let Some((prev_m1, prev_act, prev_bl)) = prev_split_repeat {
-                    let tick_tol = 1.0 / crate::SCORE_DIVISIONS as f64 + 1e-6;
                     if prev_act < prev_bl - 1e-6
                         && (prev_bl - barlen).abs() < 1e-3
                         && ((prev_act + actual) - barlen).abs() <= tick_tol
@@ -3196,7 +3259,10 @@ fn decode_inner(
             } else {
                 false
             };
-            let is_pickup = (explicit_pickup || implicit_pickup || mid_split_pickup)
+            let is_pickup = (explicit_pickup
+                || implicit_pickup
+                || repeat_adjacent_split
+                || mid_split_pickup)
                 && actual > 1e-6
                 && actual < barlen;
             if is_pickup {
@@ -3205,8 +3271,14 @@ fn decode_inner(
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
                 f.pickup = true;
                 f.pickup_beats = Some(actual);
+                if measure == 0 {
+                    measure0_pickup_beats = Some((actual, barlen));
+                }
             }
-            let is_split_barline = matches!(t, "bar" | "bar-repeat-right" | "bar-double");
+            cur_measure_has_repeat_left = t == "bar-repeat-both";
+            prev_ended_on_repeat_or_double = closes_on_repeat_or_double;
+            let is_split_barline =
+                matches!(t, "bar" | "bar-repeat-right" | "bar-repeat-both" | "bar-double");
             if lenient
                 && !is_pickup
                 && measure > 0
@@ -3220,8 +3292,8 @@ fn decode_inner(
             }
             let step_beats = if !is_pickup
                 && actual > 1e-6
-                && ((preserve_errata
-                    && (actual > barlen + 1e-6 || (schema_full && actual < barlen - 1e-6)))
+                && (actual > barlen + 1e-6
+                    || (preserve_errata && schema_full && actual < barlen - 1e-6)
                     || (partial_bar_measure && actual < barlen - 1e-6))
             {
                 attr_for(&mut measure_attrs, measure + 1)
@@ -3495,6 +3567,7 @@ fn decode_inner(
         if t == "bar-repeat-left" {
             attr_for(&mut measure_attrs, measure + 1).barline_left =
                 Some("repeat-left".to_string());
+            cur_measure_has_repeat_left = true;
             i += 1;
             continue;
         }
@@ -3962,70 +4035,18 @@ fn decode_inner(
                 "<fb>" => "fb",
                 _ => "dir",
             };
+            let inline_m = measure;
+            let inline_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let inline_seg = seg;
+            let inline_onset = voices[seg];
+            let inline_in_measure = cur_measure_has_any_event || inline_onset > 1e-6;
             i += 1;
             let mut cur_anchor: Option<usize> = None;
             let mut cur_words: Vec<&str> = Vec::new();
-            let flush_span = |tagged_notes: &[(u32, usize, usize, NoteInput)],
-                              emitted_note_indices: &[Option<usize>],
-                              measure_bar_starts: &[f64],
-                              measure_attrs: &mut Vec<MeasureAttr>,
-                              seg_timed: &mut Vec<(u32, Option<usize>, usize, TimedEvent)>,
-                              leading_clefs_len: usize,
-                              has_explicit_staff: bool,
-                              sys_start_measure: u32,
-                              anchor: Option<usize>,
-                              words: &mut Vec<&str>| {
-                let text: String = words
-                    .join(" ")
-                    .chars()
-                    .filter(|&c| c != '\u{26A0}' && c != '\u{FFFD}')
-                    .collect::<String>()
-                    .trim()
-                    .to_string();
-                if !text.is_empty() {
-                    let (mut m, mut st_idx, mut orig_seg, mut onset_in_meas) = anchor
-                        .and_then(|aidx| emitted_note_indices.get(aidx).copied().flatten())
-                        .and_then(|tn_idx| tagged_notes.get(tn_idx))
-                        .map(|(m, st, s, n)| {
-                            let m_start = measure_bar_starts.get(*m as usize).copied().unwrap_or(0.0);
-                            let local_onset = (n.onset - m_start).max(0.0);
-                            (*m, *st, *s, local_onset)
-                        })
-                        .unwrap_or((sys_start_measure, 0, 0, 0.0));
-                    // System-level markings (`<tempo>`, `<reh>`) always attach to the top
-                    // staff (`st_idx = 0`, `orig_seg = 0`) of the measure. When the top part
-                    // begins with `bar-rest` (or rests), `bekern-full` anchors its `@0` (or
-                    // mid-system `@k`) to `sys_note_idx`, which resolves to the first
-                    // subsequent pitched note — often on a lower staff (`P2_s1`) or a later
-                    // beat/measure. Re-anchor back to staff 0 (and to `(sys_start_measure, 0.0)`
-                    // when `@0` landed on a lower staff or later measure while staff 0 rested
-                    // at the start of the system).
-                    if matches!(kind, "tempo" | "reh") {
-                        if anchor == Some(0) && st_idx > 0 {
-                            let staff0_rested_at_sys_start = tagged_notes.iter().any(|(tm, tst, _, tn)| {
-                                *tm == sys_start_measure && *tst == 0 && tn.rest
-                            });
-                            if staff0_rested_at_sys_start {
-                                m = sys_start_measure;
-                                onset_in_meas = 0.0;
-                            }
-                        }
-                        st_idx = 0;
-                        orig_seg = 0;
-                    }
-                    let te = TimedEvent {
-                        onset_beats: onset_in_meas,
-                        kind: kind.to_string(),
-                        value: text,
-                    };
-                    if leading_clefs_len <= 1 && !has_explicit_staff {
-                        attr_for(measure_attrs, m + 1).timed_events.push(te);
-                    } else {
-                        seg_timed.push((m, has_explicit_staff.then_some(st_idx), orig_seg, te));
-                    }
-                }
-                words.clear();
-            };
+            let mut pending_spans: Vec<(Option<usize>, String)> = Vec::new();
             let mut closed = false;
             while i < toks.len() {
                 let tk = toks[i];
@@ -4062,19 +4083,9 @@ fn decode_inner(
                     break;
                 }
                 if let Some(aidx) = tk.strip_prefix('@').and_then(|s| s.parse::<usize>().ok()) {
-                    if cur_anchor.is_some() {
-                        flush_span(
-                            &tagged_notes,
-                            &emitted_note_indices,
-                            &measure_bar_starts,
-                            &mut measure_attrs,
-                            &mut seg_timed,
-                            leading_clefs.len(),
-                            stream_has_explicit_staff,
-                            sys_start_measure,
-                            cur_anchor,
-                            &mut cur_words,
-                        );
+                    if cur_anchor.is_some() || !cur_words.is_empty() {
+                        pending_spans.push((cur_anchor, cur_words.join(" ")));
+                        cur_words.clear();
                     }
                     cur_anchor = Some(aidx);
                 } else {
@@ -4085,18 +4096,126 @@ fn decode_inner(
             if !closed && lenient {
                 warnings.unclosed_spans += 1;
             }
-            flush_span(
-                &tagged_notes,
-                &emitted_note_indices,
-                &measure_bar_starts,
-                &mut measure_attrs,
-                &mut seg_timed,
-                leading_clefs.len(),
-                stream_has_explicit_staff,
-                sys_start_measure,
-                cur_anchor,
-                &mut cur_words,
-            );
+            if !cur_words.is_empty() {
+                pending_spans.push((cur_anchor, cur_words.join(" ")));
+            }
+            // Determine if an unanchored span (`anchor == None`) appeared inline before more
+            // music/barlines in this system rather than at the trailing end-of-system Layer-3 tail.
+            let is_inline_span = inline_in_measure || {
+                let mut j = i;
+                let mut has_later_music = false;
+                while j < toks.len() {
+                    let nt = toks[j];
+                    if matches!(nt, "<sys>" | "<page>" | "<eos>") {
+                        break;
+                    }
+                    if is_barline_token(nt)
+                        || nt == "bar-repeat-left"
+                        || nt == "rest"
+                        || nt == "bar-rest"
+                        || nt == "unpitched"
+                        || written_dur(nt).is_some()
+                    {
+                        has_later_music = true;
+                        break;
+                    }
+                    if nt == "<sys_lyr>"
+                        || nt == "<sys_lyr"
+                        || nt.starts_with("<sys_lyr:")
+                        || matches!(
+                            nt,
+                            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                        )
+                    {
+                        j += 1;
+                        while j < toks.len()
+                            && toks[j] != "</text_span>"
+                            && !matches!(toks[j], "<sys>" | "<page>" | "<eos>")
+                        {
+                            j += 1;
+                        }
+                        if j < toks.len() && toks[j] == "</text_span>" {
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    j += 1;
+                }
+                has_later_music
+            };
+            for (anchor, raw_text) in pending_spans {
+                let text: String = raw_text
+                    .chars()
+                    .filter(|&c| c != '\u{26A0}' && c != '\u{FFFD}')
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                let resolved_tn = anchor.and_then(|aidx| {
+                    if let Some(Some(tn)) = emitted_note_indices.get(aidx).copied() {
+                        return Some(tn);
+                    }
+                    let cap = aidx.min(emitted_note_indices.len());
+                    emitted_note_indices[..cap]
+                        .iter()
+                        .rev()
+                        .copied()
+                        .flatten()
+                        .next()
+                        .or_else(|| {
+                            emitted_note_indices
+                                .get(cap..)
+                                .and_then(|tail| tail.iter().copied().flatten().next())
+                        })
+                });
+                let (mut m, mut st_idx, mut orig_seg, mut onset_in_meas) = resolved_tn
+                    .and_then(|tn_idx| tagged_notes.get(tn_idx))
+                    .map(|(m, st, s, n)| {
+                        let m_start = measure_bar_starts.get(*m as usize).copied().unwrap_or(0.0);
+                        let local_onset = (n.onset - m_start).max(0.0);
+                        (*m, *st, *s, local_onset)
+                    })
+                    .unwrap_or_else(|| {
+                        if anchor.is_none() && is_inline_span {
+                            (inline_m, inline_st, inline_seg, inline_onset)
+                        } else {
+                            (sys_start_measure, 0, 0, 0.0)
+                        }
+                    });
+                // System-level markings (`<tempo>`, `<reh>`) always attach to the top
+                // staff (`st_idx = 0`, `orig_seg = 0`) of the measure. When the top part
+                // begins with `bar-rest` (or rests), `bekern-full` anchors its `@0` (or
+                // mid-system `@k`) to `sys_note_idx`, which resolves to the first
+                // subsequent pitched note — often on a lower staff (`P2_s1`) or a later
+                // beat/measure. Re-anchor back to staff 0 (and to `(sys_start_measure, 0.0)`
+                // when `@0` landed on a lower staff or later measure while staff 0 rested
+                // at the start of the system).
+                if matches!(kind, "tempo" | "reh") {
+                    if anchor == Some(0) && st_idx > 0 {
+                        let staff0_rested_at_sys_start = tagged_notes.iter().any(|(tm, tst, _, tn)| {
+                            *tm == sys_start_measure && *tst == 0 && tn.rest
+                        });
+                        if staff0_rested_at_sys_start {
+                            m = sys_start_measure;
+                            onset_in_meas = 0.0;
+                        }
+                    }
+                    st_idx = 0;
+                    orig_seg = 0;
+                }
+                let te = TimedEvent {
+                    onset_beats: onset_in_meas,
+                    kind: kind.to_string(),
+                    value: text,
+                };
+                if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                    attr_for(&mut measure_attrs, m + 1).timed_events.push(te);
+                } else {
+                    seg_timed.push((m, stream_has_explicit_staff.then_some(st_idx), orig_seg, te));
+                }
+            }
             continue;
         }
         if t == "grace" || t == "grace-slash" {
@@ -6091,11 +6210,13 @@ fn decode_inner(
             .rev()
             .find(|a| a.measure == measure + 1)
             .and_then(|a| a.full.as_deref())
-            .is_some_and(|f| f.pickup);
+            .is_some_and(|f| f.pickup)
+            && actual > 1e-6
+            && actual < barlen;
         if !is_pickup
             && actual > 1e-6
-            && ((preserve_errata
-                && (actual > barlen + 1e-6 || (schema_full && actual < barlen - 1e-6)))
+            && (actual > barlen + 1e-6
+                || (preserve_errata && schema_full && actual < barlen - 1e-6)
                 || (partial_bar_measure && actual < barlen - 1e-6))
         {
             attr_for(&mut measure_attrs, measure + 1)

@@ -1438,3 +1438,193 @@ fn duplicate_verse_text_lyrics_on_same_notehead_are_deduplicated_in_export() {
         "direct ScoreInput duplicate (verse, text) must be deduplicated in MSCX: {d_mscx}"
     );
 }
+
+#[cfg(feature = "bekern")]
+#[test]
+fn bar_overflow_note_never_spills_across_explicit_bar_token() {
+    // Reproduces hwm-clean-hw-schubert-d810: 4/4 bar totaling 4.5 beats (half A4 starts at
+    // beat 2.5 and ends at 4.5) followed by an explicit `bar` token and measure 2.
+    let bekern = "<schema:full> clef-G-2 time-4-4 \
+        voice-1 quarter C 4 quarter D 4 eighth E 4 half A 4 bar \
+        voice-1 quarter B 4 quarter C 5 half D 5 bar";
+    let (dec, _) = mscz::decode::decode_bekern_unmerged_lenient(bekern).unwrap();
+    let (score, _) = mscz::parse_score(&dec).unwrap();
+    let wins = score.measure_windows();
+    assert_eq!(wins.len(), 2, "expected 2 measures, got {wins:?}");
+    let m1_beats = (wins[0].1 - wins[0].0) as f64 / score.divisions as f64;
+    let m2_beats = (wins[1].1 - wins[1].0) as f64 / score.divisions as f64;
+    assert!(
+        (m1_beats - 4.5).abs() < 1e-6,
+        "overfull bar must isolate actual_beats=4.5, got {m1_beats}"
+    );
+    assert!(
+        (m2_beats - 4.0).abs() < 1e-6,
+        "measure 2 must remain nominal 4.0 beats, got {m2_beats}"
+    );
+
+    let mut losses = mscz::LossTable::default();
+    let xml = mscz::to_musicxml(&score, &mut losses);
+    let measures: Vec<&str> = xml.split("<measure ").skip(1).collect();
+    assert_eq!(measures.len(), 2);
+    // Measure 1 must keep `half A4` intact without chopping/tying it across the barline.
+    assert!(
+        !measures[0].contains("<tie "),
+        "half A4 must NOT be chopped/tied across explicit bar token:\n{}",
+        measures[0]
+    );
+    assert!(
+        measures[0].contains("<step>A</step>") && measures[0].contains("<type>half</type>"),
+        "measure 1 must preserve intact half A4:\n{}",
+        measures[0]
+    );
+    // Measure 2 must start cleanly at beat 0 with B4 (zero spilled A4!).
+    assert!(
+        !measures[1].contains("<step>A</step>"),
+        "measure 2 must NOT receive spilled A4 from measure 1:\n{}",
+        measures[1]
+    );
+    assert!(
+        measures[1].contains("<step>B</step>")
+            && measures[1].contains("<step>C</step>")
+            && measures[1].contains("<step>D</step>"),
+        "measure 2 must preserve B4, C5, D5 intact:\n{}",
+        measures[1]
+    );
+    assert!(
+        !mscz::has_errors(&mscz::validate_musicxml(&xml)),
+        "validation errors: {:?}",
+        mscz::validate_musicxml(&xml)
+    );
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn harm_and_dir_anchors_and_inline_spans_align_to_exact_note_onset() {
+    // 1. End-of-system `@k` anchors (foster-leadsheet pattern: half rest + half D5,
+    //    then bar-repeat-left + half. C5 + quarter A4, then quarter Bb4 + ...).
+    let bekern_anchored = "<schema:full> clef-G-2 key+0 time-4-4 \
+        voice-1 rest half half D 5 bar \
+        bar-repeat-left voice-1 half C 5 dot quarter A 4 bar \
+        voice-1 quarter B 4 a-1 quarter A 4 half G 4 bar \
+        <dir> @0 N.C. </text_span> \
+        <harm> @1 F </text_span> \
+        <harm> @3 Bb </text_span>";
+    let (dec, _) = mscz::decode::decode_bekern_unmerged_lenient(bekern_anchored).unwrap();
+    let (score, _) = mscz::parse_score(&dec).unwrap();
+    let xml = mscz::to_musicxml(&score, &mut mscz::LossTable::default());
+    let measures: Vec<&str> = xml.split("<measure ").skip(1).collect();
+    assert_eq!(measures.len(), 3);
+    // m1: N.C. direction sits after half rest and BEFORE half D5 (beat 2.0).
+    let rest_pos = measures[0].find("<rest/>").expect("m1 rest");
+    let dir_pos = measures[0].find("<words>N.C.</words>").expect("m1 N.C.");
+    let d5_pos = measures[0].find("<step>D</step>").expect("m1 D5");
+    assert!(
+        rest_pos < dir_pos && dir_pos < d5_pos,
+        "N.C. must sit at onset of D5 (beat 2.0):\n{}",
+        measures[0]
+    );
+    // m2: <harmony>F</harmony> sits BEFORE half. C5 (beat 0.0, NOT shifted to 3/4!).
+    let harm_f_pos = measures[1].find("<harmony>").expect("m2 harmony F");
+    let c5_pos = measures[1].find("<step>C</step>").expect("m2 C5");
+    assert!(
+        harm_f_pos < c5_pos,
+        "harmony F must precede half. C5 at beat 0:\n{}",
+        measures[1]
+    );
+    // m3: <harmony>Bb</harmony> sits BEFORE quarter Bb4 (beat 0.0, NOT shifted to 1/4!).
+    let harm_bb_pos = measures[2].find("<harmony>").expect("m3 harmony Bb");
+    let bb4_pos = measures[2].find("<step>B</step>").expect("m3 Bb4");
+    assert!(
+        harm_bb_pos < bb4_pos,
+        "harmony Bb must precede quarter Bb4 at beat 0:\n{}",
+        measures[2]
+    );
+
+    // 2. Inline unanchored `<harm>` and `<dir>` mid-measure must attach to the current
+    //    cursor onset (not teleport back to measure 1 beat 0).
+    let bekern_inline = "<schema:full> clef-G-2 key+0 time-4-4 \
+        voice-1 whole C 4 bar \
+        voice-1 <harm> G7 </text_span> half D 4 <harm> C </text_span> <dir> dolce </text_span> half E 4 bar";
+    let (dec_in, _) = mscz::decode::decode_bekern_unmerged_lenient(bekern_inline).unwrap();
+    let (score_in, _) = mscz::parse_score(&dec_in).unwrap();
+    let xml_in = mscz::to_musicxml(&score_in, &mut mscz::LossTable::default());
+    let meas_in: Vec<&str> = xml_in.split("<measure ").skip(1).collect();
+    assert_eq!(meas_in.len(), 2);
+    assert!(
+        !meas_in[0].contains("<harmony>") && !meas_in[0].contains("dolce"),
+        "m1 must not receive inline m2 spans:\n{}",
+        meas_in[0]
+    );
+    let g7_pos = meas_in[1].find("<root-step>G</root-step>").expect("m2 G7");
+    let d4_pos = meas_in[1].find("<step>D</step>").expect("m2 D4");
+    let c_pos = meas_in[1].find("<root-step>C</root-step>").expect("m2 C");
+    let dolce_pos = meas_in[1].find("<words>dolce</words>").expect("m2 dolce");
+    let e4_pos = meas_in[1].find("<step>E</step>").expect("m2 E4");
+    assert!(g7_pos < d4_pos && d4_pos < c_pos && c_pos < e4_pos && d4_pos < dolce_pos && dolce_pos < e4_pos);
+    assert!(!mscz::has_errors(&mscz::validate_musicxml(&xml_in)));
+
+    // 3. `@k` pointing to a tie-continuation slot in `merge_ties = true` mode snaps to
+    //    the tie head rather than teleporting to measure 1 beat 0.
+    let bekern_tie = "<schema:full> clef-G-2 key+0 time-4-4 \
+        voice-1 whole C 4 bar \
+        voice-1 half D 4 tie-start half D 4 tie-stop bar \
+        <harm> @2 G </text_span>";
+    let (dec_tie, _) = mscz::decode::decode_bekern_lenient(bekern_tie).unwrap();
+    let m2_has_g = dec_tie
+        .measure_attrs
+        .iter()
+        .find(|a| a.measure == 2)
+        .is_some_and(|a| a.timed_events.iter().any(|te| te.kind == "harm" && te.value == "G"));
+    assert!(
+        m2_has_g,
+        "harm anchored to swallowed tie-stop @2 must stay on m2 (not teleport to m1): {:?}",
+        dec_tie.measure_attrs
+    );
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn mid_piece_repeat_adjacent_short_bar_emits_no_phantom_rest_padding() {
+    // Mirrors fiddle-strathspey & oneills-tune:
+    //  - m1: opening 1/8 pickup
+    //  - m2: full 4/4
+    //  - m3: 1/32nd bar before `bar-repeat-right` followed by <sys> + 1/8 pickup + full 4/4
+    //  - m4 (after <sys>): 1/8 pickup after `bar-repeat-right`
+    //  - m5: 1/32nd bar before `bar-repeat-both`
+    //  - m6: full 4/4
+    //  - m7: 1/16th bar before `bar bar-repeat-left`
+    //  - m8: 1/8th bar starting with `bar-repeat-left`
+    //  - m9: final 3.5-beat bar before `bar-light-heavy` (complements m1 0.5-beat pickup)
+    let bekern = "<schema:full> clef-G-2 key+0 time-4-4 \
+        voice-1 eighth E 5 bar \
+        voice-1 whole C 5 bar \
+        voice-1 32nd D 5 bar-repeat-right \
+        <sys> \
+        voice-1 eighth F 5 bar \
+        voice-1 32nd G 5 bar-repeat-both \
+        voice-1 whole A 4 bar \
+        voice-1 16th B 4 bar \
+        bar-repeat-left voice-1 eighth C 5 bar \
+        voice-1 half D 5 quarter E 5 eighth F 5 bar-light-heavy";
+    let (dec, _) = mscz::decode::decode_bekern_unmerged_lenient(bekern).unwrap();
+    let (score, _) = mscz::parse_score(&dec).unwrap();
+    let xml = mscz::to_musicxml(&score, &mut mscz::LossTable::default());
+    assert!(
+        !xml.contains("<rest"),
+        "repeat/double-adjacent split bars & complementary final bar must emit ZERO phantom rests:\n{xml}"
+    );
+    let wins = score.measure_windows();
+    assert_eq!(wins.len(), 9, "expected 9 measures, got {wins:?}");
+    let durs: Vec<i64> = wins.iter().map(|&(a, b)| b - a).collect();
+    assert_eq!(
+        durs,
+        vec![240, 1920, 60, 240, 60, 1920, 120, 240, 1680],
+        "exact measure tick durations must preserve every partial split bar"
+    );
+    assert!(
+        !mscz::has_errors(&mscz::validate_musicxml(&xml)),
+        "validation errors: {:?}",
+        mscz::validate_musicxml(&xml)
+    );
+}
+
