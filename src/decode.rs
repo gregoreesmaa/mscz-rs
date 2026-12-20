@@ -457,6 +457,11 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
             *i += 1;
             true
         }
+        Some("stem-double") => {
+            mods.full_mut().stem = Some("double".to_string());
+            *i += 1;
+            true
+        }
         Some("beam-start") => {
             mods.full_mut().beam = Some("begin".to_string());
             *i += 1;
@@ -756,6 +761,8 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "pstr-4"
                     | "pstr-5"
                     | "pstr-6"
+                    | "pstr-7"
+                    | "pstr-8"
                     | "stem-sprech"
                     | "stick-R"
                     | "stick-L"
@@ -1217,6 +1224,8 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
                     | "Segno"
                     | "Coda"
                     | "Fine"
+                    | "segno-double"
+                    | "coda-double"
             )
         {
             j += 1;
@@ -1232,6 +1241,48 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
 /// opening `bar-repeat-left`.
 fn is_barline_token(t: &str) -> bool {
     t == "bar" || (t.starts_with("bar-") && t != "bar-rest" && t != "bar-repeat-left")
+}
+
+/// True when a Layer-3 span starting at `start` has a matching `</text_span>`
+/// before the next structural/system/Layer-3 boundary.
+fn span_has_closer_before_boundary(toks: &[&str], start: usize) -> bool {
+    let mut k = start;
+    while k < toks.len() {
+        let tk = toks[k];
+        if tk == "</text_span>" {
+            return true;
+        }
+        if tk == "<sys>"
+            || tk == "<page>"
+            || tk == "<eos>"
+            || tk == "<sys_lyr>"
+            || tk == "<sys_lyr"
+            || tk.starts_with("<sys_lyr:")
+            || matches!(
+                tk,
+                "<harm>"
+                    | "<tempo>"
+                    | "<dir>"
+                    | "<reh>"
+                    | "<fb>"
+                    | "<numeral>"
+                    | "<part_name>"
+                    | "<part>"
+                    | "<staff-def>"
+                    | "<group>"
+                    | "<staff>"
+                    | "<brest>"
+                    | "<transpose>"
+                    | "<schema:full>"
+                    | "<schema:v1>"
+                    | "<schema:v2a>"
+            )
+        {
+            return false;
+        }
+        k += 1;
+    }
+    false
 }
 
 /// Closing-barline short style for a `bar-*` variant token.
@@ -3051,6 +3102,11 @@ fn decode_inner(
             i += 1;
             continue;
         }
+        if t == "time-denom-dotted-note" {
+            initial_time_symbol = Some("dotted-note");
+            i += 1;
+            continue;
+        }
         if t == "time-hidden" {
             if initial_time_symbol.is_none() {
                 initial_time_symbol = Some("hidden");
@@ -4614,11 +4670,17 @@ fn decode_inner(
                 | "Segno"
                 | "Coda"
                 | "Fine"
+                | "segno-double"
+                | "coda-double"
                 | "nav-dc-al-fine"
                 | "nav-dc-al-coda"
                 | "nav-ds-al-fine"
                 | "nav-ds-al-coda"
                 | "nav-to-coda"
+                | "nav-dss-al-fine"
+                | "nav-dss-al-coda"
+                | "nav-ds-al-double-coda"
+                | "nav-to-double-coda"
         ) {
             attr_for(&mut measure_attrs, measure + 1)
                 .full
@@ -4734,6 +4796,7 @@ fn decode_inner(
                 }
                 words.clear();
             };
+            let has_closer = span_has_closer_before_boundary(&toks, i);
             let mut closed = false;
             while i < toks.len() {
                 let tk = toks[i];
@@ -4748,6 +4811,7 @@ fn decode_inner(
                     || tk == "<sys_lyr>"
                     || tk == "<sys_lyr"
                     || tk.starts_with("<sys_lyr:")
+                    || (!has_closer && is_barline_token(tk))
                     || matches!(
                         tk,
                         "<harm>"
@@ -4813,6 +4877,7 @@ fn decode_inner(
         }
         if t == "<part_name>" {
             i += 1;
+            let has_closer = span_has_closer_before_boundary(&toks, i);
             let mut words: Vec<&str> = Vec::new();
             let mut closed = false;
             while i < toks.len() {
@@ -4828,7 +4893,7 @@ fn decode_inner(
                     || tk == "<sys_lyr>"
                     || tk == "<sys_lyr"
                     || tk.starts_with("<sys_lyr:")
-                    || is_barline_token(tk)
+                    || (!has_closer && is_barline_token(tk))
                     || matches!(
                         tk,
                         "<harm>"
@@ -4899,6 +4964,7 @@ fn decode_inner(
             let inline_onset = voices[seg];
             let inline_in_measure = cur_measure_has_any_event || inline_onset > 1e-6;
             i += 1;
+            let has_closer = span_has_closer_before_boundary(&toks, i);
             let mut cur_anchor: Option<usize> = None;
             let mut cur_words: Vec<&str> = Vec::new();
             let mut pending_spans: Vec<(Option<usize>, String)> = Vec::new();
@@ -4916,6 +4982,7 @@ fn decode_inner(
                     || tk == "<sys_lyr>"
                     || tk == "<sys_lyr"
                     || tk.starts_with("<sys_lyr:")
+                    || (!has_closer && is_barline_token(tk))
                     || matches!(
                         tk,
                         "<harm>"
@@ -4980,13 +5047,15 @@ fn decode_inner(
                         || nt.starts_with("<sys_lyr:")
                         || matches!(
                             nt,
-                            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<numeral>" | "<part_name>"
                         )
                     {
                         j += 1;
+                        let nt_has_closer = span_has_closer_before_boundary(&toks, j);
                         while j < toks.len()
                             && toks[j] != "</text_span>"
                             && !matches!(toks[j], "<sys>" | "<page>" | "<eos>")
+                            && (nt_has_closer || !is_barline_token(toks[j]))
                         {
                             j += 1;
                         }
@@ -6120,10 +6189,14 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if matches!(t, "time-single" | "time-denom-note" | "time-hidden") {
+        if matches!(
+            t,
+            "time-single" | "time-denom-note" | "time-denom-dotted-note" | "time-hidden"
+        ) {
             let sym = match t {
                 "time-single" => "single-number",
                 "time-denom-note" => "note",
+                "time-denom-dotted-note" => "dotted-note",
                 _ => "hidden",
             };
             if t == "time-hidden" {
@@ -6570,9 +6643,10 @@ fn decode_inner(
         }
         if let Some(short) = t.strip_prefix("dyn-") {
             match short {
-                "pppp" | "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff" | "fff" | "ffff"
-                | "fp" | "sf" | "sp" | "spp" | "sff" | "sfp" | "sfpp" | "sfz" | "fz" | "rf"
-                | "rfz" | "sffz" | "pf" | "n" => {
+                "pppppp" | "ppppp" | "pppp" | "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff"
+                | "fff" | "ffff" | "fffff" | "ffffff" | "fp" | "ffp" | "sf" | "sp" | "spp"
+                | "sff" | "sfp" | "sfpp" | "sfz" | "sfzp" | "fz" | "rf" | "rfz" | "sffz"
+                | "pf" | "n" => {
                     let target_seg = resolve_target_seg(&toks, i + 1, seg);
                     let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
                     let eff_st = sys_staff_map
@@ -13762,5 +13836,81 @@ mod tests {
             2,
             "2-staff unchanged key-2 on system 2 must emit <KeySig> only once per staff:\n{mscx_multi}"
         );
+    }
+
+    #[test]
+    fn phase8_v4_tokens_decode_and_export_cleanly() {
+        let stream = "<schema:full> clef-G-2 key+0 time-denom-dotted-note time-2-4 \
+            segno-double dyn-ppppp voice-1 quarter C 5 pstr-7 stem-double \
+            quarter D 5 pstr-8 dyn-fffff bar \
+            coda-double time-denom-dotted-note time-6-8 dyn-ffp voice-1 quarter E 5 dot dyn-pppppp quarter F 5 dot dyn-ffffff bar \
+            dyn-sfzp voice-1 half G 5 dot nav-dss-al-fine bar \
+            nav-dss-al-coda half A 4 dot bar \
+            nav-ds-al-double-coda half B 4 dot bar \
+            nav-to-double-coda half C 5 dot bar-light-heavy";
+        let dec = decode_bekern(stream).expect("phase8 v4 decode");
+        assert_eq!(
+            dec.measure_attrs[0].full.as_deref().and_then(|f| f.time_symbol.as_deref()),
+            Some("dotted-note")
+        );
+        assert_eq!(dec.parts[0].notes[0].full.as_deref().and_then(|f| f.stem.as_deref()), Some("double"));
+        assert!(dec.parts[0].notes[0].articulations.contains(&"pstr-7".to_string()));
+        assert!(dec.parts[0].notes[1].articulations.contains(&"pstr-8".to_string()));
+
+        let (score, mut losses) = crate::parse_score(&dec).expect("parse phase8 score");
+        let xml = crate::to_musicxml(&score, &mut losses);
+        assert!(xml.contains("symbol=\"dotted-note\""), "missing dotted-note symbol:\n{xml}");
+        assert!(xml.contains("<ppppp/>"), "missing ppppp:\n{xml}");
+        assert!(xml.contains("<fffff/>"), "missing fffff:\n{xml}");
+        assert!(xml.contains("<pppppp/>"), "missing pppppp:\n{xml}");
+        assert!(xml.contains("<ffffff/>"), "missing ffffff:\n{xml}");
+        assert!(xml.contains("<sfzp/>"), "missing sfzp:\n{xml}");
+        assert!(xml.contains("<other-dynamics>ffp</other-dynamics>"), "missing ffp:\n{xml}");
+        assert!(xml.contains("<string>7</string>"), "missing pstr-7:\n{xml}");
+        assert!(xml.contains("<string>8</string>"), "missing pstr-8:\n{xml}");
+        assert!(xml.contains("<stem>double</stem>"), "missing stem-double:\n{xml}");
+        assert!(xml.contains("segnoSerpent2"), "missing segno-double:\n{xml}");
+        assert!(xml.contains("codaSquare"), "missing coda-double:\n{xml}");
+        assert!(xml.contains("D.S.S. al Fine"), "missing nav-dss-al-fine:\n{xml}");
+        assert!(xml.contains("D.S.S. al Coda"), "missing nav-dss-al-coda:\n{xml}");
+        assert!(xml.contains("D.S. al Double Coda"), "missing nav-ds-al-double-coda:\n{xml}");
+        assert!(xml.contains("To Double Coda"), "missing nav-to-double-coda:\n{xml}");
+    }
+
+    #[test]
+    fn unclosed_layer3_spans_break_on_closing_barlines_without_swallowing_notes() {
+        for opener in ["<harm>", "<tempo>", "<dir>", "<reh>", "<fb>", "<numeral>"] {
+            let stream = format!(
+                "<schema:full> clef-G-2 key+0 time-4-4 voice-1 whole C 4 {opener} @0 unclosed bar \
+                 voice-1 whole D 4 bar-light-heavy"
+            );
+            let (dec, warn) = super::decode_bekern_lenient(&stream).expect("lenient unclosed L3");
+            assert!(
+                warn.unclosed_spans >= 1,
+                "expected unclosed_spans >= 1 for {opener}: {warn:?}"
+            );
+            assert_eq!(
+                dec.parts[0].notes.len(),
+                2,
+                "unclosed {opener} swallowed measure 2 notes: {:?}",
+                dec.parts[0].notes
+            );
+            assert_eq!(dec.parts[0].notes[1].pitch.as_deref(), Some("D4"));
+        }
+
+        // <sys_lyr> unclosed before closing barline must also break cleanly.
+        let lyr_stream = "<schema:full> clef-G-2 key+0 time-4-4 voice-1 whole C 4 \
+            <sys_lyr> v=1 @0 unclosed bar voice-1 whole E 4 bar-light-heavy";
+        let (dec_lyr, warn_lyr) = super::decode_bekern_lenient(lyr_stream).expect("lenient unclosed lyr");
+        assert!(warn_lyr.unclosed_spans >= 1);
+        assert_eq!(dec_lyr.parts[0].notes.len(), 2);
+        assert_eq!(dec_lyr.parts[0].notes[1].pitch.as_deref(), Some("E4"));
+
+        // Closed span containing English word `bar` must NOT break prematurely!
+        let closed_stream = "<schema:full> clef-G-2 key+0 time-4-4 voice-1 whole C 4 \
+            <dir> @0 next bar key+5 </text_span> bar voice-1 whole F 4 bar-light-heavy";
+        let dec_closed = decode_bekern(closed_stream).expect("closed span with word bar");
+        assert_eq!(dec_closed.parts[0].notes.len(), 2);
+        assert_eq!(dec_closed.parts[0].notes[1].pitch.as_deref(), Some("F4"));
     }
 }

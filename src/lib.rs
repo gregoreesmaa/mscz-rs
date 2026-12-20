@@ -3254,7 +3254,9 @@ fn write_time_xml(
 fn write_navigation_xml(out: &mut String, nav: &str) {
     match nav {
         "Segno" => out.push_str("      <direction placement=\"above\"><direction-type><segno/></direction-type></direction>\n"),
+        "segno-double" => out.push_str("      <direction placement=\"above\"><direction-type><segno smufl=\"segnoSerpent2\"/></direction-type></direction>\n"),
         "Coda" => out.push_str("      <direction placement=\"above\"><direction-type><coda/></direction-type></direction>\n"),
+        "coda-double" => out.push_str("      <direction placement=\"above\"><direction-type><coda smufl=\"codaSquare\"/></direction-type></direction>\n"),
         "D.C." => out.push_str("      <direction placement=\"above\"><direction-type><words>D.C.</words></direction-type><sound dacapo=\"yes\"/></direction>\n"),
         "D.S." => out.push_str("      <direction placement=\"above\"><direction-type><words>D.S.</words></direction-type><sound dalsegno=\"yes\"/></direction>\n"),
         "Fine" => out.push_str("      <direction placement=\"above\"><direction-type><words>Fine</words></direction-type><sound fine=\"yes\"/></direction>\n"),
@@ -3262,7 +3264,11 @@ fn write_navigation_xml(out: &mut String, nav: &str) {
         "nav-dc-al-coda" => out.push_str("      <direction placement=\"above\"><direction-type><words>D.C. al Coda</words></direction-type><sound dacapo=\"yes\" tocoda=\"yes\"/></direction>\n"),
         "nav-ds-al-fine" => out.push_str("      <direction placement=\"above\"><direction-type><words>D.S. al Fine</words></direction-type><sound dalsegno=\"yes\" fine=\"yes\"/></direction>\n"),
         "nav-ds-al-coda" => out.push_str("      <direction placement=\"above\"><direction-type><words>D.S. al Coda</words></direction-type><sound dalsegno=\"yes\" tocoda=\"yes\"/></direction>\n"),
+        "nav-dss-al-fine" => out.push_str("      <direction placement=\"above\"><direction-type><words>D.S.S. al Fine</words></direction-type><sound dalsegno=\"yes\" fine=\"yes\"/></direction>\n"),
+        "nav-dss-al-coda" => out.push_str("      <direction placement=\"above\"><direction-type><words>D.S.S. al Coda</words></direction-type><sound dalsegno=\"yes\" tocoda=\"yes\"/></direction>\n"),
+        "nav-ds-al-double-coda" => out.push_str("      <direction placement=\"above\"><direction-type><words>D.S. al Double Coda</words></direction-type><sound dalsegno=\"yes\" tocoda=\"double-coda\"/></direction>\n"),
         "nav-to-coda" => out.push_str("      <direction placement=\"above\"><direction-type><words>To Coda</words></direction-type><sound tocoda=\"yes\"/></direction>\n"),
+        "nav-to-double-coda" => out.push_str("      <direction placement=\"above\"><direction-type><words>To Double Coda</words></direction-type><sound tocoda=\"double-coda\"/></direction>\n"),
         _ => {}
     }
 }
@@ -4384,12 +4390,29 @@ fn write_left_barline_xml(out: &mut String, barline_left: Option<&str>, volta: O
     out.push_str("</barline>\n");
 }
 
+fn repeat_count_for_measure(score: &Score, parts: &[&Part], m1: u32) -> Option<u32> {
+    let from_attr = |a: &MeasureAttr| -> Option<u32> {
+        a.timed_events.iter().rev().find_map(|te| {
+            if te.kind == "rep-count" {
+                te.value.trim().parse::<u32>().ok().filter(|&n| n > 0)
+            } else {
+                None
+            }
+        })
+    };
+    parts
+        .iter()
+        .find_map(|p| part_measure_attr(p, m1).and_then(from_attr))
+        .or_else(|| measure_attr(score, m1).and_then(from_attr))
+}
+
 /// Write a right `<barline>` carrying an optional bar style, closing volta `<ending>`,
 /// and/or backward `<repeat>` in MusicXML 3.1 DTD order (`<bar-style>`, `<ending>`, `<repeat>`).
 fn write_right_barline_xml(
     out: &mut String,
     style: Option<&str>,
     closing_volta: Option<(&str, &str)>,
+    repeat_times: Option<u32>,
 ) {
     let has_known_style = matches!(
         style,
@@ -4437,9 +4460,22 @@ fn write_right_barline_xml(
     }
     match style {
         Some("repeat-left") => out.push_str("<repeat direction=\"forward\"/>"),
-        Some("repeat-right") => out.push_str("<repeat direction=\"backward\"/>"),
+        Some("repeat-right") => {
+            if let Some(times) = repeat_times {
+                let _ = write!(out, "<repeat direction=\"backward\" times=\"{times}\"/>");
+            } else {
+                out.push_str("<repeat direction=\"backward\"/>");
+            }
+        }
         Some("repeat-both") => {
-            out.push_str("<repeat direction=\"backward\"/><repeat direction=\"forward\"/>")
+            if let Some(times) = repeat_times {
+                let _ = write!(
+                    out,
+                    "<repeat direction=\"backward\" times=\"{times}\"/><repeat direction=\"forward\"/>"
+                );
+            } else {
+                out.push_str("<repeat direction=\"backward\"/><repeat direction=\"forward\"/>");
+            }
         }
         _ => {}
     }
@@ -5114,10 +5150,12 @@ pub fn to_musicxml_version(
             } else {
                 None
             };
+            let rep_times = repeat_count_for_measure(score, &[part], m1);
             write_right_barline_xml(
                 &mut out,
                 barline_right,
                 closing_volta.as_ref().map(|(v, t)| (v.as_str(), *t)),
+                rep_times,
             );
             out.push_str("    </measure>\n");
         }
@@ -5597,10 +5635,12 @@ pub fn to_musicxml_version(
             } else {
                 None
             };
+            let rep_times = repeat_count_for_measure(score, &[part_hi, part_lo], m1);
             write_right_barline_xml(
                 &mut out,
                 barline_right,
                 closing_volta.as_ref().map(|(v, t)| (v.as_str(), *t)),
+                rep_times,
             );
             out.push_str("    </measure>\n");
         }
@@ -5628,6 +5668,7 @@ pub fn to_musicxml_version(
                 .iter()
                 .map(|&k| MeasureAccState::new(k))
                 .collect();
+            let mut open_volta: Option<String> = None;
             let mut display_num = 0usize;
             for m in 0..n_measures {
                 let m0 = windows.get(m).map(|&(a, _)| a).unwrap_or(0);
@@ -5801,6 +5842,18 @@ pub fn to_musicxml_version(
                         write_navigation_xml(&mut out, nav);
                     }
                 }
+                let barline_left = group_parts
+                    .iter()
+                    .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.barline_left.as_deref()))
+                    .or_else(|| s_attrs.and_then(|a| a.barline_left.as_deref()));
+                let volta = group_parts
+                    .iter()
+                    .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.volta.as_deref()))
+                    .or_else(|| s_attrs.and_then(|a| a.volta.as_deref()));
+                if let Some(v) = volta {
+                    open_volta = Some(v.to_string());
+                }
+                write_left_barline_xml(&mut out, barline_left, volta);
                 if !is_pickup && mlen != nominal_ticks {
                     out.push_str("      <direction><direction-type><other-direction print-object=\"no\">printed_meter_mismatch</other-direction></direction-type></direction>\n");
                 }
@@ -5884,7 +5937,48 @@ pub fn to_musicxml_version(
                         }
                     }
                 }
-                write_right_barline_xml(&mut out, s_attrs.and_then(|a| a.barline_right.as_deref()), None);
+                let barline_right = group_parts
+                    .iter()
+                    .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.barline_right.as_deref()))
+                    .or_else(|| s_attrs.and_then(|a| a.barline_right.as_deref()));
+                let next_has_volta = if m + 1 < n_measures {
+                    let nm1 = (m + 2) as u32;
+                    group_parts.iter().any(|sp| {
+                        part_measure_attr(sp, nm1)
+                            .and_then(|a| a.volta.as_deref())
+                            .is_some()
+                    }) || measure_attr(score, nm1)
+                        .and_then(|a| a.volta.as_deref())
+                        .is_some()
+                } else {
+                    false
+                };
+                let explicit_volta_stop = m_full.and_then(|f| f.volta_stop.as_deref());
+                let closing_volta = if let Some(vstop) = explicit_volta_stop {
+                    let vnum = open_volta.take().unwrap_or_else(|| "1".to_string());
+                    Some((vnum, vstop))
+                } else if open_volta.is_some() {
+                    if matches!(barline_right, Some("repeat-right" | "repeat-both")) {
+                        open_volta.take().map(|v| (v, "stop"))
+                    } else if m + 1 == n_measures
+                        || next_has_volta
+                        || matches!(barline_right, Some("light-heavy" | "double"))
+                    {
+                        open_volta.take().map(|v| (v, "discontinue"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let gp_refs: Vec<&Part> = group_parts.iter().collect();
+                let rep_times = repeat_count_for_measure(score, &gp_refs, m1);
+                write_right_barline_xml(
+                    &mut out,
+                    barline_right,
+                    closing_volta.as_ref().map(|(v, t)| (v.as_str(), *t)),
+                    rep_times,
+                );
                 out.push_str("    </measure>\n");
             }
             out.push_str("  </part>\n");
@@ -6918,7 +7012,8 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 attrs.and_then(|a| a.barline_right.as_deref()),
                 Some("repeat-right" | "repeat-both")
             ) {
-                out.push_str("        <endRepeat>2</endRepeat>\n");
+                let times = repeat_count_for_measure(score, &[part], m1).unwrap_or(2);
+                let _ = writeln!(out, "        <endRepeat>{times}</endRepeat>");
             }
 
             // MuseScore 4 enforces a hard maximum of 4 voices per Staff;
@@ -10428,5 +10523,64 @@ mod tests {
             "0-tup-* bekern stream must emit ZERO <tuplet>:\n{xml_bk}"
         );
         assert!(!has_errors(&validate_musicxml(&xml_bk)));
+    }
+
+    #[test]
+    fn three_staff_part_exports_left_right_barlines_voltas_and_repeat_times() {
+        let stream = "<schema:full> <part> <part_name> Organ </text_span> \
+            <staff-def> clef-G-2 key+0 time-4-4 \
+            <staff-def> clef-G-2 key+0 \
+            <staff-def> clef-F-4 key+0 \
+            bar-repeat-left volta-1 rep-count 3 \
+            voice-1 whole C 5 <staff> voice-1 whole E 4 <staff> voice-1 whole C 3 bar-repeat-right \
+            volta-2 voice-1 whole D 5 <staff> voice-1 whole F 4 <staff> voice-1 whole D 3 bar-light-heavy";
+        let dec = crate::decode::decode_bekern(stream).expect("decode 3-staff organ");
+        let (sc, mut losses) = parse_score(&dec).expect("parse 3-staff organ");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(
+            xml.contains("<barline location=\"left\"><bar-style>heavy-light</bar-style><ending number=\"1\" type=\"start\"/><repeat direction=\"forward\"/></barline>"),
+            "missing left barline + volta-1 start on >=3-staff part:\n{xml}"
+        );
+        assert!(
+            xml.contains("<barline location=\"right\"><bar-style>light-heavy</bar-style><ending number=\"1\" type=\"stop\"/><repeat direction=\"backward\" times=\"3\"/></barline>"),
+            "missing closing volta-1 stop or times=\"3\" on >=3-staff part:\n{xml}"
+        );
+        assert!(
+            xml.contains("<barline location=\"left\"><ending number=\"2\" type=\"start\"/></barline>"),
+            "missing volta-2 start on >=3-staff part:\n{xml}"
+        );
+        assert!(
+            xml.contains("<barline location=\"right\"><bar-style>light-heavy</bar-style><ending number=\"2\" type=\"discontinue\"/></barline>"),
+            "missing volta-2 discontinue on >=3-staff part:\n{xml}"
+        );
+        assert!(!has_errors(&validate_musicxml(&xml)));
+
+        let mscx = to_mscx(&sc, &mut LossTable::default());
+        assert!(
+            mscx.contains("<endRepeat>3</endRepeat>"),
+            "MSCX must emit <endRepeat>3</endRepeat> when rep-count 3 is present:\n{mscx}"
+        );
+    }
+
+    #[test]
+    fn single_and_two_staff_repeat_times_export_musicxml_and_mscx() {
+        let bekern_1 = "<schema:full> clef-G-2 key+0 time-4-4 rep-count 4 voice-1 whole C 5 bar-repeat-right \
+            voice-1 whole D 5 bar-repeat-right";
+        let dec1 = crate::decode::decode_bekern(bekern_1).expect("decode 1-staff rep-count");
+        let (sc1, mut l1) = parse_score(&dec1).expect("parse 1-staff rep-count");
+        let xml1 = to_musicxml(&sc1, &mut l1);
+        assert!(xml1.contains("<repeat direction=\"backward\" times=\"4\"/>"), "1-staff xml:\n{xml1}");
+        let mscx1 = to_mscx(&sc1, &mut LossTable::default());
+        assert!(mscx1.contains("<endRepeat>4</endRepeat>"), "1-staff mscx:\n{mscx1}");
+        assert!(mscx1.contains("<endRepeat>2</endRepeat>"), "default mscx:\n{mscx1}");
+
+        let bekern_2 = "<schema:full> <group> brace <part> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 \
+            rep-count 5 voice-1 whole C 5 <staff> voice-1 whole C 3 bar-repeat-right";
+        let dec2 = crate::decode::decode_bekern(bekern_2).expect("decode 2-staff rep-count");
+        let (sc2, mut l2) = parse_score(&dec2).expect("parse 2-staff rep-count");
+        let xml2 = to_musicxml(&sc2, &mut l2);
+        assert!(xml2.contains("<repeat direction=\"backward\" times=\"5\"/>"), "2-staff xml:\n{xml2}");
+        let mscx2 = to_mscx(&sc2, &mut LossTable::default());
+        assert!(mscx2.contains("<endRepeat>5</endRepeat>"), "2-staff mscx:\n{mscx2}");
     }
 }

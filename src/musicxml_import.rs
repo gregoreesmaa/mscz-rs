@@ -1952,7 +1952,22 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             pend_v4_dirs.push(format!("bar-mid:{st}"));
                         }
                         if let Some(cnt) = b.repeat_times {
-                            pend_v4_dirs.push(format!("rep-count:{cnt}"));
+                            let tok = format!("rep-count:{cnt}");
+                            match last_plain {
+                                Some(idx) if out.get(idx).map(|e| e.measure) == Some(measure) => {
+                                    let f = out[idx]
+                                        .full
+                                        .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()));
+                                    if !f.v4_directions.iter().any(|d| d == &tok) {
+                                        f.v4_directions.push(tok);
+                                    }
+                                }
+                                _ => {
+                                    if !pend_v4_dirs.iter().any(|d| d == &tok) {
+                                        pend_v4_dirs.push(tok);
+                                    }
+                                }
+                            }
                         }
                         if let Some(tok) = left_barline_token(&b) {
                             pend_bleft = Some(tok);
@@ -2039,7 +2054,23 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                 }
                             }
                         }
+                        let is_tab_clef = cur_clefs
+                            .get(&local)
+                            .is_some_and(|&(sign, _, _)| sign == 'T');
                         let mut full_ext = n.full;
+                        if !is_tab_clef {
+                            if let Some(f) = full_ext.as_deref_mut() {
+                                if f.tab_fret.is_none() {
+                                    if let Some(s) = f.tab_string.filter(|&s| (1..=8).contains(&s)) {
+                                        f.tab_string = None;
+                                        let ptok = format!("pstr-{s}");
+                                        if !f.v4_articulations.iter().any(|a| a == &ptok) {
+                                            f.v4_articulations.push(ptok);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if let Some(abs_st) = xstaff_abs {
                             full_ext
                                 .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()))
@@ -2839,7 +2870,15 @@ fn measure_items(meas: &str) -> Vec<Item> {
         // notes and the divisions that followed).
         if rest.starts_with("</measure>") {
             break;
-        } else if rest.starts_with("<attributes") {
+        } else if rest.starts_with("<attributes")
+            && is_tag_boundary(rest.as_bytes().get("<attributes".len()).copied())
+        {
+            if let Some(gt) = rest.find('>') {
+                if rest[..=gt].ends_with("/>") {
+                    rest = &rest[gt + 1..];
+                    continue;
+                }
+            }
             let end = rest
                 .find("</attributes>")
                 .map(|q| q + "</attributes>".len());
@@ -2865,7 +2904,15 @@ fn measure_items(meas: &str) -> Vec<Item> {
                 out.push(Item::NewSystem);
             }
             rest = &rest[e..];
-        } else if rest.starts_with("<note") {
+        } else if rest.starts_with("<note")
+            && is_tag_boundary(rest.as_bytes().get("<note".len()).copied())
+        {
+            if let Some(gt) = rest.find('>') {
+                if rest[..=gt].ends_with("/>") {
+                    rest = &rest[gt + 1..];
+                    continue;
+                }
+            }
             let e = rest.find("</note>").map(|q| q + "</note>".len());
             if let Some(e) = end_some(e) {
                 out.push(Item::Note(parse_note(&rest[..e])));
@@ -2873,7 +2920,15 @@ fn measure_items(meas: &str) -> Vec<Item> {
             } else {
                 break;
             }
-        } else if rest.starts_with("<backup>") || rest.starts_with("<backup ") {
+        } else if rest.starts_with("<backup")
+            && is_tag_boundary(rest.as_bytes().get("<backup".len()).copied())
+        {
+            if let Some(gt) = rest.find('>') {
+                if rest[..=gt].ends_with("/>") {
+                    rest = &rest[gt + 1..];
+                    continue;
+                }
+            }
             let e = rest.find("</backup>").map(|q| q + "</backup>".len());
             if let Some(e) = end_some(e) {
                 let d = tag_text(&rest[..e], "duration")
@@ -2884,7 +2939,15 @@ fn measure_items(meas: &str) -> Vec<Item> {
             } else {
                 break;
             }
-        } else if rest.starts_with("<forward>") || rest.starts_with("<forward ") {
+        } else if rest.starts_with("<forward")
+            && is_tag_boundary(rest.as_bytes().get("<forward".len()).copied())
+        {
+            if let Some(gt) = rest.find('>') {
+                if rest[..=gt].ends_with("/>") {
+                    rest = &rest[gt + 1..];
+                    continue;
+                }
+            }
             let e = rest.find("</forward>").map(|q| q + "</forward>".len());
             if let Some(e) = end_some(e) {
                 let d = tag_text(&rest[..e], "duration")
@@ -2895,7 +2958,15 @@ fn measure_items(meas: &str) -> Vec<Item> {
             } else {
                 break;
             }
-        } else if rest.starts_with("<direction") {
+        } else if rest.starts_with("<direction")
+            && is_tag_boundary(rest.as_bytes().get("<direction".len()).copied())
+        {
+            if let Some(gt) = rest.find('>') {
+                if rest[..=gt].ends_with("/>") {
+                    rest = &rest[gt + 1..];
+                    continue;
+                }
+            }
             match rest.find("</direction>") {
                 Some(q) => {
                     let e = q + "</direction>".len();
@@ -2909,7 +2980,15 @@ fn measure_items(meas: &str) -> Vec<Item> {
                     None => break,
                 },
             }
-        } else if rest.starts_with("<barline") {
+        } else if rest.starts_with("<barline")
+            && is_tag_boundary(rest.as_bytes().get("<barline".len()).copied())
+        {
+            if let Some(gt) = rest.find('>') {
+                if rest[..=gt].ends_with("/>") {
+                    rest = &rest[gt + 1..];
+                    continue;
+                }
+            }
             match rest.find("</barline>") {
                 Some(q) => {
                     let e = q + "</barline>".len();
@@ -2925,7 +3004,15 @@ fn measure_items(meas: &str) -> Vec<Item> {
                     None => break,
                 },
             }
-        } else if rest.starts_with("<harmony") {
+        } else if rest.starts_with("<harmony")
+            && is_tag_boundary(rest.as_bytes().get("<harmony".len()).copied())
+        {
+            if let Some(gt) = rest.find('>') {
+                if rest[..=gt].ends_with("/>") {
+                    rest = &rest[gt + 1..];
+                    continue;
+                }
+            }
             match rest.find("</harmony>") {
                 Some(q) => {
                     let e = q + "</harmony>".len();
@@ -2943,7 +3030,15 @@ fn measure_items(meas: &str) -> Vec<Item> {
                     None => break,
                 },
             }
-        } else if rest.starts_with("<figured-bass") {
+        } else if rest.starts_with("<figured-bass")
+            && is_tag_boundary(rest.as_bytes().get("<figured-bass".len()).copied())
+        {
+            if let Some(gt) = rest.find('>') {
+                if rest[..=gt].ends_with("/>") {
+                    rest = &rest[gt + 1..];
+                    continue;
+                }
+            }
             match rest.find("</figured-bass>") {
                 Some(q) => {
                     let e = q + "</figured-bass>".len();
@@ -3989,6 +4084,7 @@ fn parse_note(s: &str) -> NoteEv {
         "up" => Some("stem-up".to_string()),
         "down" => Some("stem-down".to_string()),
         "none" => Some("stem-none".to_string()),
+        "double" => Some("stem-double".to_string()),
         "sprechgesang" | "sprech" => Some("stem-sprech".to_string()),
         _ => None,
     });
@@ -4764,8 +4860,10 @@ fn notation_dyn_token_name(tag: &str) -> Option<String> {
         return Some(t.to_string());
     }
     match tag {
-        "pppp" | "ppp" | "fff" | "ffff" | "fp" | "sf" | "sfp" | "sfpp" | "sffz" | "fz" | "rf"
-        | "rfz" | "pf" | "n" => Some(format!("dyn-{tag}")),
+        "pppppp" | "ppppp" | "pppp" | "ppp" | "fff" | "ffff" | "fffff" | "ffffff" | "fp"
+        | "ffp" | "sf" | "sfp" | "sfpp" | "sfzp" | "sffz" | "fz" | "rf" | "rfz" | "pf" | "n" => {
+            Some(format!("dyn-{tag}"))
+        }
         _ => None,
     }
 }
@@ -4798,7 +4896,18 @@ fn parse_direction(s: &str) -> DirEv {
     let is_v4_dyn = |tok: &str| {
         matches!(
             tok,
-            "dyn-pppp" | "dyn-ffff" | "dyn-rf" | "dyn-sfpp" | "dyn-pf" | "dyn-n"
+            "dyn-pppp"
+                | "dyn-ppppp"
+                | "dyn-pppppp"
+                | "dyn-ffff"
+                | "dyn-fffff"
+                | "dyn-ffffff"
+                | "dyn-ffp"
+                | "dyn-rf"
+                | "dyn-sfpp"
+                | "dyn-sfzp"
+                | "dyn-pf"
+                | "dyn-n"
         )
     };
     for dt in &visible_containers {
@@ -5046,30 +5155,56 @@ fn parse_direction(s: &str) -> DirEv {
                 }
             }
         }
-        if blocks_inclusive(dt, "segno")
-            .into_iter()
-            .any(|b| !is_hidden_element(b))
-            && !navigation.iter().any(|n| n == "Segno")
-        {
-            navigation.push("Segno".to_string());
+        for sg in blocks_inclusive(dt, "segno") {
+            if is_hidden_element(sg) {
+                continue;
+            }
+            let oe = sg.find('>').unwrap_or(sg.len());
+            let smufl = attr_value(&sg[..oe], "smufl")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if smufl.contains("double") || smufl == "segnoserpent2" || smufl == "segnoserpent1" {
+                if !v4_directions.iter().any(|n| n == "segno-double") {
+                    v4_directions.push("segno-double".to_string());
+                }
+            }
+            if !navigation.iter().any(|n| n == "Segno") {
+                navigation.push("Segno".to_string());
+            }
         }
-        if blocks_inclusive(dt, "coda")
-            .into_iter()
-            .any(|b| !is_hidden_element(b))
-            && !navigation.iter().any(|n| n == "Coda")
-        {
-            navigation.push("Coda".to_string());
+        for cd in blocks_inclusive(dt, "coda") {
+            if is_hidden_element(cd) {
+                continue;
+            }
+            let oe = cd.find('>').unwrap_or(cd.len());
+            let smufl = attr_value(&cd[..oe], "smufl")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if smufl.contains("double") || smufl.contains("square") {
+                if !v4_directions.iter().any(|n| n == "coda-double") {
+                    v4_directions.push("coda-double".to_string());
+                }
+            }
+            if !navigation.iter().any(|n| n == "Coda") {
+                navigation.push("Coda".to_string());
+            }
         }
     }
+    let has_tocoda = s.contains("tocoda=\"yes\"") || s.contains("tocoda=\"coda\"");
+    let has_double_tocoda = s.contains("tocoda=\"double-coda\"") || s.contains("tocoda=\"coda-coda\"");
     if s.contains("dacapo=\"yes\"") && s.contains("fine=\"yes\"") {
         v4_directions.push("nav-dc-al-fine".to_string());
-    } else if s.contains("dacapo=\"yes\"") && s.contains("tocoda=\"yes\"") {
+    } else if s.contains("dacapo=\"yes\"") && (has_tocoda || has_double_tocoda) {
         v4_directions.push("nav-dc-al-coda".to_string());
     } else if s.contains("dalsegno=\"yes\"") && s.contains("fine=\"yes\"") {
         v4_directions.push("nav-ds-al-fine".to_string());
-    } else if s.contains("dalsegno=\"yes\"") && s.contains("tocoda=\"yes\"") {
+    } else if s.contains("dalsegno=\"yes\"") && has_double_tocoda {
+        v4_directions.push("nav-ds-al-double-coda".to_string());
+    } else if s.contains("dalsegno=\"yes\"") && has_tocoda {
         v4_directions.push("nav-ds-al-coda".to_string());
-    } else if s.contains("tocoda=\"yes\"") {
+    } else if has_double_tocoda {
+        v4_directions.push("nav-to-double-coda".to_string());
+    } else if has_tocoda {
         v4_directions.push("nav-to-coda".to_string());
     }
     if s.contains("dacapo=\"yes\"") {
@@ -5078,7 +5213,7 @@ fn parse_direction(s: &str) -> DirEv {
     if s.contains("dalsegno=\"yes\"") {
         navigation.push("D.S.".to_string());
     }
-    if s.contains("fine=\"yes\"") {
+    if s.contains("fine=\"yes\"") && !s.contains("dacapo=\"yes\"") && !s.contains("dalsegno=\"yes\"") {
         navigation.push("Fine".to_string());
     }
     let mut inst_change = None;
@@ -5270,22 +5405,63 @@ fn parse_direction(s: &str) -> DirEv {
             if !v4_directions.iter().any(|n| n == "nav-dc-al-coda") {
                 v4_directions.push("nav-dc-al-coda".to_string());
             }
+        } else if wl == "d.s.s. al fine" || wl == "dal segno segno al fine" {
+            if !navigation.iter().any(|n| n == "D.S.") {
+                navigation.push("D.S.".to_string());
+            }
+            v4_directions.retain(|n| n != "nav-ds-al-fine");
+            if !v4_directions.iter().any(|n| n == "nav-dss-al-fine") {
+                v4_directions.push("nav-dss-al-fine".to_string());
+            }
+        } else if wl == "d.s.s. al coda" || wl == "dal segno segno al coda" {
+            if !navigation.iter().any(|n| n == "D.S.") {
+                navigation.push("D.S.".to_string());
+            }
+            v4_directions.retain(|n| n != "nav-ds-al-coda");
+            if !v4_directions.iter().any(|n| n == "nav-dss-al-coda") {
+                v4_directions.push("nav-dss-al-coda".to_string());
+            }
+        } else if wl == "d.s. al double coda"
+            || wl == "dal segno al double coda"
+            || wl == "d.s. al coda coda"
+            || wl == "dal segno al coda coda"
+        {
+            if !navigation.iter().any(|n| n == "D.S.") {
+                navigation.push("D.S.".to_string());
+            }
+            v4_directions.retain(|n| n != "nav-ds-al-coda");
+            if !v4_directions.iter().any(|n| n == "nav-ds-al-double-coda") {
+                v4_directions.push("nav-ds-al-double-coda".to_string());
+            }
         } else if wl == "d.s. al fine" || wl == "dal segno al fine" {
             if !navigation.iter().any(|n| n == "D.S.") {
                 navigation.push("D.S.".to_string());
             }
-            if !v4_directions.iter().any(|n| n == "nav-ds-al-fine") {
+            if !v4_directions.iter().any(|n| n == "nav-ds-al-fine")
+                && !v4_directions.iter().any(|n| n == "nav-dss-al-fine")
+            {
                 v4_directions.push("nav-ds-al-fine".to_string());
             }
         } else if wl == "d.s. al coda" || wl == "dal segno al coda" {
             if !navigation.iter().any(|n| n == "D.S.") {
                 navigation.push("D.S.".to_string());
             }
-            if !v4_directions.iter().any(|n| n == "nav-ds-al-coda") {
+            if !v4_directions.iter().any(|n| n == "nav-ds-al-coda")
+                && !v4_directions.iter().any(|n| n == "nav-dss-al-coda")
+                && !v4_directions.iter().any(|n| n == "nav-ds-al-double-coda")
+            {
                 v4_directions.push("nav-ds-al-coda".to_string());
             }
+        } else if wl == "to double coda" || wl == "to coda coda" {
+            v4_directions.retain(|n| n != "nav-to-coda");
+            if !v4_directions.iter().any(|n| n == "nav-to-double-coda") {
+                v4_directions.push("nav-to-double-coda".to_string());
+            }
+            text_spans.push(("<dir>".to_string(), wt.to_string()));
         } else if wl == "to coda" {
-            if !v4_directions.iter().any(|n| n == "nav-to-coda") {
+            if !v4_directions.iter().any(|n| n == "nav-to-coda")
+                && !v4_directions.iter().any(|n| n == "nav-to-double-coda")
+            {
                 v4_directions.push("nav-to-coda".to_string());
             }
             text_spans.push(("<dir>".to_string(), wt.to_string()));
@@ -7133,6 +7309,97 @@ mod tests {
                 out_xml.contains(r#"<staff-tuning line="1"><tuning-step>G</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>"#),
                 "missing lute tuning XML:\n{out_xml}"
             );
+        }
+    }
+
+    #[test]
+    fn self_closing_measure_elements_do_not_swallow_following_notes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <attributes/>
+      <note/>
+      <backup/>
+      <forward/>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <attributes/>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let evs = bekern_events(xml).expect("import self-closing tags");
+        let pitched: Vec<_> = evs.iter().filter_map(|e| e.pitch).collect();
+        assert_eq!(pitched.len(), 2, "self-closing tags swallowed notes: {evs:?}");
+        assert_eq!(pitched[0].0, 'C');
+        assert_eq!(pitched[1].0, 'D');
+    }
+
+    #[test]
+    fn phase8_v4_import_and_no_phantom_fine_roundtrip() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Guitar</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time symbol="dotted-note"><beats>2</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="above"><direction-type><segno smufl="segnoSerpent2"/></direction-type></direction>
+      <direction placement="below"><direction-type><dynamics><ppppp/></dynamics></direction-type></direction>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type><stem>double</stem><notations><technical><string>7</string></technical></notations></note>
+    </measure>
+    <measure number="2">
+      <direction placement="above"><direction-type><coda smufl="codaSquare"/></direction-type></direction>
+      <direction placement="below"><direction-type><dynamics><other-dynamics>ffp</other-dynamics></dynamics></direction-type></direction>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type><notations><technical><string>8</string></technical></notations></note>
+    </measure>
+    <measure number="3">
+      <direction placement="above"><direction-type><words>D.S.S. al Fine</words></direction-type><sound dalsegno="yes" fine="yes"/></direction>
+      <direction placement="below"><direction-type><dynamics><sfzp/></dynamics></direction-type></direction>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type></note>
+      <barline location="right"><bar-style>light-heavy</bar-style><repeat direction="backward" times="3"/></barline>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let evs = bekern_events(xml).expect("import phase8");
+        let hds = staff_headers(xml).expect("headers phase8");
+        #[cfg(feature = "bekern")]
+        {
+            let (toks, _) = crate::bekern::to_bekern_v4(&evs, &hds).expect("v4 emit");
+            let joined = toks.join(" ");
+            assert!(toks.iter().any(|t| t == "time-denom-dotted-note"), "missing time-denom-dotted-note: {joined}");
+            assert!(toks.iter().any(|t| t == "segno-double"), "missing segno-double: {joined}");
+            assert!(toks.iter().any(|t| t == "coda-double"), "missing coda-double: {joined}");
+            assert!(!toks.iter().any(|t| t == "Segno"), "phantom Segno alongside segno-double: {joined}");
+            assert!(!toks.iter().any(|t| t == "Coda"), "phantom Coda alongside coda-double: {joined}");
+            assert!(toks.iter().any(|t| t == "dyn-ppppp"), "missing dyn-ppppp: {joined}");
+            assert!(toks.iter().any(|t| t == "dyn-ffp"), "missing dyn-ffp: {joined}");
+            assert!(toks.iter().any(|t| t == "dyn-sfzp"), "missing dyn-sfzp: {joined}");
+            assert!(toks.iter().any(|t| t == "stem-double"), "missing stem-double: {joined}");
+            assert!(toks.iter().any(|t| t == "pstr-7"), "missing pstr-7: {joined}");
+            assert!(toks.iter().any(|t| t == "pstr-8"), "missing pstr-8: {joined}");
+            assert!(toks.iter().any(|t| t == "nav-dss-al-fine"), "missing nav-dss-al-fine: {joined}");
+            assert!(!toks.iter().any(|t| t == "Fine"), "phantom Fine emitted with nav-dss-al-fine: {joined}");
+            assert!(!toks.iter().any(|t| t == "D.S."), "phantom D.S. emitted with nav-dss-al-fine: {joined}");
+            assert!(joined.contains("rep-count 3"), "missing rep-count 3 in m3: {joined}");
+
+            let dec = crate::decode::decode_bekern(&joined).expect("decode phase8");
+            let (sc, mut losses) = crate::parse_score(&dec).expect("parse phase8");
+            let out_xml = crate::to_musicxml(&sc, &mut losses);
+            assert!(out_xml.contains("times=\"3\""), "missing times=3 in MusicXML:\n{out_xml}");
         }
     }
 }

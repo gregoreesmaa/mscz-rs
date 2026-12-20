@@ -281,8 +281,11 @@ fn emit_time_tokens(
         Some("single-number") => {
             out.push("time-single".to_string());
         }
-        Some("note") | Some("dotted-note") => {
+        Some("note") => {
             out.push("time-denom-note".to_string());
+        }
+        Some("dotted-note") => {
+            out.push("time-denom-dotted-note".to_string());
         }
         Some("hidden") => {
             out.push("time-hidden".to_string());
@@ -881,6 +884,65 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
         }
     }
 
+    fn count_sys_header_clefs(toks: &[&str], mut k: usize) -> usize {
+        let mut count = 0usize;
+        while k < toks.len() && is_header_tok(toks[k]) {
+            let t = toks[k];
+            if t == "<score_meta>" {
+                k += 1;
+                while k < toks.len() {
+                    let p = toks[k];
+                    k += 1;
+                    if p == "</score_meta>" {
+                        break;
+                    }
+                }
+            } else if t == "<part_name>" {
+                k += 1;
+                while k < toks.len() {
+                    let ptk = toks[k];
+                    if ptk == "</text_span>" {
+                        k += 1;
+                        break;
+                    }
+                    if matches!(
+                        ptk,
+                        "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>" | "<page>"
+                    ) || ptk.starts_with("clef-")
+                        || is_barline_tok(ptk)
+                    {
+                        break;
+                    }
+                    k += 1;
+                }
+            } else if t == "time-open" {
+                k += 1;
+                while k < toks.len() {
+                    let tk = toks[k];
+                    k += 1;
+                    if tk == "time-close" {
+                        break;
+                    }
+                }
+            } else if t == "<transpose>" {
+                if k + 2 < toks.len()
+                    && toks[k + 1].parse::<i32>().is_ok()
+                    && toks[k + 2].parse::<i32>().is_ok()
+                {
+                    k += 3;
+                } else {
+                    k += 1;
+                }
+            } else {
+                if t.starts_with("clef-") {
+                    count += 1;
+                }
+                k += 1;
+            }
+        }
+        count
+    }
+
     for page in pages {
         let mut toks: Vec<&str> = Vec::new();
         for tok in page.split_whitespace() {
@@ -1063,6 +1125,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 // Page p has its own opening clef(s): walk `toks[..hdr_end]` and
                 // inject any omitted per-staff key, transpose, or score time-sig
                 // right after the corresponding staff's header items (never before `<schema:*>`).
+                let is_cutaway_page = !active_clefs.is_empty() && page_clefs.len() < active_clefs.len();
                 let mut cur_st: Option<usize> = None;
                 let mut st_has_key = false;
                 let mut st_has_tr = false;
@@ -1072,13 +1135,14 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                     st: usize,
                     has_k: bool,
                     has_tr: bool,
+                    is_cutaway: bool,
                     time_done: &mut bool,
                     active_keys: &[Option<&'a str>],
                     active_time: &[&'a str],
                     parity: usize,
                     active_transposes: &[Option<(&'a str, &'a str)>],
                 ) {
-                    if !has_k {
+                    if !has_k && !is_cutaway {
                         if let Some(k) = active_keys.get(st).copied().flatten() {
                             out.push(k);
                         }
@@ -1092,7 +1156,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                         *time_done = true;
                     }
-                    if !has_tr {
+                    if !has_tr && !is_cutaway {
                         if let Some((dia, chr)) = active_transposes.get(st).copied().flatten() {
                             out.push("<transpose>");
                             out.push(dia);
@@ -1124,6 +1188,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                                     st,
                                     st_has_key,
                                     st_has_tr,
+                                    is_cutaway_page,
                                     &mut time_injected,
                                     &active_keys,
                                     &active_time,
@@ -1156,7 +1221,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                     } else if t == "<transpose>" {
                         if let Some(st) = cur_st {
-                            if !st_has_key {
+                            if !st_has_key && !is_cutaway_page {
                                 if let Some(k) = active_keys.get(st).copied().flatten() {
                                     page_out.push(k);
                                 }
@@ -1198,7 +1263,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         hi += 1;
                     } else if t == "time-open" {
                         if let Some(st) = cur_st {
-                            if !st_has_key {
+                            if !st_has_key && !is_cutaway_page {
                                 if let Some(k) = active_keys.get(st).copied().flatten() {
                                     page_out.push(k);
                                 }
@@ -1218,7 +1283,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                     } else if t.starts_with("time-") {
                         if let Some(st) = cur_st {
-                            if !st_has_key {
+                            if !st_has_key && !is_cutaway_page {
                                 if let Some(k) = active_keys.get(st).copied().flatten() {
                                     page_out.push(k);
                                 }
@@ -1239,6 +1304,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         st,
                         st_has_key,
                         st_has_tr,
+                        is_cutaway_page,
                         &mut time_injected,
                         &active_keys,
                         &active_time,
@@ -1292,12 +1358,18 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
         let mut in_sys_header = true;
         let mut hdr_clef_pos = 0usize;
         let mut body_staff = 0usize;
+        let mut cur_sys_is_cutaway = {
+            let c = count_sys_header_clefs(&page_out, 0);
+            c > 0 && c < active_clefs.len()
+        };
         while idx < page_out.len() {
             let tok = page_out[idx];
             if tok == "<sys>" || tok == "<page>" {
                 in_sys_header = true;
                 hdr_clef_pos = 0;
                 body_staff = 0;
+                let c = count_sys_header_clefs(&page_out, idx + 1);
+                cur_sys_is_cutaway = c > 0 && c < active_clefs.len();
                 idx += 1;
                 continue;
             }
@@ -1358,21 +1430,25 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 } else if tok == "<group-stop>" || is_tab_tuning_tok(tok) {
                     idx += 1;
                 } else if tok.starts_with("clef-") {
-                    if hdr_clef_pos < active_clefs.len() {
-                        active_clefs[hdr_clef_pos] = tok;
-                    } else {
-                        active_clefs.push(tok);
-                        active_keys.push(None);
-                        active_transposes.push(None);
+                    if !cur_sys_is_cutaway {
+                        if hdr_clef_pos < active_clefs.len() {
+                            active_clefs[hdr_clef_pos] = tok;
+                        } else {
+                            active_clefs.push(tok);
+                            active_keys.push(None);
+                            active_transposes.push(None);
+                        }
                     }
                     hdr_clef_pos += 1;
                     idx += 1;
                 } else if is_key_tok(tok) {
-                    let st = hdr_clef_pos.saturating_sub(1);
-                    if active_keys.len() <= st {
-                        active_keys.resize(st + 1, None);
+                    if !cur_sys_is_cutaway {
+                        let st = hdr_clef_pos.saturating_sub(1);
+                        if active_keys.len() <= st {
+                            active_keys.resize(st + 1, None);
+                        }
+                        active_keys[st] = Some(tok);
                     }
-                    active_keys[st] = Some(tok);
                     idx += 1;
                 } else if tok == "time-open" {
                     let start_t = idx;
@@ -1405,11 +1481,13 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         page_out.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
                         page_out.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
                     ) {
-                        let st = hdr_clef_pos.saturating_sub(1);
-                        if active_transposes.len() <= st {
-                            active_transposes.resize(st + 1, None);
+                        if !cur_sys_is_cutaway {
+                            let st = hdr_clef_pos.saturating_sub(1);
+                            if active_transposes.len() <= st {
+                                active_transposes.resize(st + 1, None);
+                            }
+                            active_transposes[st] = Some((dia, chr));
                         }
-                        active_transposes[st] = Some((dia, chr));
                         idx += 3;
                     } else {
                         idx += 1;
@@ -1491,21 +1569,25 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
             } else if tok == "<staff>" {
                 body_staff += 1;
             } else if tok.starts_with("clef-") {
-                if body_staff >= active_clefs.len() {
-                    active_clefs.resize(body_staff + 1, "clef-G-2");
-                }
-                active_clefs[body_staff] = tok;
-                if active_keys.len() < active_clefs.len() {
-                    active_keys.resize(active_clefs.len(), None);
-                }
-                if active_transposes.len() < active_clefs.len() {
-                    active_transposes.resize(active_clefs.len(), None);
+                if !cur_sys_is_cutaway {
+                    if body_staff >= active_clefs.len() {
+                        active_clefs.resize(body_staff + 1, "clef-G-2");
+                    }
+                    active_clefs[body_staff] = tok;
+                    if active_keys.len() < active_clefs.len() {
+                        active_keys.resize(active_clefs.len(), None);
+                    }
+                    if active_transposes.len() < active_clefs.len() {
+                        active_transposes.resize(active_clefs.len(), None);
+                    }
                 }
             } else if is_key_tok(tok) {
-                if body_staff >= active_keys.len() {
-                    active_keys.resize(body_staff + 1, None);
+                if !cur_sys_is_cutaway {
+                    if body_staff >= active_keys.len() {
+                        active_keys.resize(body_staff + 1, None);
+                    }
+                    active_keys[body_staff] = Some(tok);
                 }
-                active_keys[body_staff] = Some(tok);
             } else if tok == "time-open" {
                 let start_t = idx;
                 idx += 1;
@@ -1539,10 +1621,12 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                     page_out.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
                     page_out.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
                 ) {
-                    if body_staff >= active_transposes.len() {
-                        active_transposes.resize(body_staff + 1, None);
+                    if !cur_sys_is_cutaway {
+                        if body_staff >= active_transposes.len() {
+                            active_transposes.resize(body_staff + 1, None);
+                        }
+                        active_transposes[body_staff] = Some((dia, chr));
                     }
-                    active_transposes[body_staff] = Some((dia, chr));
                     idx += 3;
                     continue;
                 }
@@ -1772,11 +1856,20 @@ fn emit_volta_tokens(out: &mut Vec<String>, v: &str, v4: bool) {
         return;
     }
     let body = v.strip_prefix("volta-").unwrap_or(v);
-    let parts: Vec<&str> = body
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    for raw in body.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a_s, b_s)) = raw.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a_s.trim().parse::<u32>(), b_s.trim().parse::<u32>()) {
+                if a >= 1 && b >= a && b - a <= 32 {
+                    for n in a..=b {
+                        parts.push(n.to_string());
+                    }
+                    continue;
+                }
+            }
+        }
+        parts.push(raw.to_string());
+    }
     if parts.is_empty() {
         out.push("volta-2".to_string());
     } else if parts.len() == 1 {
@@ -1784,7 +1877,7 @@ fn emit_volta_tokens(out: &mut Vec<String>, v: &str, v4: bool) {
             out.push(format!("volta-{}", parts[0]));
         } else {
             out.push("volta-open".to_string());
-            out.push(parts[0].to_string());
+            out.push(parts[0].clone());
             out.push("volta-close".to_string());
         }
     } else {
@@ -1793,10 +1886,14 @@ fn emit_volta_tokens(out: &mut Vec<String>, v: &str, v4: bool) {
             if idx > 0 {
                 out.push("volta-comma".to_string());
             }
-            out.push((*p).to_string());
+            out.push(p.clone());
         }
         out.push("volta-close".to_string());
     }
+}
+
+fn is_v4_nav_dir(d: &str) -> bool {
+    d.starts_with("nav-") || matches!(d, "segno-double" | "coda-double")
 }
 
 fn emit_harp_pedal_tokens(out: &mut Vec<String>, spec: &str) {
@@ -2305,7 +2402,7 @@ fn to_bekern_inner(
                 }
                 if !ef.v4_directions.is_empty() {
                     for d in &ef.v4_directions {
-                        if d.starts_with("nav-") {
+                        if is_v4_nav_dir(d) {
                             skipped_v4_nav
                                 .entry(e.measure)
                                 .or_default()
@@ -2674,15 +2771,68 @@ fn to_bekern_inner(
                     });
                 let has_ds_compound = skipped_v4_nav
                     .get(&e.measure)
-                    .is_some_and(|v| v.iter().any(|d| d == "nav-ds-al-fine" || d == "nav-ds-al-coda"))
+                    .is_some_and(|v| {
+                        v.iter().any(|d| {
+                            matches!(
+                                d.as_str(),
+                                "nav-ds-al-fine"
+                                    | "nav-ds-al-coda"
+                                    | "nav-dss-al-fine"
+                                    | "nav-dss-al-coda"
+                                    | "nav-ds-al-double-coda"
+                            )
+                        })
+                    })
                     || e.full.as_deref().is_some_and(|ef| {
-                        ef.v4_directions
-                            .iter()
-                            .any(|d| d == "nav-ds-al-fine" || d == "nav-ds-al-coda")
+                        ef.v4_directions.iter().any(|d| {
+                            matches!(
+                                d.as_str(),
+                                "nav-ds-al-fine"
+                                    | "nav-ds-al-coda"
+                                    | "nav-dss-al-fine"
+                                    | "nav-dss-al-coda"
+                                    | "nav-ds-al-double-coda"
+                            )
+                        })
                     });
+                let has_fine_compound = skipped_v4_nav
+                    .get(&e.measure)
+                    .is_some_and(|v| {
+                        v.iter().any(|d| {
+                            matches!(
+                                d.as_str(),
+                                "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
+                            )
+                        })
+                    })
+                    || e.full.as_deref().is_some_and(|ef| {
+                        ef.v4_directions.iter().any(|d| {
+                            matches!(
+                                d.as_str(),
+                                "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
+                            )
+                        })
+                    });
+                let has_double_segno = skipped_v4_nav
+                    .get(&e.measure)
+                    .is_some_and(|v| v.iter().any(|d| d == "segno-double"))
+                    || e.full
+                        .as_deref()
+                        .is_some_and(|ef| ef.v4_directions.iter().any(|d| d == "segno-double"));
+                let has_double_coda = skipped_v4_nav
+                    .get(&e.measure)
+                    .is_some_and(|v| v.iter().any(|d| d == "coda-double"))
+                    || e.full
+                        .as_deref()
+                        .is_some_and(|ef| ef.v4_directions.iter().any(|d| d == "coda-double"));
                 if let Some(navs) = skipped_nav.remove(&e.measure) {
                     for nav in navs {
-                        if (has_dc_compound && nav == "D.C.") || (has_ds_compound && nav == "D.S.") {
+                        if (has_dc_compound && nav == "D.C.")
+                            || (has_ds_compound && nav == "D.S.")
+                            || (has_fine_compound && nav == "Fine")
+                            || (has_double_segno && nav == "Segno")
+                            || (has_double_coda && nav == "Coda")
+                        {
                             continue;
                         }
                         out.push(nav);
@@ -2693,13 +2843,18 @@ fn to_bekern_inner(
                 }
                 if let Some(ef) = e.full.as_deref() {
                     for nav in &ef.navigation {
-                        if (has_dc_compound && nav == "D.C.") || (has_ds_compound && nav == "D.S.") {
+                        if (has_dc_compound && nav == "D.C.")
+                            || (has_ds_compound && nav == "D.S.")
+                            || (has_fine_compound && nav == "Fine")
+                            || (has_double_segno && nav == "Segno")
+                            || (has_double_coda && nav == "Coda")
+                        {
                             continue;
                         }
                         out.push(nav.clone());
                     }
                     for d in &ef.v4_directions {
-                        if d.starts_with("nav-") {
+                        if is_v4_nav_dir(d) {
                             out.push(d.clone());
                         }
                     }
@@ -2761,15 +2916,71 @@ fn to_bekern_inner(
                 let has_ds_compound = v4
                     && (skipped_v4_nav
                         .get(&e.measure)
-                        .is_some_and(|v| v.iter().any(|d| d == "nav-ds-al-fine" || d == "nav-ds-al-coda"))
+                        .is_some_and(|v| {
+                            v.iter().any(|d| {
+                                matches!(
+                                    d.as_str(),
+                                    "nav-ds-al-fine"
+                                        | "nav-ds-al-coda"
+                                        | "nav-dss-al-fine"
+                                        | "nav-dss-al-coda"
+                                        | "nav-ds-al-double-coda"
+                                )
+                            })
+                        })
                         || e.full.as_deref().is_some_and(|ef| {
-                            ef.v4_directions
-                                .iter()
-                                .any(|d| d == "nav-ds-al-fine" || d == "nav-ds-al-coda")
+                            ef.v4_directions.iter().any(|d| {
+                                matches!(
+                                    d.as_str(),
+                                    "nav-ds-al-fine"
+                                        | "nav-ds-al-coda"
+                                        | "nav-dss-al-fine"
+                                        | "nav-dss-al-coda"
+                                        | "nav-ds-al-double-coda"
+                                )
+                            })
                         }));
+                let has_fine_compound = v4
+                    && (skipped_v4_nav
+                        .get(&e.measure)
+                        .is_some_and(|v| {
+                            v.iter().any(|d| {
+                                matches!(
+                                    d.as_str(),
+                                    "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
+                                )
+                            })
+                        })
+                        || e.full.as_deref().is_some_and(|ef| {
+                            ef.v4_directions.iter().any(|d| {
+                                matches!(
+                                    d.as_str(),
+                                    "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
+                                )
+                            })
+                        }));
+                let has_double_segno = v4
+                    && (skipped_v4_nav
+                        .get(&e.measure)
+                        .is_some_and(|v| v.iter().any(|d| d == "segno-double"))
+                        || e.full
+                            .as_deref()
+                            .is_some_and(|ef| ef.v4_directions.iter().any(|d| d == "segno-double")));
+                let has_double_coda = v4
+                    && (skipped_v4_nav
+                        .get(&e.measure)
+                        .is_some_and(|v| v.iter().any(|d| d == "coda-double"))
+                        || e.full
+                            .as_deref()
+                            .is_some_and(|ef| ef.v4_directions.iter().any(|d| d == "coda-double")));
                 if let Some(navs) = skipped_nav.remove(&e.measure) {
                     for nav in navs {
-                        if (has_dc_compound && nav == "D.C.") || (has_ds_compound && nav == "D.S.") {
+                        if (has_dc_compound && nav == "D.C.")
+                            || (has_ds_compound && nav == "D.S.")
+                            || (has_fine_compound && nav == "Fine")
+                            || (has_double_segno && nav == "Segno")
+                            || (has_double_coda && nav == "Coda")
+                        {
                             continue;
                         }
                         out.push(nav);
@@ -2789,14 +3000,19 @@ fn to_bekern_inner(
                         out.push(format!("multirest-{mr}"));
                     }
                     for nav in &ef.navigation {
-                        if (has_dc_compound && nav == "D.C.") || (has_ds_compound && nav == "D.S.") {
+                        if (has_dc_compound && nav == "D.C.")
+                            || (has_ds_compound && nav == "D.S.")
+                            || (has_fine_compound && nav == "Fine")
+                            || (has_double_segno && nav == "Segno")
+                            || (has_double_coda && nav == "Coda")
+                        {
                             continue;
                         }
                         out.push(nav.clone());
                     }
                     if v4 {
                         for d in &ef.v4_directions {
-                            if d.starts_with("nav-") {
+                            if is_v4_nav_dir(d) {
                                 out.push(d.clone());
                             }
                         }
@@ -3044,7 +3260,7 @@ fn to_bekern_inner(
                 if v4 {
                     if let Some(ef) = e.full.as_deref() {
                         for d in &ef.v4_directions {
-                            if !d.starts_with("nav-") {
+                            if !is_v4_nav_dir(d) {
                                 v4_inline_dirs.push(d.clone());
                             }
                         }
@@ -3109,11 +3325,19 @@ fn to_bekern_inner(
                         && e.full
                             .as_deref()
                             .is_some_and(|f| f.v4_directions.iter().any(|d| d == "nav-to-coda"));
+                    let suppress_to_double_coda_dir = v4
+                        && e.full.as_deref().is_some_and(|f| {
+                            f.v4_directions.iter().any(|d| d == "nav-to-double-coda")
+                        });
                     if let Some(sts) = skipped_text_spans.remove(&ms) {
                         for (tag, text) in sts {
-                            if suppress_to_coda_dir
+                            if (suppress_to_coda_dir
                                 && tag == "<dir>"
-                                && text.trim().eq_ignore_ascii_case("to coda")
+                                && text.trim().eq_ignore_ascii_case("to coda"))
+                                || (suppress_to_double_coda_dir
+                                    && tag == "<dir>"
+                                    && (text.trim().eq_ignore_ascii_case("to double coda")
+                                        || text.trim().eq_ignore_ascii_case("to coda coda")))
                             {
                                 continue;
                             }
@@ -3124,9 +3348,13 @@ fn to_bekern_inner(
                     }
                     if let Some(ef) = e.full.as_deref() {
                         for (tag, text) in &ef.text_spans {
-                            if suppress_to_coda_dir
+                            if (suppress_to_coda_dir
                                 && tag == "<dir>"
-                                && text.trim().eq_ignore_ascii_case("to coda")
+                                && text.trim().eq_ignore_ascii_case("to coda"))
+                                || (suppress_to_double_coda_dir
+                                    && tag == "<dir>"
+                                    && (text.trim().eq_ignore_ascii_case("to double coda")
+                                        || text.trim().eq_ignore_ascii_case("to coda coda")))
                             {
                                 continue;
                             }
@@ -3542,7 +3770,7 @@ fn to_bekern_inner(
                     if v4 {
                         out.push("stem-sprech".to_string());
                     }
-                } else if v4 || st != "stem-none" {
+                } else if v4 || (st != "stem-none" && st != "stem-double") {
                     out.push(st.clone());
                 }
             }
@@ -6409,6 +6637,83 @@ mod tests {
         assert!(
             p2_out.contains("key+0") && !p2_out.contains("key+5"),
             "word `bar` inside text span prematurely broke out and leaked key+5: {p2_out}"
+        );
+    }
+
+    #[test]
+    fn ranged_volta_expands_cleanly_in_v4_without_oov() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <barline location="left"><ending number="2-4" type="start"/></barline>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+      <barline location="right"><bar-style>light-heavy</bar-style><ending number="2-4" type="stop"/><repeat direction="backward"/></barline>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let evs = super::super::musicxml_import::bekern_events(xml).unwrap();
+        let hds = super::super::musicxml_import::staff_headers(xml).unwrap();
+        let (toks, _) = super::to_bekern_v4(&evs, &hds).unwrap();
+        let joined = toks.join(" ");
+        assert!(
+            joined.contains("volta-open 2 volta-comma 3 volta-comma 4 volta-close"),
+            "ranged volta 2-4 should expand cleanly: {joined}"
+        );
+        assert!(!toks.iter().any(|t| t == "2-4"), "OOV 2-4 leaked: {joined}");
+        let dec = super::super::decode::decode_bekern(&joined).expect("decode expanded volta");
+        assert_eq!(dec.measure_attrs[0].volta.as_deref(), Some("2,3,4"));
+    }
+
+    #[test]
+    fn v4_suppresses_phantom_fine_for_dc_and_ds_al_fine() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <direction placement="above"><direction-type><words>D.C. al Fine</words></direction-type><sound dacapo="yes" fine="yes"/></direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <direction placement="above"><direction-type><words>D.S. al Fine</words></direction-type><sound dalsegno="yes" fine="yes"/></direction>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let evs = super::super::musicxml_import::bekern_events(xml).unwrap();
+        let hds = super::super::musicxml_import::staff_headers(xml).unwrap();
+        let (toks, _) = super::to_bekern_v4(&evs, &hds).unwrap();
+        let joined = toks.join(" ");
+        assert!(toks.iter().any(|t| t == "nav-dc-al-fine"), "missing nav-dc-al-fine: {joined}");
+        assert!(toks.iter().any(|t| t == "nav-ds-al-fine"), "missing nav-ds-al-fine: {joined}");
+        assert!(!toks.iter().any(|t| t == "Fine"), "phantom Fine emitted: {joined}");
+        assert!(!toks.iter().any(|t| t == "D.C."), "phantom D.C. emitted: {joined}");
+        assert!(!toks.iter().any(|t| t == "D.S."), "phantom D.S. emitted: {joined}");
+    }
+
+    #[test]
+    fn stitch_pages_bekern_cutaway_guard_preserves_active_clefs() {
+        let p1 = "<schema:full> clef-G-2 key+1 time-4-4 clef-F-4 key+1 voice-1 whole C 5 <staff> voice-1 whole C 3 bar";
+        // Cutaway 1-staff page starting with bass clef only (omits key & time)
+        let p2 = "<schema:full> clef-F-4 voice-1 whole G 2 bar";
+        // Full 2-staff page 3 omitting all headers must still inherit clef-G-2 & clef-F-4 and key+1!
+        let p3 = "<schema:full> voice-1 whole D 5 <staff> voice-1 whole D 3 bar-light-heavy";
+        let stitched = super::stitch_pages_bekern(&[p1, p2, p3]);
+        let pages: Vec<&str> = stitched.split("<page>").collect();
+        assert_eq!(pages.len(), 3, "stitched: {stitched}");
+        let p2_out = pages[1].trim();
+        let p3_out = pages[2].trim();
+        assert!(
+            p2_out.contains("time-4-4") && !p2_out.contains("key+1"),
+            "cutaway page 2 should inherit global time-4-4 without staff-0 key+1: {p2_out}"
+        );
+        assert!(
+            p3_out.contains("clef-G-2 key+1 time-4-4 clef-F-4 key+1"),
+            "page 3 lost active_clefs[0] after cutaway page 2: {p3_out}"
         );
     }
 }
