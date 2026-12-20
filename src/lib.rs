@@ -3390,10 +3390,23 @@ fn write_midbar_attr_xml(out: &mut String, kind: &str, value: &str, staff_num: O
 struct ParsedHarmony<'a> {
     root_step: char,
     root_alter: i32,
-    suffix: &'a str,
+    suffix: std::borrow::Cow<'a, str>,
     kind_enum: &'static str,
     bass: Option<(char, i32)>,
     no_chord: bool,
+}
+
+fn normalize_chord_suffix_ascii(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(['\u{2212}', '\u{2013}', '\u{2014}', '♭', '♯', '♮']) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(
+            s.replace(['\u{2212}', '\u{2013}', '\u{2014}'], "-")
+                .replace('♭', "b")
+                .replace('♯', "#")
+                .replace('♮', "n"),
+        )
+    }
 }
 
 fn parse_alter_prefix(s: &str) -> (i32, &str) {
@@ -3442,11 +3455,11 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
         "m7" | "min7" | "-7" => "minor-seventh",
         "dim" | "°" | "o" => "diminished",
         "dim7" | "°7" | "o7" => "diminished-seventh",
-        "m7b5" | "m7(b5)" | "m7♭5" | "m7(♭5)" | "ø" | "ø7" | "-7b5" => "half-diminished",
+        "m7b5" | "m7(b5)" | "m7♭5" | "m7(♭5)" | "ø" | "ø7" | "Ø" | "Ø7" | "-7b5" | "-7(b5)" | "-(b5)" | "-ø7" => "half-diminished",
         "aug" | "+" => "augmented",
         "aug7" | "+7" | "7#5" => "augmented-seventh",
         "6" | "6/9" | "69" => "major-sixth",
-        "m6" | "min6" | "-6" | "m6/9" | "min6/9" | "-6/9" => "minor-sixth",
+        "m6" | "min6" | "-6" | "m6/9" | "min6/9" | "-6/9" | "-69" => "minor-sixth",
         "9" => "dominant-ninth",
         "maj9" | "M9" | "Δ9" | "\u{2206}9" => "major-ninth",
         "m9" | "min9" | "-9" => "minor-ninth",
@@ -3459,7 +3472,8 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
         "sus2" => "suspended-second",
         "sus4" | "sus" | "7sus4" | "7sus" | "9sus4" => "suspended-fourth",
         "5" => "power",
-        "m(maj7)" | "mmaj7" | "mM7" | "m(Δ7)" | "m(\u{2206}7)" | "mΔ7" | "m\u{2206}7" => "major-minor",
+        "m(maj7)" | "mmaj7" | "mM7" | "m(Δ7)" | "m(\u{2206}7)" | "mΔ7" | "m\u{2206}7"
+        | "-(maj7)" | "-maj7" | "-M7" | "-(Δ7)" | "-(\u{2206}7)" | "-Δ7" | "-\u{2206}7" => "major-minor",
         "ped" => "pedal",
         s => {
             // Map base quality prefixes before degree alterations (e.g. `7b9`, `maj7#11`, `add9`, `m(add9)`).
@@ -3467,7 +3481,14 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
                 "suspended-fourth"
             } else if s.starts_with("sus2") {
                 "suspended-second"
-            } else if s.starts_with("m7b5") || s.starts_with("m7(b5)") || s.starts_with("ø") || s.starts_with("-7b5") {
+            } else if s.starts_with("m7b5")
+                || s.starts_with("m7(b5)")
+                || s.starts_with("ø")
+                || s.starts_with('Ø')
+                || s.starts_with("-7b5")
+                || s.starts_with("-7(b5)")
+                || s.starts_with("-(b5)")
+            {
                 "half-diminished"
             } else if s.starts_with("maj13") || s.starts_with("M13") {
                 "major-13th"
@@ -3486,6 +3507,13 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
                 || s.starts_with("m(\u{2206}7)")
                 || s.starts_with("mΔ7")
                 || s.starts_with("m\u{2206}7")
+                || s.starts_with("-(maj7)")
+                || s.starts_with("-maj7")
+                || s.starts_with("-M7")
+                || s.starts_with("-(Δ7)")
+                || s.starts_with("-(\u{2206}7)")
+                || s.starts_with("-Δ7")
+                || s.starts_with("-\u{2206}7")
             {
                 "major-minor"
             } else if s.starts_with("maj7")
@@ -3496,7 +3524,7 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
                 || s.starts_with('\u{2206}')
             {
                 "major-seventh"
-            } else if s.starts_with("m(add") || s.starts_with("min(add") || s.starts_with("madd") {
+            } else if s.starts_with("m(add") || s.starts_with("min(add") || s.starts_with("madd") || s.starts_with("-(add") || s.starts_with("-add") {
                 "minor"
             } else if s.starts_with("add") || s.starts_with("(add") {
                 "major"
@@ -3528,7 +3556,7 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
                 "dominant"
             } else if s.starts_with('6') {
                 "major-sixth"
-            } else if s.starts_with("m(") || s.starts_with("min") {
+            } else if s.starts_with("m(") || s.starts_with("min") || s.starts_with("-(") {
                 "minor"
             } else {
                 "other"
@@ -3543,7 +3571,7 @@ fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
         return ParsedHarmony {
             root_step: 'C',
             root_alter: 0,
-            suffix: "N.C.",
+            suffix: std::borrow::Cow::Borrowed("N.C."),
             kind_enum: "none",
             bass: None,
             no_chord: true,
@@ -3554,7 +3582,7 @@ fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
         return ParsedHarmony {
             root_step: 'C',
             root_alter: 0,
-            suffix: "",
+            suffix: std::borrow::Cow::Borrowed(""),
             kind_enum: "major",
             bass: None,
             no_chord: false,
@@ -3565,14 +3593,14 @@ fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
         return ParsedHarmony {
             root_step: 'C',
             root_alter: 0,
-            suffix: s,
+            suffix: std::borrow::Cow::Borrowed(s),
             kind_enum: "other",
             bass: None,
             no_chord: false,
         };
     }
     let (root_alter, rest) = parse_alter_prefix(chars.as_str());
-    let (suffix, bass) = if let Some(slash_idx) = rest.rfind('/') {
+    let (raw_suffix, bass) = if let Some(slash_idx) = rest.rfind('/') {
         let bass_cand = rest[slash_idx + 1..].trim();
         if let Some(parsed_bass) = parse_exact_pitch_class(bass_cand) {
             (rest[..slash_idx].trim(), Some(parsed_bass))
@@ -3582,7 +3610,8 @@ fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
     } else {
         (rest.trim(), None)
     };
-    let kind_enum = chord_suffix_to_kind_enum(suffix);
+    let suffix = normalize_chord_suffix_ascii(raw_suffix);
+    let kind_enum = chord_suffix_to_kind_enum(suffix.as_ref());
     ParsedHarmony {
         root_step,
         root_alter,
@@ -3610,7 +3639,7 @@ fn write_mscx_harmony_xml(out: &mut String, raw: &str) {
     );
     if !parsed.suffix.is_empty() {
         out.push_str("            <name>");
-        write_escaped_xml(out, parsed.suffix);
+        write_escaped_xml(out, parsed.suffix.as_ref());
         out.push_str("</name>\n");
     }
     if let Some((b_step, b_alter)) = parsed.bass {
@@ -3865,7 +3894,7 @@ fn write_timed_event_xml(
                     let _ = write!(out, "<root-alter>{}</root-alter>", parsed.root_alter);
                 }
                 out.push_str("</root><kind text=\"");
-                write_escaped_xml(out, parsed.suffix);
+                write_escaped_xml(out, parsed.suffix.as_ref());
                 let _ = write!(out, "\">{}</kind>", parsed.kind_enum);
                 if let Some((b_step, b_alter)) = parsed.bass {
                     out.push_str("<bass><bass-step>");
@@ -10582,5 +10611,62 @@ mod tests {
         assert!(xml2.contains("<repeat direction=\"backward\" times=\"5\"/>"), "2-staff xml:\n{xml2}");
         let mscx2 = to_mscx(&sc2, &mut LossTable::default());
         assert!(mscx2.contains("<endRepeat>5</endRepeat>"), "2-staff mscx:\n{mscx2}");
+    }
+
+    #[test]
+    fn realbook_autumn_leaves_chords_roundtrip_and_2_per_bar() {
+        // Test all Real Book chord syntaxes (ASCII + Unicode minus/flat), 2 chords in 1 bar,
+        // pickup before repeat, and volta-1 / volta-2 end-to-end through bekern -> MusicXML + MSCX.
+        for (raw, exp_step, exp_alter, exp_suffix, exp_kind) in [
+            ("A-7", 'A', 0, "-7", "minor-seventh"),
+            ("A\u{2212}7", 'A', 0, "-7", "minor-seventh"),
+            ("D7", 'D', 0, "7", "dominant"),
+            ("Gmaj7", 'G', 0, "maj7", "major-seventh"),
+            ("Cmaj7", 'C', 0, "maj7", "major-seventh"),
+            ("F#-7b5", 'F', 1, "-7b5", "half-diminished"),
+            ("F#\u{2212}7\u{266d}5", 'F', 1, "-7b5", "half-diminished"),
+            ("F#-7(b5)", 'F', 1, "-7(b5)", "half-diminished"),
+            ("B7", 'B', 0, "7", "dominant"),
+            ("B7b9", 'B', 0, "7b9", "dominant"),
+            ("B7\u{266d}9", 'B', 0, "7b9", "dominant"),
+            ("E-", 'E', 0, "-", "minor"),
+            ("E\u{2212}", 'E', 0, "-", "minor"),
+            ("E-7", 'E', 0, "-7", "minor-seventh"),
+            ("D-7", 'D', 0, "-7", "minor-seventh"),
+            ("C-(maj7)", 'C', 0, "-(maj7)", "major-minor"),
+            ("G7", 'G', 0, "7", "dominant"),
+        ] {
+            let p = parse_chord_symbol(raw);
+            assert_eq!(p.root_step, exp_step, "raw={raw}");
+            assert_eq!(p.root_alter, exp_alter, "raw={raw}");
+            assert_eq!(p.suffix.as_ref(), exp_suffix, "raw={raw}");
+            assert_eq!(p.kind_enum, exp_kind, "raw={raw}");
+        }
+
+        let stream = "<schema:full> <part> <staff-def> clef-G-2 key+1 time-4-4 \
+            voice-1 quarter E 4 quarter F 4 a1 quarter G 4 bar \
+            bar-repeat-left voice-1 whole C 5 tie-start bar \
+            volta-1 voice-1 quarter C 5 tie-stop quarter B 3 quarter C 4 a1 quarter D 4 a1 bar-repeat-right \
+            volta-2 voice-1 half E 4 half A 4 bar \
+            voice-1 half D 4 half G 4 bar-light-heavy \
+            <harm> @3 A-7 </text_span> \
+            <harm> @4 F#\u{2212}7\u{266d}5 </text_span> \
+            <harm> @8 E-7 </text_span> \
+            <harm> @9 A7 </text_span> \
+            <harm> @10 D-7 </text_span> \
+            <harm> @11 G7 </text_span>";
+        let dec = crate::decode::decode_bekern(stream).expect("decode Real Book Autumn Leaves");
+        let (sc, mut losses) = parse_score(&dec).expect("parse Real Book Autumn Leaves");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(xml.contains("<ending number=\"1\" type=\"start\"/>"), "missing volta-1:\n{xml}");
+        assert!(xml.contains("<ending number=\"2\" type=\"start\"/>"), "missing volta-2:\n{xml}");
+        assert!(xml.contains("<kind text=\"-7\">minor-seventh</kind>"), "missing -7:\n{xml}");
+        assert!(xml.contains("<root-step>F</root-step><root-alter>1</root-alter></root><kind text=\"-7b5\">half-diminished</kind>"), "missing F#-7b5:\n{xml}");
+        assert!(xml.contains("<kind text=\"7\">dominant</kind>"), "missing A7/G7:\n{xml}");
+        assert!(!has_errors(&validate_musicxml(&xml)), "validation errors:\n{xml}");
+
+        let mscx = to_mscx(&sc, &mut LossTable::default());
+        assert!(mscx.contains("<name>-7</name>"), "mscx missing -7:\n{mscx}");
+        assert!(mscx.contains("<name>-7b5</name>"), "mscx missing -7b5:\n{mscx}");
     }
 }
