@@ -47,11 +47,16 @@ use crate::{
 /// - `divisions`: [`SCORE_DIVISIONS`] (`480` ticks per quarter note)
 /// - `time`: `None` (defaults to `4/4` when parsed)
 /// - `key_fifths`: `0` (C major / A minor)
-/// - `composer`: `None`
+/// - `subtitle`, `composer`, `lyricist`, `arranger`, `copyright`, `page_number`: `None`
 #[derive(Debug, Clone)]
 pub struct ScoreBuilder {
     title: String,
+    subtitle: Option<String>,
     composer: Option<String>,
+    lyricist: Option<String>,
+    arranger: Option<String>,
+    copyright: Option<String>,
+    page_number: Option<String>,
     divisions: u32,
     time: Option<TimeSig>,
     key_fifths: i32,
@@ -75,7 +80,12 @@ impl ScoreBuilder {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            subtitle: None,
             composer: None,
+            lyricist: None,
+            arranger: None,
+            copyright: None,
+            page_number: None,
             divisions: SCORE_DIVISIONS,
             time: None,
             key_fifths: 0,
@@ -84,9 +94,39 @@ impl ScoreBuilder {
         }
     }
 
+    /// Set the score subtitle.
+    pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
     /// Set the score composer credit.
     pub fn composer(mut self, composer: impl Into<String>) -> Self {
         self.composer = Some(composer.into());
+        self
+    }
+
+    /// Set the score lyricist credit.
+    pub fn lyricist(mut self, lyricist: impl Into<String>) -> Self {
+        self.lyricist = Some(lyricist.into());
+        self
+    }
+
+    /// Set the score arranger credit.
+    pub fn arranger(mut self, arranger: impl Into<String>) -> Self {
+        self.arranger = Some(arranger.into());
+        self
+    }
+
+    /// Set the score copyright notice.
+    pub fn copyright(mut self, copyright: impl Into<String>) -> Self {
+        self.copyright = Some(copyright.into());
+        self
+    }
+
+    /// Set the score page number credit.
+    pub fn page_number(mut self, page_number: impl Into<String>) -> Self {
+        self.page_number = Some(page_number.into());
         self
     }
 
@@ -178,7 +218,12 @@ impl ScoreBuilder {
     pub fn build_input(self) -> ScoreInput {
         ScoreInput {
             title: Some(self.title),
+            subtitle: self.subtitle,
             composer: self.composer,
+            lyricist: self.lyricist,
+            arranger: self.arranger,
+            copyright: self.copyright,
+            page_number: self.page_number,
             divisions: self.divisions,
             time: self.time,
             key_fifths: self.key_fifths,

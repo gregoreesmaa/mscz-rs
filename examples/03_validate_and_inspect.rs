@@ -47,11 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Deliberately invalid ScoreInput (zero divisions, negative onset, bad pitch)
     let bad_input = ScoreInput {
         title: Some("Broken Input".to_string()),
-        composer: None,
         divisions: 0,
-        time: None,
-        key_fifths: 0,
-        parts: Vec::new(),
         notes: vec![NoteInput {
             pitch: Some("Z99".to_string()),
             onset: -1.0,
@@ -60,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         }],
         part_name: Some("Broken".to_string()),
-        measure_attrs: Vec::new(),
+        ..Default::default()
     };
     let bad_note_issues = validate_notes(&bad_input);
     print_report("Invalid ScoreInput", &bad_note_issues);

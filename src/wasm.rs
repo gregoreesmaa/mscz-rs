@@ -632,6 +632,89 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
     out.join(" ")
 }
 
+/// Optional document-level bibliographic metadata applied before export.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScoreMetadata {
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub composer: Option<String>,
+    pub lyricist: Option<String>,
+    pub arranger: Option<String>,
+    pub copyright: Option<String>,
+    pub page_number: Option<String>,
+}
+
+impl ScoreMetadata {
+    /// Parse `key=value` lines (UTF-8, `\n`-delimited) without JSON dependencies.
+    ///
+    /// Supported keys: `title`, `subtitle`, `composer`, `lyricist`, `arranger`,
+    /// `copyright`, `page_number` (or `pageNumber`). Blank values are ignored.
+    pub fn from_kv_lines(kv: &str) -> Self {
+        let mut out = Self::default();
+        for line in kv.lines() {
+            let Some((raw_k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let val = raw_v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match raw_k.trim() {
+                "title" => out.title = Some(val.to_string()),
+                "subtitle" => out.subtitle = Some(val.to_string()),
+                "composer" => out.composer = Some(val.to_string()),
+                "lyricist" => out.lyricist = Some(val.to_string()),
+                "arranger" => out.arranger = Some(val.to_string()),
+                "copyright" => out.copyright = Some(val.to_string()),
+                "page_number" | "pageNumber" => out.page_number = Some(val.to_string()),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn apply_to(&self, input: &mut crate::ScoreInput) {
+        if let Some(v) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            input.title = Some(v.to_string());
+        }
+        if let Some(v) = self.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            input.subtitle = Some(v.to_string());
+        }
+        if let Some(v) = self.composer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            input.composer = Some(v.to_string());
+        }
+        if let Some(v) = self.lyricist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            input.lyricist = Some(v.to_string());
+        }
+        if let Some(v) = self.arranger.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            input.arranger = Some(v.to_string());
+        }
+        if let Some(v) = self.copyright.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            input.copyright = Some(v.to_string());
+        }
+        if let Some(v) = self.page_number.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            input.page_number = Some(v.to_string());
+        }
+    }
+}
+
+fn compile_decoded_to_mscz_and_musicxml(
+    decoded: &crate::ScoreInput,
+) -> Result<(Vec<u8>, String), String> {
+    if is_empty_score_input(decoded) {
+        let title_str = decoded.title.as_deref().unwrap_or("Untitled");
+        let mscx = to_empty_mscx(title_str);
+        let mscz = pack_mscz_for_title(title_str, &mscx)?;
+        let xml = to_empty_musicxml(title_str);
+        return Ok((mscz, xml));
+    }
+    let (score, mut losses) = parse_score(decoded)?;
+    let mscx = to_mscx(&score, &mut losses);
+    let mscz = pack_mscz(&score, &mscx)?;
+    let xml = to_musicxml(&score, &mut losses);
+    Ok((mscz, xml))
+}
+
 /// Compile a `bekern+` token string (single-system or `<sys>`-delimited
 /// full-page stream) directly into both native MuseScore 4 `.mscz` archive
 /// bytes and a MusicXML 3.1 document string while parsing [`crate::Score`] only once.
@@ -647,18 +730,7 @@ pub fn compile_bekern_to_mscz_and_musicxml(
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
-    if is_empty_score_input(&decoded) {
-        let title_str = decoded.title.as_deref().unwrap_or("Untitled");
-        let mscx = to_empty_mscx(title_str);
-        let mscz = pack_mscz_for_title(title_str, &mscx)?;
-        let xml = to_empty_musicxml(title_str);
-        return Ok((mscz, xml));
-    }
-    let (score, mut losses) = parse_score(&decoded)?;
-    let mscx = to_mscx(&score, &mut losses);
-    let mscz = pack_mscz(&score, &mscx)?;
-    let xml = to_musicxml(&score, &mut losses);
-    Ok((mscz, xml))
+    compile_decoded_to_mscz_and_musicxml(&decoded)
 }
 
 /// Lenient counterpart to [`compile_bekern_to_mscz_and_musicxml`]: decodes directly
@@ -670,26 +742,40 @@ pub fn compile_bekern_to_mscz_and_musicxml_lenient(
     bekern_text: &str,
     title: Option<&str>,
 ) -> Result<(Vec<u8>, String), String> {
-    let trimmed = bekern_text.trim();
-    if trimmed.is_empty() {
-        return Err("empty bekern token stream".to_string());
-    }
-    let (mut decoded, _warnings) = decode::decode_bekern_unmerged_lenient(trimmed)?;
-    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
-        decoded.title = Some(t.to_string());
-    }
-    if is_empty_score_input(&decoded) {
-        let title_str = decoded.title.as_deref().unwrap_or("Untitled");
-        let mscx = to_empty_mscx(title_str);
-        let mscz = pack_mscz_for_title(title_str, &mscx)?;
-        let xml = to_empty_musicxml(title_str);
-        return Ok((mscz, xml));
-    }
-    let (score, mut losses) = parse_score(&decoded)?;
-    let mscx = to_mscx(&score, &mut losses);
-    let mscz = pack_mscz(&score, &mscx)?;
-    let xml = to_musicxml(&score, &mut losses);
-    Ok((mscz, xml))
+    compile_bekern_to_mscz_and_musicxml_with_metadata(
+        bekern_text,
+        &ScoreMetadata {
+            title: title
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+            ..Default::default()
+        },
+        true,
+    )
+}
+
+/// Compile `bekern+` into both `.mscz` and MusicXML 3.1 with full [`ScoreMetadata`].
+pub fn compile_bekern_to_mscz_and_musicxml_with_metadata(
+    bekern_text: &str,
+    metadata: &ScoreMetadata,
+    lenient: bool,
+) -> Result<(Vec<u8>, String), String> {
+    let mut decoded = if lenient {
+        let trimmed = bekern_text.trim();
+        if trimmed.is_empty() {
+            return Err("empty bekern token stream".to_string());
+        }
+        decode::decode_bekern_unmerged_lenient(trimmed)?.0
+    } else {
+        let cleaned = stitch_uni_bekern(bekern_text);
+        if cleaned.is_empty() {
+            return Err("empty bekern token stream".to_string());
+        }
+        decode::decode_bekern_unmerged(&cleaned)?
+    };
+    metadata.apply_to(&mut decoded);
+    compile_decoded_to_mscz_and_musicxml(&decoded)
 }
 
 /// Validate `bekern+` syntax by running `stitch_uni_bekern`,
@@ -942,6 +1028,19 @@ pub unsafe extern "C" fn bekern_to_musicxml(
     }
 }
 
+fn frame_mscz_and_musicxml(mscz: Vec<u8>, xml: String) -> usize {
+    let mscz_len = match u32::try_from(mscz.len()) {
+        Ok(n) => n,
+        Err(_) => return set_error("mscz output exceeds u32 length".to_string()),
+    };
+    let xml_bytes = xml.into_bytes();
+    let mut framed = Vec::with_capacity(4 + mscz.len() + xml_bytes.len());
+    framed.extend_from_slice(&mscz_len.to_le_bytes());
+    framed.extend_from_slice(&mscz);
+    framed.extend_from_slice(&xml_bytes);
+    set_result(framed)
+}
+
 /// Convert UTF-8 `bekern+` text (and optional UTF-8 `title`) into BOTH `.mscz`
 /// and MusicXML 3.1 UTF-8 bytes in a single parse pass.
 ///
@@ -968,18 +1067,7 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml(
         Err(e) => return set_error(e),
     };
     match compile_bekern_to_mscz_and_musicxml(bekern, title) {
-        Ok((mscz, xml)) => {
-            let mscz_len = match u32::try_from(mscz.len()) {
-                Ok(n) => n,
-                Err(_) => return set_error("mscz output exceeds u32 length".to_string()),
-            };
-            let xml_bytes = xml.into_bytes();
-            let mut framed = Vec::with_capacity(4 + mscz.len() + xml_bytes.len());
-            framed.extend_from_slice(&mscz_len.to_le_bytes());
-            framed.extend_from_slice(&mscz);
-            framed.extend_from_slice(&xml_bytes);
-            set_result(framed)
-        }
+        Ok((mscz, xml)) => frame_mscz_and_musicxml(mscz, xml),
         Err(e) => set_error(e),
     }
 }
@@ -1006,18 +1094,35 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_lenient(
         Err(e) => return set_error(e),
     };
     match compile_bekern_to_mscz_and_musicxml_lenient(bekern, title) {
-        Ok((mscz, xml)) => {
-            let mscz_len = match u32::try_from(mscz.len()) {
-                Ok(n) => n,
-                Err(_) => return set_error("mscz output exceeds u32 length".to_string()),
-            };
-            let xml_bytes = xml.into_bytes();
-            let mut framed = Vec::with_capacity(4 + mscz.len() + xml_bytes.len());
-            framed.extend_from_slice(&mscz_len.to_le_bytes());
-            framed.extend_from_slice(&mscz);
-            framed.extend_from_slice(&xml_bytes);
-            set_result(framed)
-        }
+        Ok((mscz, xml)) => frame_mscz_and_musicxml(mscz, xml),
+        Err(e) => set_error(e),
+    }
+}
+
+/// Compile `bekern+` with `key=value\n` UTF-8 metadata block into framed
+/// `(mscz_len_le_u32 || mscz_bytes || musicxml_utf8)`.
+///
+/// # Safety
+/// Input pointers must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_with_metadata(
+    bekern_ptr: *const u8,
+    bekern_len: usize,
+    meta_kv_ptr: *const u8,
+    meta_kv_len: usize,
+    lenient: u32,
+) -> usize {
+    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+        Ok(s) => s,
+        Err(e) => return set_error(e),
+    };
+    let meta_kv = match read_utf8_arg(meta_kv_ptr, meta_kv_len) {
+        Ok(s) => s,
+        Err(e) => return set_error(e),
+    };
+    let metadata = ScoreMetadata::from_kv_lines(meta_kv);
+    match compile_bekern_to_mscz_and_musicxml_with_metadata(bekern, &metadata, lenient != 0) {
+        Ok((mscz, xml)) => frame_mscz_and_musicxml(mscz, xml),
         Err(e) => set_error(e),
     }
 }
@@ -1438,5 +1543,58 @@ mod tests {
         assert!(contents.mscx.contains("<subtype>page</subtype>"));
         assert!(xml.contains("<print new-system=\"yes\"/>"));
         assert!(xml.contains("<print new-page=\"yes\"/>"));
+    }
+
+    #[test]
+    fn wasm_with_metadata_kv_emits_all_fields_in_mscz_and_musicxml() {
+        let bekern = "clef-G-2 key+0 time-4-4 whole C 4 bar-light-heavy";
+        let kv = concat!(
+            "title=Autumn Leaves & <Stars>\n",
+            "subtitle=Op. 12 \"Nocturne\"\n",
+            "composer=J. Doe\n",
+            "lyricist=A. Poet\n",
+            "arranger=B. Arranger\n",
+            "copyright=© 2026 Public Domain\n",
+            "page_number=7\n",
+        );
+        let framed_len = unsafe {
+            bekern_to_mscz_and_musicxml_with_metadata(
+                bekern.as_ptr(),
+                bekern.len(),
+                kv.as_ptr(),
+                kv.len(),
+                1,
+            )
+        };
+        assert!(framed_len > 4);
+        let framed = unsafe {
+            std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec()
+        };
+        let mscz_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
+        let mscz_bytes = &framed[4..4 + mscz_len];
+        let xml = std::str::from_utf8(&framed[4 + mscz_len..]).expect("utf-8 musicxml");
+
+        assert!(xml.contains("<work-title>Autumn Leaves &amp; &lt;Stars&gt;</work-title>"));
+        assert!(xml.contains("<movement-title>Autumn Leaves &amp; &lt;Stars&gt;</movement-title>"));
+        assert!(xml.contains("<creator type=\"composer\">J. Doe</creator>"));
+        assert!(xml.contains("<creator type=\"lyricist\">A. Poet</creator>"));
+        assert!(xml.contains("<creator type=\"arranger\">B. Arranger</creator>"));
+        assert!(xml.contains("<rights>© 2026 Public Domain</rights>"));
+        assert!(xml.contains("<credit-type>subtitle</credit-type>"));
+        assert!(xml.contains("<credit-words>Op. 12 &quot;Nocturne&quot;</credit-words>"));
+        assert!(xml.contains("<credit-type>page number</credit-type>"));
+        assert!(xml.contains("<credit-words>7</credit-words>"));
+
+        let contents = crate::read_mscz(mscz_bytes).expect("read_mscz");
+        assert!(contents.mscx.contains("<metaTag name=\"workTitle\">Autumn Leaves &amp; &lt;Stars&gt;</metaTag>"));
+        assert!(contents.mscx.contains("<metaTag name=\"subtitle\">Op. 12 &quot;Nocturne&quot;</metaTag>"));
+        assert!(contents.mscx.contains("<metaTag name=\"composer\">J. Doe</metaTag>"));
+        assert!(contents.mscx.contains("<metaTag name=\"lyricist\">A. Poet</metaTag>"));
+        assert!(contents.mscx.contains("<metaTag name=\"arranger\">B. Arranger</metaTag>"));
+        assert!(contents.mscx.contains("<metaTag name=\"copyright\">© 2026 Public Domain</metaTag>"));
+        assert!(contents.mscx.contains("<metaTag name=\"pageNumber\">7</metaTag>"));
+        assert!(contents.mscx.contains("<oddFooterC>$C</oddFooterC>"));
+        assert!(contents.mscx.contains("<pageNumberOffset>6</pageNumberOffset>"));
+        wasm_clear();
     }
 }

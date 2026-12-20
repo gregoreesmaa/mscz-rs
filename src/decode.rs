@@ -2774,15 +2774,9 @@ fn decode_inner(
             if rest_ok || lenient {
                 return Ok((
                     ScoreInput {
-                        title: None,
-                        composer: None,
                         divisions: SCORE_DIVISIONS,
                         time: Some(time),
-                        key_fifths: 0,
-                        parts: Vec::new(),
-                        notes: Vec::new(),
-                        part_name: None,
-                        measure_attrs: Vec::new(),
+                        ..Default::default()
                     },
                     warnings,
                 ));
@@ -8895,15 +8889,12 @@ fn decode_inner(
 
     Ok((
         ScoreInput {
-            title: None,
-            composer: None,
             divisions: divisions as u32,
             time: Some(time),
             key_fifths,
             parts,
-            notes: Vec::new(),
-            part_name: None,
             measure_attrs,
+            ..Default::default()
         },
         warnings,
     ))

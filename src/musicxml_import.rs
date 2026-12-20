@@ -99,7 +99,12 @@ pub fn score_inputs_by_page(xml: &str) -> Result<Vec<PageScore>, String> {
                 page,
                 input: ScoreInput {
                     title: doc.title.clone(),
+                    subtitle: doc.subtitle.clone(),
                     composer: doc.composer.clone(),
+                    lyricist: doc.lyricist.clone(),
+                    arranger: doc.arranger.clone(),
+                    copyright: doc.copyright.clone(),
+                    page_number: doc.page_number.clone(),
                     // House tick grid (beats are grid-independent, so the
                     // file's divisions only matter for ticks_to_beats).
                     divisions: SCORE_DIVISIONS,
@@ -138,7 +143,12 @@ struct DocPart {
 
 struct Doc {
     title: Option<String>,
+    subtitle: Option<String>,
     composer: Option<String>,
+    lyricist: Option<String>,
+    arranger: Option<String>,
+    copyright: Option<String>,
+    page_number: Option<String>,
     time: TimeSig,
     key_fifths: i32,
     parts: Vec<DocPart>,
@@ -299,11 +309,67 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
             part_meta.insert(id, (name, short_name, instrument_sound, midi_program));
         }
     }
-    let title = tag_text(xml, "movement-title").or_else(|| tag_text(xml, "work-title"));
-    let composer = tag_text(xml, "creator");
+    let header = xml.split("<part-list").next().unwrap_or(xml);
+    let mut title = tag_text(header, "movement-title")
+        .or_else(|| tag_text(header, "work-title"))
+        .filter(|s| !s.is_empty());
+    let mut subtitle: Option<String> = None;
+    let mut composer: Option<String> = None;
+    let mut lyricist: Option<String> = None;
+    let mut arranger: Option<String> = None;
+    let mut copyright = tag_text(header, "rights").filter(|s| !s.is_empty());
+    let mut page_number: Option<String> = None;
+
+    for cr in elements(header, "creator") {
+        if let Some(gt) = cr.find('>') {
+            let val = unescape_xml(&cr[gt + 1..]).trim().to_string();
+            if val.is_empty() {
+                continue;
+            }
+            let kind = attr_value(&cr[..=gt], "type")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match kind.as_str() {
+                "composer" | "" if composer.is_none() => composer = Some(val),
+                "lyricist" if lyricist.is_none() => lyricist = Some(val),
+                "arranger" if arranger.is_none() => arranger = Some(val),
+                _ => {}
+            }
+        }
+    }
+    for cred in elements(header, "credit") {
+        let Some(ctype) = tag_text(cred, "credit-type") else {
+            continue;
+        };
+        let words: Vec<String> = elements(cred, "credit-words")
+            .into_iter()
+            .filter_map(|cw| cw.find('>').map(|gt| unescape_xml(&cw[gt + 1..]).trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if words.is_empty() {
+            continue;
+        }
+        let val = words.join(" ");
+        match ctype.to_ascii_lowercase().as_str() {
+            "title" if title.is_none() => title = Some(val),
+            "subtitle" if subtitle.is_none() => subtitle = Some(val),
+            "composer" if composer.is_none() => composer = Some(val),
+            "lyricist" if lyricist.is_none() => lyricist = Some(val),
+            "arranger" if arranger.is_none() => arranger = Some(val),
+            "rights" if copyright.is_none() => copyright = Some(val),
+            "page number" | "page_number" if page_number.is_none() => page_number = Some(val),
+            _ => {}
+        }
+    }
+
     let mut doc = Doc {
         title,
+        subtitle,
         composer,
+        lyricist,
+        arranger,
+        copyright,
+        page_number,
         time: TimeSig {
             beats: 4,
             beat_type: 4,

@@ -506,7 +506,12 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
         .unwrap_or(SCORE_DIVISIONS);
 
     let mut title: Option<String> = None;
+    let mut subtitle: Option<String> = None;
     let mut composer: Option<String> = None;
+    let mut lyricist: Option<String> = None;
+    let mut arranger: Option<String> = None;
+    let mut copyright: Option<String> = None;
+    let mut page_number: Option<String> = None;
     let mut staff_names: Vec<String> = Vec::new();
     let mut staff_full_exts: Vec<Option<Box<FullPartExt>>> = Vec::new();
     let mut content_staves: Vec<XmlChild<'_>> = Vec::new();
@@ -517,10 +522,17 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                 let name = attr_value(ch.attrs, "name").unwrap_or("");
                 let val = unescape_xml(ch.inner.trim());
                 if !val.is_empty() {
-                    if name == "workTitle" && title.is_none() {
-                        title = Some(val);
-                    } else if name == "composer" && composer.is_none() {
-                        composer = Some(val);
+                    match name {
+                        "workTitle" if title.is_none() => title = Some(val),
+                        "subtitle" if subtitle.is_none() => subtitle = Some(val),
+                        "composer" if composer.is_none() => composer = Some(val),
+                        "lyricist" if lyricist.is_none() => lyricist = Some(val),
+                        "arranger" if arranger.is_none() => arranger = Some(val),
+                        "copyright" if copyright.is_none() => copyright = Some(val),
+                        "pageNumber" | "page_number" if page_number.is_none() => {
+                            page_number = Some(val)
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -624,8 +636,8 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
         let mut p_measure_attrs: Vec<MeasureAttr> = Vec::new();
 
         let staff_children = direct_children(staff.inner);
-        // Fallback title/composer from VBox if metaTag was absent.
-        if title.is_none() || composer.is_none() {
+        // Fallback title/subtitle/composer/lyricist from VBox if metaTag was absent.
+        if title.is_none() || subtitle.is_none() || composer.is_none() || lyricist.is_none() {
             for ch in &staff_children {
                 if ch.name == "VBox" {
                     for tb in direct_children(ch.inner) {
@@ -635,10 +647,12 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 .map(|t| strip_inline_tags(&t))
                                 .unwrap_or_default();
                             if !txt.is_empty() {
-                                if style == "title" && title.is_none() {
-                                    title = Some(txt);
-                                } else if style == "composer" && composer.is_none() {
-                                    composer = Some(txt);
+                                match style.as_str() {
+                                    "title" if title.is_none() => title = Some(txt),
+                                    "subtitle" if subtitle.is_none() => subtitle = Some(txt),
+                                    "composer" if composer.is_none() => composer = Some(txt),
+                                    "lyricist" if lyricist.is_none() => lyricist = Some(txt),
+                                    _ => {}
                                 }
                             }
                         }
@@ -1213,7 +1227,12 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
 
     Ok(ScoreInput {
         title,
+        subtitle,
         composer,
+        lyricist,
+        arranger,
+        copyright,
+        page_number,
         divisions,
         time: Some(score_time.unwrap_or(TimeSig {
             beats: 4,
@@ -1308,6 +1327,7 @@ mod tests {
             notes: Vec::new(),
             part_name: None,
             measure_attrs: vec![m1, m2],
+            ..Default::default()
         };
 
         let (score, mut losses) = parse_score(&input).unwrap();

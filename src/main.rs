@@ -526,7 +526,12 @@ fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
         let mscx = to_empty_mscx(title);
         let empty_score = Score {
             title: title.to_string(),
+            subtitle: input.subtitle.clone(),
             composer: input.composer.clone(),
+            lyricist: input.lyricist.clone(),
+            arranger: input.arranger.clone(),
+            copyright: input.copyright.clone(),
+            page_number: input.page_number.clone(),
             divisions: input.divisions,
             beats: input.time.map(|t| t.beats).unwrap_or(4),
             beat_type: input.time.map(|t| t.beat_type).unwrap_or(4),

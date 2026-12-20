@@ -541,8 +541,18 @@ impl MeasureAttr {
 pub struct ScoreInput {
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
     #[serde(default)]
     pub composer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lyricist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arranger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_number: Option<String>,
     #[serde(default = "default_divisions")]
     pub divisions: u32,
     #[serde(default)]
@@ -566,7 +576,12 @@ impl Default for ScoreInput {
     fn default() -> Self {
         Self {
             title: None,
+            subtitle: None,
             composer: None,
+            lyricist: None,
+            arranger: None,
+            copyright: None,
+            page_number: None,
             divisions: SCORE_DIVISIONS,
             time: None,
             key_fifths: 0,
@@ -639,13 +654,38 @@ pub struct Part {
 #[derive(Debug, Clone)]
 pub struct Score {
     pub title: String,
+    pub subtitle: Option<String>,
     pub composer: Option<String>,
+    pub lyricist: Option<String>,
+    pub arranger: Option<String>,
+    pub copyright: Option<String>,
+    pub page_number: Option<String>,
     pub divisions: u32,
     pub beats: u32,
     pub beat_type: u32,
     pub key_fifths: i32,
     pub parts: Vec<Part>,
     pub measure_attrs: Vec<MeasureAttr>,
+}
+
+impl Default for Score {
+    fn default() -> Self {
+        Self {
+            title: "Untitled".to_string(),
+            subtitle: None,
+            composer: None,
+            lyricist: None,
+            arranger: None,
+            copyright: None,
+            page_number: None,
+            divisions: SCORE_DIVISIONS,
+            beats: 4,
+            beat_type: 4,
+            key_fifths: 0,
+            parts: Vec::new(),
+            measure_attrs: Vec::new(),
+        }
+    }
 }
 
 /// Canonical rational tick-grid snap (`8_168_160 = 480_480 * 17`) shared across
@@ -1494,7 +1534,12 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
             .title
             .clone()
             .unwrap_or_else(|| "Untitled".to_string()),
+        subtitle: input.subtitle.clone(),
         composer: input.composer.clone(),
+        lyricist: input.lyricist.clone(),
+        arranger: input.arranger.clone(),
+        copyright: input.copyright.clone(),
+        page_number: input.page_number.clone(),
         divisions: input.divisions,
         beats,
         beat_type,
@@ -4565,6 +4610,19 @@ fn write_score_part_xml(out: &mut String, part_id: &str, name: &str, full: Optio
     out.push_str("</score-part>\n");
 }
 
+fn non_empty_meta(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().filter(|s| !s.trim().is_empty())
+}
+
+fn write_musicxml_credit(out: &mut String, page: u32, credit_type: &str, text: &str) {
+    let _ = writeln!(out, "  <credit page=\"{page}\">");
+    let _ = writeln!(out, "    <credit-type>{credit_type}</credit-type>");
+    out.push_str("    <credit-words>");
+    write_escaped_xml(out, text);
+    out.push_str("</credit-words>\n");
+    out.push_str("  </credit>\n");
+}
+
 /// Render the score as MusicXML partwise at the requested [`MusicXmlVersion`]
 /// (`3.1` or `4.0`).
 pub fn to_musicxml_version(
@@ -4591,10 +4649,60 @@ pub fn to_musicxml_version(
     out.push_str("  <work><work-title>");
     write_escaped_xml(&mut out, &score.title);
     out.push_str("</work-title></work>\n");
-    if let Some(c) = &score.composer {
-        out.push_str("  <identification>\n    <creator type=\"composer\">");
-        write_escaped_xml(&mut out, c);
-        out.push_str("</creator>\n  </identification>\n");
+    let has_explicit_title = !score.title.trim().is_empty() && score.title != "Untitled";
+    if has_explicit_title {
+        out.push_str("  <movement-title>");
+        write_escaped_xml(&mut out, &score.title);
+        out.push_str("</movement-title>\n");
+    }
+    let composer = non_empty_meta(&score.composer);
+    let lyricist = non_empty_meta(&score.lyricist);
+    let arranger = non_empty_meta(&score.arranger);
+    let copyright = non_empty_meta(&score.copyright);
+    if composer.is_some() || lyricist.is_some() || arranger.is_some() || copyright.is_some() {
+        out.push_str("  <identification>\n");
+        if let Some(c) = composer {
+            out.push_str("    <creator type=\"composer\">");
+            write_escaped_xml(&mut out, c);
+            out.push_str("</creator>\n");
+        }
+        if let Some(l) = lyricist {
+            out.push_str("    <creator type=\"lyricist\">");
+            write_escaped_xml(&mut out, l);
+            out.push_str("</creator>\n");
+        }
+        if let Some(a) = arranger {
+            out.push_str("    <creator type=\"arranger\">");
+            write_escaped_xml(&mut out, a);
+            out.push_str("</creator>\n");
+        }
+        if let Some(r) = copyright {
+            out.push_str("    <rights>");
+            write_escaped_xml(&mut out, r);
+            out.push_str("</rights>\n");
+        }
+        out.push_str("  </identification>\n");
+    }
+    if has_explicit_title {
+        write_musicxml_credit(&mut out, 1, "title", &score.title);
+    }
+    if let Some(sub) = non_empty_meta(&score.subtitle) {
+        write_musicxml_credit(&mut out, 1, "subtitle", sub);
+    }
+    if let Some(c) = composer {
+        write_musicxml_credit(&mut out, 1, "composer", c);
+    }
+    if let Some(l) = lyricist {
+        write_musicxml_credit(&mut out, 1, "lyricist", l);
+    }
+    if let Some(a) = arranger {
+        write_musicxml_credit(&mut out, 1, "arranger", a);
+    }
+    if let Some(r) = copyright {
+        write_musicxml_credit(&mut out, 1, "rights", r);
+    }
+    if let Some(pn) = non_empty_meta(&score.page_number) {
+        write_musicxml_credit(&mut out, 1, "page number", pn);
     }
 
     let part_groups = group_musicxml_parts(&score.parts);
@@ -6326,6 +6434,21 @@ fn write_mscx_instrument_change_xml(
     out.push_str("            </InstrumentChange>\n");
 }
 
+fn write_mscx_meta_tag(out: &mut String, name: &str, value: &str) {
+    let _ = write!(out, "    <metaTag name=\"{name}\">");
+    write_escaped_xml(out, value);
+    out.push_str("</metaTag>\n");
+}
+
+fn write_mscx_vbox_text(out: &mut String, style: &str, value: &str) {
+    out.push_str("        <Text>\n");
+    let _ = writeln!(out, "          <style>{style}</style>");
+    out.push_str("          <text>");
+    write_escaped_xml(out, value);
+    out.push_str("</text>\n");
+    out.push_str("          </Text>\n");
+}
+
 pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     let note_count: usize = score
         .parts
@@ -6338,17 +6461,54 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     out.push_str("  <programVersion>4.2.0</programVersion>\n");
     out.push_str("  <Score>\n");
     let _ = writeln!(out, "    <Division>{}</Division>", score.divisions);
+    let copyright = non_empty_meta(&score.copyright);
+    let page_number = non_empty_meta(&score.page_number);
+    if copyright.is_some() || page_number.is_some() {
+        out.push_str("    <Style>\n");
+        if copyright.is_some() {
+            out.push_str("      <showFooter>1</showFooter>\n");
+            out.push_str("      <oddFooterC>$C</oddFooterC>\n");
+            out.push_str("      <evenFooterC>$C</evenFooterC>\n");
+        }
+        if let Some(pn) = page_number {
+            out.push_str("      <showHeader>1</showHeader>\n");
+            if let Some(n) = pn.trim().parse::<u32>().ok().filter(|&n| n >= 1) {
+                let _ = writeln!(out, "      <pageNumberOffset>{}</pageNumberOffset>", n - 1);
+                out.push_str("      <oddHeaderR>$p</oddHeaderR>\n");
+                out.push_str("      <evenHeaderL>$p</evenHeaderL>\n");
+            } else {
+                out.push_str("      <oddHeaderR>");
+                write_escaped_xml(&mut out, pn);
+                out.push_str("</oddHeaderR>\n");
+                out.push_str("      <evenHeaderL>");
+                write_escaped_xml(&mut out, pn);
+                out.push_str("</evenHeaderL>\n");
+            }
+        }
+        out.push_str("      </Style>\n");
+    }
     out.push_str("    <showInvisible>1</showInvisible>\n");
     out.push_str("    <showUnprintable>1</showUnprintable>\n");
     out.push_str("    <showFrames>1</showFrames>\n");
     out.push_str("    <showMargins>0</showMargins>\n");
-    out.push_str("    <metaTag name=\"workTitle\">");
-    write_escaped_xml(&mut out, &score.title);
-    out.push_str("</metaTag>\n");
-    if let Some(c) = &score.composer {
-        out.push_str("    <metaTag name=\"composer\">");
-        write_escaped_xml(&mut out, c);
-        out.push_str("</metaTag>\n");
+    write_mscx_meta_tag(&mut out, "workTitle", &score.title);
+    if let Some(sub) = non_empty_meta(&score.subtitle) {
+        write_mscx_meta_tag(&mut out, "subtitle", sub);
+    }
+    if let Some(c) = non_empty_meta(&score.composer) {
+        write_mscx_meta_tag(&mut out, "composer", c);
+    }
+    if let Some(l) = non_empty_meta(&score.lyricist) {
+        write_mscx_meta_tag(&mut out, "lyricist", l);
+    }
+    if let Some(a) = non_empty_meta(&score.arranger) {
+        write_mscx_meta_tag(&mut out, "arranger", a);
+    }
+    if let Some(r) = copyright {
+        write_mscx_meta_tag(&mut out, "copyright", r);
+    }
+    if let Some(pn) = page_number {
+        write_mscx_meta_tag(&mut out, "pageNumber", pn);
     }
     for (i, part) in score.parts.iter().enumerate() {
         let is_perc = part
@@ -6425,19 +6585,15 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
         if i == 0 {
             out.push_str("      <VBox>\n");
             out.push_str("        <height>10</height>\n");
-            out.push_str("        <Text>\n");
-            out.push_str("          <style>title</style>\n");
-            out.push_str("          <text>");
-            write_escaped_xml(&mut out, &score.title);
-            out.push_str("</text>\n");
-            out.push_str("          </Text>\n");
-            if let Some(c) = &score.composer {
-                out.push_str("        <Text>\n");
-                out.push_str("          <style>composer</style>\n");
-                out.push_str("          <text>");
-                write_escaped_xml(&mut out, c);
-                out.push_str("</text>\n");
-                out.push_str("          </Text>\n");
+            write_mscx_vbox_text(&mut out, "title", &score.title);
+            if let Some(sub) = non_empty_meta(&score.subtitle) {
+                write_mscx_vbox_text(&mut out, "subtitle", sub);
+            }
+            if let Some(c) = non_empty_meta(&score.composer) {
+                write_mscx_vbox_text(&mut out, "composer", c);
+            }
+            if let Some(l) = non_empty_meta(&score.lyricist) {
+                write_mscx_vbox_text(&mut out, "lyricist", l);
             }
             out.push_str("        </VBox>\n");
         }

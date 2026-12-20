@@ -142,13 +142,11 @@ fn bekern_roundtrip_and_ser_on_cc0_fixture() {
 fn microtone_records_loss_table_entry() {
     let input = ScoreInput {
         title: Some("Microtone Test".to_string()),
-        composer: None,
         divisions: SCORE_DIVISIONS,
         time: Some(TimeSig {
             beats: 4,
             beat_type: 4,
         }),
-        key_fifths: 0,
         parts: vec![PartInput {
             name: "Violin".to_string(),
             notes: vec![NoteInput {
@@ -159,9 +157,7 @@ fn microtone_records_loss_table_entry() {
             }],
             ..Default::default()
         }],
-        notes: Vec::new(),
-        part_name: None,
-        measure_attrs: Vec::new(),
+        ..Default::default()
     };
 
     let (_score, losses) = parse_score(&input).expect("parse_score");
@@ -180,17 +176,7 @@ fn microtone_records_loss_table_entry() {
 #[test]
 fn invalid_inputs_return_errors_and_diagnostics() {
     // 1. Empty score
-    let empty = ScoreInput {
-        title: None,
-        composer: None,
-        divisions: SCORE_DIVISIONS,
-        time: None,
-        key_fifths: 0,
-        parts: Vec::new(),
-        notes: Vec::new(),
-        part_name: None,
-        measure_attrs: Vec::new(),
-    };
+    let empty = ScoreInput::default();
     assert!(is_empty_score_input(&empty));
     assert!(parse_score(&empty).is_err());
     assert!(has_errors(&validate_notes(&empty)));
@@ -204,11 +190,6 @@ fn invalid_inputs_return_errors_and_diagnostics() {
     // 3. Invalid pitch, negative onset, non-positive duration
     let bad_note = ScoreInput {
         title: Some("Invalid".to_string()),
-        composer: None,
-        divisions: SCORE_DIVISIONS,
-        time: None,
-        key_fifths: 0,
-        parts: Vec::new(),
         notes: vec![NoteInput {
             pitch: Some("Z99".to_string()),
             onset: -0.5,
@@ -216,7 +197,7 @@ fn invalid_inputs_return_errors_and_diagnostics() {
             ..Default::default()
         }],
         part_name: Some("Part 1".to_string()),
-        measure_attrs: Vec::new(),
+        ..Default::default()
     };
     assert!(parse_score(&bad_note).is_err());
     assert!(has_errors(&validate_notes(&bad_note)));
