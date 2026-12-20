@@ -51,7 +51,8 @@ fn is_header_start(tok: &str) -> bool {
         )
 }
 
-fn last_non_l3_token<'a>(toks: &[&'a str]) -> Option<&'a str> {
+fn last_non_l3_token<'a>(toks: &[&'a str]) -> (Option<&'a str>, Option<&'a str>) {
+    let mut prev: Option<&'a str> = None;
     let mut last: Option<&'a str> = None;
     let mut i = 0usize;
     while i < toks.len() {
@@ -89,10 +90,11 @@ fn last_non_l3_token<'a>(toks: &[&'a str]) -> Option<&'a str> {
             }
             continue;
         }
+        prev = last;
         last = Some(t);
         i += 1;
     }
-    last
+    (prev, last)
 }
 
 fn is_bar_token(tok: &str) -> bool {
@@ -105,7 +107,7 @@ fn is_text_span_start(tok: &str) -> bool {
         || tok.starts_with("<sys_lyr:")
         || matches!(
             tok,
-            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<numeral>" | "<part_name>"
         )
 }
 
@@ -314,7 +316,8 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                 }
             }
         } else {
-            if last_non_l3_token(&out).is_some_and(|t| !is_bar_token(t)) {
+            let (prev_tok, last_tok) = last_non_l3_token(&out);
+            if last_tok.is_some_and(|t| !is_bar_token(t) || prev_tok == Some("<bar-mid>")) {
                 out.push("bar");
             }
             out.push(if *is_page { "<page>" } else { "<sys>" });
@@ -577,7 +580,8 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                 }
                 continue;
             }
-            if is_bar_token(tok) {
+            let prev_tok = idx.checked_sub(1).and_then(|p| sys.get(p).copied());
+            if is_bar_token(tok) && prev_tok != Some("<bar-mid>") {
                 body_staff = 0;
             } else if tok == "<staff>" {
                 body_staff += 1;
@@ -698,17 +702,33 @@ impl ScoreMetadata {
     }
 }
 
+fn is_generic_part_name(name: &str) -> bool {
+    let t = name.trim();
+    t.is_empty()
+        || t.strip_prefix("Staff ")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        || t.strip_prefix("Part ")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn resolve_named_instruments(decoded: &mut crate::ScoreInput) {
+    if decoded.parts.iter().any(|p| !is_generic_part_name(&p.name)) {
+        let _ = resolve_score_instruments(decoded, &[]);
+    }
+}
+
 fn compile_decoded_to_mscz_and_musicxml(
-    decoded: &crate::ScoreInput,
+    mut decoded: crate::ScoreInput,
 ) -> Result<(Vec<u8>, String), String> {
-    if is_empty_score_input(decoded) {
+    resolve_named_instruments(&mut decoded);
+    if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
         let mscx = to_empty_mscx(title_str);
         let mscz = pack_mscz_for_title(title_str, &mscx)?;
         let xml = to_empty_musicxml(title_str);
         return Ok((mscz, xml));
     }
-    let (score, mut losses) = parse_score(decoded)?;
+    let (score, mut losses) = parse_score(&decoded)?;
     let mscx = to_mscx(&score, &mut losses);
     let mscz = pack_mscz(&score, &mscx)?;
     let xml = to_musicxml(&score, &mut losses);
@@ -730,7 +750,7 @@ pub fn compile_bekern_to_mscz_and_musicxml(
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
-    compile_decoded_to_mscz_and_musicxml(&decoded)
+    compile_decoded_to_mscz_and_musicxml(decoded)
 }
 
 /// Lenient counterpart to [`compile_bekern_to_mscz_and_musicxml`]: decodes directly
@@ -775,7 +795,7 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata(
         decode::decode_bekern_unmerged(&cleaned)?
     };
     metadata.apply_to(&mut decoded);
-    compile_decoded_to_mscz_and_musicxml(&decoded)
+    compile_decoded_to_mscz_and_musicxml(decoded)
 }
 
 /// Validate `bekern+` syntax by running `stitch_uni_bekern`,
@@ -804,6 +824,7 @@ pub fn compile_bekern_to_mscz(bekern_text: &str, title: Option<&str>) -> Result<
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
+    resolve_named_instruments(&mut decoded);
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
         let mscx = to_empty_mscx(title_str);
@@ -818,7 +839,8 @@ pub fn compile_bekern_to_mscz(bekern_text: &str, title: Option<&str>) -> Result<
 /// (comma-separated) and optional concert-pitch header hint.
 ///
 /// Opt-in instrument registry & concert-pitch guard resolution runs only when
-/// `part_names` or `concert_pitch_hint` is non-empty.
+/// `part_names` or `concert_pitch_hint` is non-empty (or parts already carry
+/// non-generic instrument names).
 pub fn compile_bekern_to_mscz_with_meta(
     bekern_text: &str,
     title: Option<&str>,
@@ -841,6 +863,8 @@ pub fn compile_bekern_to_mscz_with_meta(
     if names_opt.is_some() || hint_opt.is_some() {
         let hints: Vec<&str> = hint_opt.into_iter().collect();
         let _ = resolve_score_instruments(&mut decoded, &hints);
+    } else {
+        resolve_named_instruments(&mut decoded);
     }
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
@@ -866,6 +890,7 @@ pub fn compile_bekern_to_musicxml(
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
+    resolve_named_instruments(&mut decoded);
     if is_empty_score_input(&decoded) {
         return Ok(to_empty_musicxml(
             decoded.title.as_deref().unwrap_or("Untitled"),

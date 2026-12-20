@@ -4261,10 +4261,12 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if let Some(v) = t.strip_prefix("volta-").filter(|s| !s.is_empty()) {
-            attr_for(&mut measure_attrs, measure + 1).volta = Some(v.to_string());
-            i += 1;
-            continue;
+        if t != "volta-comma" && t != "volta-close" {
+            if let Some(v) = t.strip_prefix("volta-").filter(|s| !s.is_empty()) {
+                attr_for(&mut measure_attrs, measure + 1).volta = Some(v.to_string());
+                i += 1;
+                continue;
+            }
         }
         if matches!(t, "brep-1" | "brep-2" | "brep-stop") {
             let br = match t {
@@ -6630,7 +6632,7 @@ fn decode_inner(
                 .unwrap_or(cur_staff_idx);
             let explicit_st = stream_has_explicit_staff.then_some(eff_st);
             let hp = match short {
-                "cresc-start" | "dim-start" => {
+                "cresc-start" | "dim-start" | "in" | "out" | "cresc-line" | "dim-line" => {
                     if lenient {
                         if let Some((open_m, open_est, open_seg, open_barlen)) = open_hairpins
                             .insert(eff_st, (measure, explicit_st, target_seg, barlen))
@@ -6660,10 +6662,13 @@ fn decode_inner(
                             }
                         }
                     }
-                    if short == "cresc-start" {
-                        "cresc"
-                    } else {
-                        "dim"
+                    match short {
+                        "cresc-start" => "cresc",
+                        "dim-start" => "dim",
+                        "in" => "in",
+                        "out" => "out",
+                        "cresc-line" => "cresc-line",
+                        _ => "dim-line",
                     }
                 }
                 "stop" => {
@@ -6676,10 +6681,6 @@ fn decode_inner(
                     }
                     "stop"
                 }
-                "in" => "in",
-                "out" => "out",
-                "cresc-line" => "cresc-line",
-                "dim-line" => "dim-line",
                 _ if lenient => {
                     warnings.skipped_tokens += 1;
                     i += 1;

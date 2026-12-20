@@ -571,6 +571,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                             continue;
                         }
                         let rest_disp = n.full.as_deref().and_then(|f| f.rest_display);
+                        let acc_comp = n.full.as_deref().and_then(|f| f.acc_compound.clone());
                         dp.notes.push(RawNote {
                             page,
                             note: NoteInput {
@@ -579,13 +580,15 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                                 onset: start_beats,
                                 dur: emit_dur_beats,
                                 voice,
-                                full: (n.measure_rest || rest_disp.is_some()).then(|| {
-                                    Box::new(FullNoteExt {
-                                        measure_rest: n.measure_rest,
-                                        rest_display: rest_disp,
-                                        ..Default::default()
-                                    })
-                                }),
+                                full: (n.measure_rest || rest_disp.is_some() || acc_comp.is_some())
+                                    .then(|| {
+                                        Box::new(FullNoteExt {
+                                            measure_rest: n.measure_rest,
+                                            rest_display: rest_disp,
+                                            acc_compound: acc_comp,
+                                            ..Default::default()
+                                        })
+                                    }),
                                 ..Default::default()
                             },
                         });
@@ -3945,8 +3948,8 @@ fn parse_note(s: &str) -> NoteEv {
         if let Some(acc_txt) = tag_text(ab, "accidental") {
             match acc_txt.as_str() {
                 "natural" => explicit_natural = true,
-                "natural-sharp" => acc_compound = Some("a0#".to_string()),
-                "natural-flat" => acc_compound = Some("a0b".to_string()),
+                "natural-sharp" => acc_compound = Some("natural-sharp".to_string()),
+                "natural-flat" => acc_compound = Some("natural-flat".to_string()),
                 "quarter-sharp" if microtone.is_none() => microtone = Some("q#".to_string()),
                 "quarter-flat" if microtone.is_none() => microtone = Some("qb".to_string()),
                 "three-quarters-sharp" if microtone.is_none() => {

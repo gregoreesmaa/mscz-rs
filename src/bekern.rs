@@ -408,12 +408,12 @@ fn is_dur_head_tok(tok: &str) -> bool {
     )
 }
 
-/// Count pitched/unpitched noteheads (matching `decode.rs` `emitted_note_indices`
-/// / `sys_note_idx` anchors: excludes `rest`, `bar-rest`, and `grace` notes).
+/// Count pitched/unpitched noteheads (matching `bekern.rs` `sys_note_idx` and
+/// `decode_bekern_unmerged` `emitted_note_indices`: excludes `rest`,
+/// `rest-hidden`, and `bar-rest`, includes grace noteheads).
 fn count_noteheads_in_slice(toks: &[String]) -> usize {
     let mut count = 0usize;
     let mut i = 0usize;
-    let mut in_grace = false;
     while i < toks.len() {
         let t = toks[i].as_str();
         if t == "<score_meta>" {
@@ -477,12 +477,10 @@ fn count_noteheads_in_slice(toks: &[String]) -> usize {
             continue;
         }
         if t == "grace" || t == "grace-slash" || t == "grace-after" || t == "grace-after-slash" {
-            in_grace = true;
             i += 1;
             continue;
         }
         if t == "rest" || t == "rest-hidden" || t == "bar-rest" {
-            in_grace = false;
             i += 1;
             if t == "rest" || t == "rest-hidden" {
                 if i + 2 < toks.len()
@@ -498,10 +496,7 @@ fn count_noteheads_in_slice(toks: &[String]) -> usize {
             continue;
         }
         if t == "unpitched" {
-            if !in_grace {
-                count += 1;
-            }
-            in_grace = false;
+            count += 1;
             i += 1;
             if i < toks.len() && is_dur_head_tok(toks[i].as_str()) {
                 i += 1;
@@ -509,21 +504,13 @@ fn count_noteheads_in_slice(toks: &[String]) -> usize {
             continue;
         }
         if is_dur_head_tok(t) {
-            if !in_grace {
-                count += 1;
-            }
-            in_grace = false;
+            count += 1;
             i += 1;
             continue;
         }
         if t == "chord" || t == "<chord>" {
-            // Chord inherits `in_grace` from its root, wait: if previous was not grace,
-            // next dur/unpitched is counted.
             i += 1;
             continue;
-        }
-        if is_barline_tok(t) || t == "<staff>" || t == "<sys>" || t == "<page>" {
-            in_grace = false;
         }
         i += 1;
     }
@@ -3494,7 +3481,12 @@ fn to_bekern_inner(
                 out.push(octave.to_string());
                 if v4 {
                     if let Some(ac) = ef.and_then(|f| f.acc_compound.as_deref()) {
-                        out.push(ac.to_string());
+                        let tok = match ac {
+                            "natural-sharp" | "a0#" => "a0#",
+                            "natural-flat" | "a0b" => "a0b",
+                            other => other,
+                        };
+                        out.push(tok.to_string());
                     } else if let Some(micro) = ef.and_then(|f| f.microtone.as_deref()) {
                         out.push(micro.to_string());
                     } else if alter != 0 {

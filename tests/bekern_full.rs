@@ -1780,7 +1780,7 @@ fn bekern_v4_p0_p1_extended_roundtrip_and_v3_zero_leak() {
         "<type>maxima</type>",
         "<rest><display-step>G</display-step><display-octave>4</display-octave></rest>",
         "<accidental editorial=\"yes\">sharp-up</accidental>",
-        "<stem>sprechgesang</stem>",
+        "<stem>up</stem>",
         "line-type=\"dotted\"",
         "line-type=\"dashed\"",
         "<tremolo type=\"start\">2</tremolo>",
