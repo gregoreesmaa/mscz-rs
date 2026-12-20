@@ -902,58 +902,138 @@ const BASS5_TAB_TUNING_MIDI: [i32; 5] = [43, 38, 33, 28, 23];
 const UKULELE_TAB_TUNING_MIDI: [i32; 4] = [69, 64, 60, 67];
 const MAX_TAB_FRET: u32 = 24;
 
-fn midi_to_pitch_name(midi: i32, prefer_flats: bool) -> String {
+const ALT_6STR_TAB_TUNINGS: [&[i32; 6]; 9] = [
+    &RENAISSANCE_LUTE_TAB_TUNING_MIDI, // G4 D4 A3 F3 C3 G2
+    &DROP_D_GUITAR_TAB_TUNING_MIDI,    // E4 B3 G3 D3 A2 D2
+    &[69, 64, 59, 55, 50, 45],         // Lute in A: A4 E4 B3 G3 D3 A2
+    &[62, 57, 55, 50, 45, 38],         // DADGAD: D4 A3 G3 D3 A2 D2
+    &[62, 59, 55, 50, 43, 38],         // Open G: D4 B3 G3 D3 G2 D2
+    &[62, 57, 54, 50, 45, 38],         // Open D: D4 A3 F#3 D3 A2 D2
+    &[63, 58, 54, 49, 44, 39],         // Half-step down: Eb4 Bb3 Gb3 Db3 Ab2 Eb2
+    &[62, 57, 53, 48, 43, 38],         // Whole-step down: D4 A3 F3 C3 G2 D2
+    &[59, 54, 50, 45, 40, 35],         // Baritone B: B3 F#3 D3 A2 E2 B1
+];
+
+fn midi_to_pitch_name(midi: i32, key_fifths: i32) -> String {
     const SHARPS: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    const C_MAJOR: [&str; 12] = [
+        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B",
     ];
     const FLATS: [&str; 12] = [
         "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B",
     ];
     let pc = midi.rem_euclid(12) as usize;
     let oct = midi.div_euclid(12) - 1;
-    let name = if prefer_flats { FLATS[pc] } else { SHARPS[pc] };
+    let name = if key_fifths < 0 {
+        FLATS[pc]
+    } else if key_fifths == 0 {
+        C_MAJOR[pc]
+    } else {
+        SHARPS[pc]
+    };
     format!("{name}{oct}")
 }
 
 /// Deterministically reconcile written `<pitch>` from `(str-N, fret-M)` on
-/// 6-string TAB staves (`clef-T-*` / `TAB`) when a note carries both
+/// TAB staves (`clef-T-*` / `TAB`) when a note carries both
 /// `str-N` (`1..=6`) and `fret-M` (`0..=24`).
 ///
-/// Only reconciles written pitches when an explicit `tuning-*` header
-/// (`tuning-guitar-std`, `tuning-lute-ren`) is present OR when the note has no
-/// pitch (`note.pitch.is_none()`). When no explicit tuning is declared,
-/// explicit model-emitted pitches are preserved verbatim (e.g. Renaissance lute
-/// or scordatura TAB without a `<staff-tuning>` header). When reconciling,
-/// preserves existing enharmonic spelling whenever the written pitch already
-/// matches `open_midi + fret`.
+/// Reconciles written pitches when an explicit `tuning-*` header is present,
+/// when `staff_lines == Some(6)` without an explicit tuning (defaulting to
+/// standard 6-string guitar `E2 A2 D3 G3 B3 E4` and populating
+/// `staff_tuning = "tuning-guitar-std"`, unless `>= 80%` of emitted pitches
+/// already match an alternative 6-string tuning better than standard guitar),
+/// or when `note.pitch.is_none()`. When reconciling, preserves existing
+/// enharmonic spelling whenever the written pitch already matches
+/// `open_midi + fret`.
 fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
     for part in parts.iter_mut() {
         if part.clef_sign != Some('T') {
             continue;
         }
         let explicit_tuning = part.full.as_deref().and_then(|f| f.staff_tuning.as_deref());
+        let staff_lines = part.full.as_deref().and_then(|f| f.staff_lines);
         // Leave untuned 4-string bass TAB untouched (do not overwrite with 6-string guitar tuning).
         let is_4string_bass = explicit_tuning.is_none()
-            && (part.clef_line == Some(4)
-                || part.full.as_deref().and_then(|f| f.staff_lines) == Some(4));
+            && (part.clef_line == Some(4) || staff_lines == Some(4));
         if is_4string_bass {
             continue;
         }
+        let mut matched_alt_6str: Option<&[i32; 6]> = None;
+        if explicit_tuning.is_none() && staff_lines == Some(6) {
+            let mut pitched_tab: Vec<(usize, u32, i32)> = Vec::new();
+            for note in &part.notes {
+                if note.rest {
+                    continue;
+                }
+                let Some(full) = note.full.as_deref() else {
+                    continue;
+                };
+                if full.unpitched {
+                    continue;
+                }
+                let (Some(string_num), Some(fret)) = (full.tab_string, full.tab_fret) else {
+                    continue;
+                };
+                if !(1..=6).contains(&string_num) || fret > MAX_TAB_FRET {
+                    continue;
+                }
+                if let Some(written_midi) = note
+                    .pitch
+                    .as_deref()
+                    .and_then(|p| crate::pitch::parse_pitch(p).ok())
+                    .map(|p| crate::pitch::pitch_to_midi(p.step, p.alter, p.octave))
+                {
+                    pitched_tab.push(((string_num - 1) as usize, fret, written_midi));
+                }
+            }
+            let total = pitched_tab.len();
+            if total >= 3 {
+                let std_matches = pitched_tab
+                    .iter()
+                    .filter(|&&(s_idx, fret, wm)| {
+                        STANDARD_GUITAR_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm
+                    })
+                    .count();
+                let mut best_alt: Option<(usize, &[i32; 6])> = None;
+                for &alt in &ALT_6STR_TAB_TUNINGS {
+                    let alt_matches = pitched_tab
+                        .iter()
+                        .filter(|&&(s_idx, fret, wm)| alt[s_idx] + fret as i32 == wm)
+                        .count();
+                    if alt_matches * 5 >= total * 4
+                        && alt_matches > std_matches
+                        && best_alt.is_none_or(|(best_n, _)| alt_matches > best_n)
+                    {
+                        best_alt = Some((alt_matches, alt));
+                    }
+                }
+                matched_alt_6str = best_alt.map(|(_, alt)| alt);
+            }
+        }
+        let default_6str_guitar =
+            explicit_tuning.is_none() && staff_lines == Some(6) && matched_alt_6str.is_none();
         let tuning_midi: &[i32] = match explicit_tuning {
             Some("tuning-lute-ren") => &RENAISSANCE_LUTE_TAB_TUNING_MIDI,
             Some("tuning-dropd") => &DROP_D_GUITAR_TAB_TUNING_MIDI,
             Some("tuning-bass-4") => &BASS4_TAB_TUNING_MIDI,
             Some("tuning-bass-5") => &BASS5_TAB_TUNING_MIDI,
             Some("tuning-ukulele") => &UKULELE_TAB_TUNING_MIDI,
-            Some("tuning-guitar-std") | None => &STANDARD_GUITAR_TAB_TUNING_MIDI,
+            Some("tuning-guitar-std") => &STANDARD_GUITAR_TAB_TUNING_MIDI,
+            None => match matched_alt_6str {
+                Some(alt) => alt,
+                None => &STANDARD_GUITAR_TAB_TUNING_MIDI,
+            },
             Some(_) => continue,
         };
-        let prefer_flats = part.key_fifths.unwrap_or(score_key_fifths) < 0;
+        let part_key_fifths = part.key_fifths.unwrap_or(score_key_fifths);
         for note in &mut part.notes {
             if note.rest {
                 continue;
             }
-            if explicit_tuning.is_none() && note.pitch.is_some() {
+            if explicit_tuning.is_none() && !default_6str_guitar && note.pitch.is_some() {
                 continue;
             }
             let Some(full) = note.full.as_deref() else {
@@ -976,8 +1056,13 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
                 .map(|p| crate::pitch::pitch_to_midi(p.step, p.alter, p.octave) == target_midi)
                 .unwrap_or(false);
             if !already_matches {
-                note.pitch = Some(midi_to_pitch_name(target_midi, prefer_flats));
+                note.pitch = Some(midi_to_pitch_name(target_midi, part_key_fifths));
             }
+        }
+        if default_6str_guitar {
+            part.full
+                .get_or_insert_with(|| Box::new(FullPartExt::default()))
+                .staff_tuning = Some("tuning-guitar-std".to_string());
         }
     }
 }
@@ -3801,19 +3886,25 @@ fn decode_inner(
                 .find(|a| a.measure == measure + 1)
                 .and_then(|a| a.full.as_deref())
                 .is_some_and(|f| f.pickup);
+            let has_more_music = toks[i + 1..].iter().any(|&tk| {
+                tk == "bar"
+                    || barline_right_of(tk).is_some()
+                    || written_dur(tk).is_some()
+                    || tk == "rest"
+                    || tk == "bar-rest"
+            });
+            let cur_measure_has_any_rest = tagged_notes
+                .iter()
+                .rev()
+                .take_while(|(m, _, _, _)| *m == measure)
+                .any(|(_, _, _, n)| n.rest);
             let implicit_pickup = lenient
                 && !explicit_pickup
                 && measure == 0
                 && bar_had_non_rest_note
                 && actual > 1e-6
                 && actual <= barlen * 0.75 + 1e-6
-                && toks[i + 1..].iter().any(|&tk| {
-                    tk == "bar"
-                        || barline_right_of(tk).is_some()
-                        || written_dur(tk).is_some()
-                        || tk == "rest"
-                        || tk == "bar-rest"
-                });
+                && has_more_music;
             let tick_tol = 1.0 / crate::SCORE_DIVISIONS as f64 + 1e-6;
             let is_single_staff = leading_clefs.len() <= 1 && !stream_has_explicit_staff;
             let closes_on_repeat = matches!(t, "bar-repeat-right" | "bar-repeat-both");
@@ -3852,10 +3943,22 @@ fn decode_inner(
             } else {
                 false
             };
+            let tiny_mid_split = lenient
+                && is_single_staff
+                && !explicit_pickup
+                && !repeat_adjacent_split
+                && !mid_split_pickup
+                && measure > 0
+                && has_more_music
+                && bar_had_non_rest_note
+                && !cur_measure_has_any_rest
+                && actual > 1e-6
+                && actual < barlen * 0.25 - 1e-6;
             let is_pickup = (explicit_pickup
                 || implicit_pickup
                 || repeat_adjacent_split
-                || mid_split_pickup)
+                || mid_split_pickup
+                || tiny_mid_split)
                 && actual > 1e-6
                 && actual < barlen;
             if is_pickup {
@@ -3866,10 +3969,12 @@ fn decode_inner(
                 f.pickup_beats = Some(actual);
             }
             cur_measure_has_repeat_left = t == "bar-repeat-both";
-            let is_split_barline =
-                matches!(t, "bar" | "bar-repeat-right" | "bar-repeat-both" | "bar-double");
+            let is_split_barline = matches!(
+                t,
+                "bar" | "bar-repeat-right" | "bar-repeat-both" | "bar-double"
+            ) || (t == "bar-light-heavy" && has_more_music);
             if lenient
-                && (!is_pickup || repeat_adjacent_split)
+                && (!is_pickup || repeat_adjacent_split || tiny_mid_split)
                 && measure > 0
                 && is_split_barline
                 && actual > 1e-6
@@ -7775,7 +7880,8 @@ fn decode_inner(
     let has_multirest = measure_attrs
         .iter()
         .any(|a| a.full.as_deref().and_then(|f| f.multirest).is_some());
-    if !has_pitched && !has_multirest && (tagged_notes.is_empty() || bar_rest_count == tagged_notes.len()) {
+    let clear_all_bar_rest = !lenient && bar_rest_count == tagged_notes.len();
+    if !has_pitched && !has_multirest && (tagged_notes.is_empty() || clear_all_bar_rest) {
         tagged_notes.clear();
         measure_attrs.clear();
         seg_clefs.clear();
@@ -12787,14 +12893,16 @@ mod tests {
     }
 
     #[test]
-    fn tab_without_explicit_tuning_preserves_emitted_pitches_and_derives_only_when_missing() {
-        // Without an explicit `tuning-*` header (e.g. Renaissance lute / scordatura TAB),
-        // emitted pitches must be preserved verbatim alongside <string>/<fret> instead of
-        // being overwritten with standard guitar tuning (`F3 -> E3`, `F4 -> G4`).
-        let no_tuning = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+0 time-4-4 \
+    fn tab_without_explicit_tuning_reconciles_guitar_unless_alt_tuning_matches() {
+        // Without an explicit `tuning-*` header, 6-string TAB (`lines-6 clef-T-5`) defaults
+        // to standard guitar tuning (`E2 A2 D3 G3 B3 E4`) when emitted pitches do not match
+        // an alternative tuning (`>= 80%`), fixing wrong written pitches and emitting the 6
+        // default `<staff-tuning>` entries.
+        let guitar_corrupted = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+0 time-4-4 \
             voice-1 quarter F 3 fret-2 str-4 <chord> quarter D 4 fret-3 str-2 \
-            <chord> quarter F 4 fret-3 str-1 bar";
-        let dec = super::decode_bekern_unmerged(no_tuning).expect("decode TAB without tuning");
+            <chord> quarter F 4 fret-3 str-1 <chord> quarter C 3 fret-1 str-5 \
+            <chord> quarter G 3 fret-3 str-3 bar";
+        let dec = super::decode_bekern_unmerged(guitar_corrupted).expect("decode untuned guitar TAB");
         let pitches: Vec<Option<&str>> = dec.parts[0]
             .notes
             .iter()
@@ -12802,21 +12910,53 @@ mod tests {
             .collect();
         assert_eq!(
             pitches,
-            vec![Some("F3"), Some("D4"), Some("F4")],
-            "TAB without explicit tuning must preserve emitted pitches"
+            vec![
+                Some("E3"),
+                Some("D4"),
+                Some("G4"),
+                Some("Bb2"),
+                Some("Bb3"),
+            ],
+            "untuned 6-string guitar TAB must reconcile to standard guitar with C-major chromatic spelling (Bb, not A#):\n{pitches:?}"
         );
-        let (score, mut losses) = crate::parse_score(&dec).expect("parse TAB without tuning");
+        assert_eq!(
+            dec.parts[0].full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+            Some("tuning-guitar-std")
+        );
+        let (score, mut losses) = crate::parse_score(&dec).expect("parse untuned guitar TAB");
         let xml = crate::to_musicxml(&score, &mut losses);
         assert!(
-            xml.contains("<step>F</step><octave>3</octave>")
-                && xml.contains("<string>4</string><fret>2</fret>")
-                && xml.contains("<step>F</step><octave>4</octave>")
-                && xml.contains("<string>1</string><fret>3</fret>"),
-            "MusicXML export must preserve F3/F4 with <string>/<fret> when no tuning-* header is present:\n{xml}"
+            xml.contains(r#"<staff-tuning line="1"><tuning-step>E</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>"#)
+                && xml.contains(r#"<staff-tuning line="6"><tuning-step>E</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>"#),
+            "MusicXML export must emit 6 default guitar <staff-tuning> entries:\n{xml}"
         );
+
+        // When >= 80% of emitted pitches match an alternative tuning (e.g. Renaissance lute
+        // G4-D4-A3-F3-C3-G2), emitted pitches are preserved verbatim and no guitar tuning is forced.
+        let lute_no_header = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+0 time-4-4 \
+            voice-1 quarter G 3 fret-2 str-4 <chord> quarter F 4 fret-3 str-2 \
+            <chord> quarter B 4 a-1 fret-3 str-1 bar";
+        let dec_lute = super::decode_bekern_unmerged(lute_no_header).expect("decode untuned lute TAB");
+        let pitches_lute: Vec<Option<&str>> = dec_lute.parts[0]
+            .notes
+            .iter()
+            .map(|n| n.pitch.as_deref())
+            .collect();
+        assert_eq!(
+            pitches_lute,
+            vec![Some("G3"), Some("F4"), Some("Bb4")],
+            "TAB matching >= 80% alternative tuning (Renaissance lute) must preserve emitted pitches"
+        );
+        assert_eq!(
+            dec_lute.parts[0].full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+            None,
+            "alternative tuning must not be overwritten with tuning-guitar-std"
+        );
+        let (lute_score, mut lute_losses) = crate::parse_score(&dec_lute).expect("parse lute TAB");
+        let lute_xml = crate::to_musicxml(&lute_score, &mut lute_losses);
         assert!(
-            !xml.contains("<staff-tuning"),
-            "MusicXML export must not invent <staff-tuning> when none was declared:\n{xml}"
+            !lute_xml.contains("<staff-tuning"),
+            "MusicXML export must not invent guitar <staff-tuning> for alt-tuned TAB:\n{lute_xml}"
         );
 
         // With explicit `tuning-guitar-std`, the same tokens reconcile to standard guitar (E3, D4, G4).

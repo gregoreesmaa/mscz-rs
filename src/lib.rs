@@ -3429,7 +3429,7 @@ fn parse_exact_pitch_class(s: &str) -> Option<(char, i32)> {
 
 fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
     match suffix {
-        "" => "major",
+        "" | "maj" | "M" | "Maj" | "(maj)" => "major",
         "m" | "min" | "-" => "minor",
         "7" => "dominant",
         "maj7" | "M7" | "Δ7" | "Δ" | "\u{2206}7" | "\u{2206}" => "major-seventh",

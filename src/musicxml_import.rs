@@ -3587,6 +3587,13 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
             attr_value(&kb[..open_end], "text")
         })
         .map(|t| unescape_xml(t.trim()));
+    if tag_text(s, "kind").as_deref().map(str::trim) == Some("none")
+        && kind_text_attr
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("N.C.") || t.eq_ignore_ascii_case("NC"))
+    {
+        return Some("N.C.".to_string());
+    }
     if s.contains("<frame")
         && tag_text(s, "kind").as_deref().map(str::trim) == Some("none")
         && kind_text_attr.as_deref().is_some_and(|t| t.is_empty())

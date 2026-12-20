@@ -406,3 +406,116 @@ fn decode_lenient_hairpin_lines_volta_guards_and_partial_bar_grace_remap() {
         "cross-page @i lyric anchors with grace notes must survive remap:\n{xml_st}"
     );
 }
+
+#[test]
+fn tab_default_6str_guitar_reconciliation_and_c_major_chromatic_spelling() {
+    // Untuned 6-string guitar TAB (no explicit `tuning-*` token): wrong model pitches
+    // reconcile to standard guitar tuning (E2 A2 D3 G3 B3 E4) with C-major chromatic spelling
+    // (`C, C#, D, Eb, E, F, F#, G, G#, A, Bb, B` for `key+0`), and emit 6 `<staff-tuning>` lines.
+    let bekern = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+0 time-4-4 \
+        voice-1 quarter G 2 a+1 str-6 fret-3 \
+        quarter C 3 a+1 str-5 fret-1 \
+        quarter D 3 str-4 fret-1 \
+        quarter G 3 a+1 str-3 fret-3 bar";
+    let (dec, _) = decode_bekern_unmerged_lenient(bekern).expect("decode untuned 6-str TAB");
+    let pitches: Vec<Option<&str>> = dec.parts[0].notes.iter().map(|n| n.pitch.as_deref()).collect();
+    assert_eq!(
+        pitches,
+        vec![Some("G2"), Some("Bb2"), Some("Eb3"), Some("Bb3")],
+        "C-major chromatic spelling must emit Eb/Bb (not D#/A#) and reconcile G#2->G2"
+    );
+    let (sc, mut losses) = parse_score(&dec).expect("parse TAB");
+    let xml = to_musicxml(&sc, &mut losses);
+    assert!(!has_errors(&validate_musicxml(&xml)));
+    assert_eq!(xml.matches("<staff-tuning ").count(), 6, "missing 6 default <staff-tuning>:\n{xml}");
+    assert!(xml.contains(r#"<staff-tuning line="1"><tuning-step>E</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>"#));
+    assert!(xml.contains(r#"<staff-tuning line="6"><tuning-step>E</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>"#));
+}
+
+#[test]
+fn harmony_major_triad_emits_major_kind_and_nc_emits_none() {
+    let bekern = "<schema:full> clef-G-2 key+0 time-4-4 \
+        voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar \
+        voice-1 quarter G 4 quarter A 4 half B 4 bar \
+        <harm> @0 C @1 Cmaj @2 CM @3 C(maj) @4 N.C. </text_span>";
+    let (dec, _) = decode_bekern_unmerged_lenient(bekern).expect("decode harmony stream");
+    let (sc, mut losses) = parse_score(&dec).expect("parse harmony stream");
+    let xml = to_musicxml(&sc, &mut losses);
+    assert!(!has_errors(&validate_musicxml(&xml)));
+    assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"\">major</kind></harmony>"), "{xml}");
+    assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"maj\">major</kind></harmony>"), "{xml}");
+    assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"M\">major</kind></harmony>"), "{xml}");
+    assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"(maj)\">major</kind></harmony>"), "{xml}");
+    assert!(xml.contains("<harmony><root><root-step text=\"\">C</root-step></root><kind text=\"N.C.\">none</kind></harmony>"), "{xml}");
+
+    // Round-trip N.C. back through MusicXML importer cleanly as "N.C." (not "CN.C.").
+    let re_events = bekern_events(&xml).expect("re-import harmony events");
+    let re_harms: Vec<String> = re_events
+        .iter()
+        .filter_map(|ev| ev.full.as_ref())
+        .flat_map(|f| {
+            f.text_spans
+                .iter()
+                .filter(|(k, _)| k == "<harm>")
+                .map(|(_, v)| v.clone())
+        })
+        .collect();
+    assert_eq!(
+        re_harms,
+        vec!["C", "Cmaj", "CM", "C(maj)", "N.C."],
+        "harmonies including N.C. must round-trip cleanly: {re_harms:?}"
+    );
+}
+
+#[test]
+fn mid_piece_incomplete_split_bar_and_light_heavy_split_preserve_durations() {
+    // Mirrors fiddle-strathspey:
+    //  m1: 1/8 opening pickup
+    //  m2: 4/4 full bar
+    //  m3: 1/32 standalone mid-piece split bar (zero rests)
+    //  m4: 4/4 full bar
+    //  m5: 3.5-beat bar closed by non-final `bar-light-heavy`
+    //  m6: 0.5-beat complementary anacrusis bar
+    //  m7: 4/4 final bar
+    let bekern = "<schema:full> clef-G-2 key+0 time-4-4 \
+        voice-1 eighth E 5 bar \
+        voice-1 whole C 5 bar \
+        voice-1 32nd B 4 bar \
+        voice-1 whole A 4 bar \
+        voice-1 half D 5 quarter E 5 eighth F 5 bar-light-heavy \
+        voice-1 eighth G 5 bar \
+        voice-1 whole C 5 bar-light-heavy";
+    let (dec, _) = decode_bekern_unmerged_lenient(bekern).expect("decode split bars");
+    let (sc, mut losses) = parse_score(&dec).expect("parse split bars");
+    let wins = sc.measure_windows();
+    let durs: Vec<i64> = wins.iter().map(|&(a, b)| b - a).collect();
+    assert_eq!(
+        durs,
+        vec![240, 1920, 60, 1920, 1680, 240, 1920],
+        "split bars must preserve exact tick durations without rest padding"
+    );
+    let xml = to_musicxml(&sc, &mut losses);
+    assert!(!xml.contains("<rest"), "split bars must emit zero phantom rests:\n{xml}");
+    assert!(!has_errors(&validate_musicxml(&xml)));
+}
+
+#[test]
+fn lenient_all_bar_rest_score_preserves_measures_and_measure_rests() {
+    let bekern = "<schema:full> <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+        <part> <part_name> Oboe </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+        bar-rest <staff> bar-rest bar \
+        bar-rest <staff> bar-rest bar \
+        bar-rest <staff> bar-rest bar-light-heavy";
+    // Lenient mode must preserve all 3 <measure>s with <rest measure="yes"/> instead of collapsing to 0 measures.
+    let (dec_len, _) = decode_bekern_unmerged_lenient(bekern).expect("lenient decode all-bar-rest");
+    assert!(!mscz::is_empty_score_input(&dec_len));
+    let (sc, mut losses) = parse_score(&dec_len).expect("parse all-bar-rest score");
+    let xml = to_musicxml(&sc, &mut losses);
+    assert_eq!(xml.matches("<measure ").count(), 6, "expected 3 measures x 2 parts:\n{xml}");
+    assert_eq!(xml.matches(r#"<rest measure="yes"/>"#).count(), 6, "expected 6 measure rests:\n{xml}");
+    assert!(!has_errors(&validate_musicxml(&xml)));
+
+    // Strict mode keeps abstaining to empty ScoreInput.
+    let dec_strict = decode_bekern_unmerged(bekern).expect("strict decode all-bar-rest");
+    assert!(mscz::is_empty_score_input(&dec_strict));
+}
