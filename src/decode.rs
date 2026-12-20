@@ -899,6 +899,19 @@ fn parse_clef_token(t: &str) -> Result<(char, u32, Option<i32>), String> {
     Ok((sign, line, oct))
 }
 
+fn format_clef_token(sign: char, line: u32, oct: Option<i32>) -> String {
+    if sign == 'N' {
+        return "clef-none".to_string();
+    }
+    match oct {
+        Some(-2) => format!("clef-{sign}-{line}-15mb"),
+        Some(-1) => format!("clef-{sign}-{line}-8vb"),
+        Some(1) => format!("clef-{sign}-{line}-8va"),
+        Some(2) => format!("clef-{sign}-{line}-15ma"),
+        _ => format!("clef-{sign}-{line}"),
+    }
+}
+
 /// Resolve the 0-based voice segment owning a mid-stream clef/dynamic/hairpin token.
 ///
 /// `to_bekern` emits bound attributes/directions immediately BEFORE the `voice-N`
@@ -1707,7 +1720,7 @@ fn align_cutaway_staves(
 }
 
 struct SysHeaderGroup<'a> {
-    clef_tok: &'a str,
+    clef_tok: std::borrow::Cow<'a, str>,
     key_tok: Option<&'a str>,
     time_tok: Option<&'a str>,
     time_tok2: Option<&'a str>,
@@ -1948,7 +1961,7 @@ fn align_named_cutaway_blocks(
                     cost += 5.0;
                 }
             } else {
-                let b_clef = parse_clef_token(parsed_groups[gs].clef_tok).ok();
+                let b_clef = parse_clef_token(parsed_groups[gs].clef_tok.as_ref()).ok();
                 let has_active_vocal_for_clef = (0..n_canon).any(|cs| {
                     canon_part_len[cs] == 1
                         && active_before.get(cs).copied().unwrap_or(false)
@@ -2000,7 +2013,7 @@ fn align_named_cutaway_blocks(
 
             for k in 0..w {
                 let grp = &parsed_groups[gs + k];
-                let parsed_clef = parse_clef_token(grp.clef_tok).ok();
+                let parsed_clef = parse_clef_token(grp.clef_tok.as_ref()).ok();
                 if parsed_clef != Some(leading_clefs[s + k]) {
                     if parsed_clef.map(|c| c.0) == Some(leading_clefs[s + k].0) {
                         cost += 15.0;
@@ -5373,7 +5386,9 @@ fn decode_inner(
             let mut cur_grp_group_sym: Option<String> = None;
             while let Some(&tok) = toks.get(scan) {
                 let mut g = scan;
+                let mut saw_part_or_staff_def = false;
                 if tok == "<group>" {
+                    saw_part_or_staff_def = true;
                     g += 1;
                     if toks.get(g).is_some_and(|&s| {
                         matches!(
@@ -5390,6 +5405,7 @@ fn decode_inner(
                     }
                 }
                 if toks.get(g) == Some(&"<part>") {
+                    saw_part_or_staff_def = true;
                     g += 1;
                     cur_grp_part_name = None;
                     cur_grp_part_idx = Some(cur_grp_part_idx.map_or(0, |p| p + 1));
@@ -5416,6 +5432,7 @@ fn decode_inner(
                     }
                 }
                 if toks.get(g) == Some(&"<group>") {
+                    saw_part_or_staff_def = true;
                     g += 1;
                     if toks.get(g).is_some_and(|&s| {
                         matches!(
@@ -5434,6 +5451,7 @@ fn decode_inner(
                 let mut staff_lines: Option<u32> = None;
                 let mut staff_tuning: Option<String> = None;
                 if toks.get(g) == Some(&"<staff-def>") {
+                    saw_part_or_staff_def = true;
                     g += 1;
                     if toks.get(g) == Some(&"<staff-ossia>") {
                         g += 1;
@@ -5458,10 +5476,27 @@ fn decode_inner(
                 {
                     g += 1;
                 }
-                let Some(&clef_tok) = toks.get(g).filter(|s| s.starts_with("clef-")) else {
-                    break;
-                };
-                g += 1;
+                let clef_tok: std::borrow::Cow<'_, str> =
+                    if let Some(&ct) = toks.get(g).filter(|s| s.starts_with("clef-")) {
+                        g += 1;
+                        std::borrow::Cow::Borrowed(ct)
+                    } else if lenient && saw_part_or_staff_def {
+                        warnings.malformed_headers += 1;
+                        let slot_idx = parsed_groups.len();
+                        if let Some(&(sign, line, oct)) = leading_clefs.get(slot_idx) {
+                            std::borrow::Cow::Owned(format_clef_token(sign, line, oct))
+                        } else if cur_grp_part_idx.is_some()
+                            && parsed_groups
+                                .last()
+                                .is_some_and(|prev| prev.part_idx == cur_grp_part_idx)
+                        {
+                            std::borrow::Cow::Borrowed("clef-F-4")
+                        } else {
+                            std::borrow::Cow::Borrowed("clef-G-2")
+                        }
+                    } else {
+                        break;
+                    };
                 let key_tok = if let Some(&kt) = toks.get(g).filter(|s| {
                     s.strip_prefix("key")
                         .is_some_and(|r| r.parse::<i32>().is_ok())
@@ -5548,16 +5583,45 @@ fn decode_inner(
                     && !leading_clefs.is_empty()
                     && (parsed_groups.iter().any(|g| g.part_name.is_some())
                         || parsed_groups_has_multistaff_part);
-                let is_expanding_cutaway = parsed_groups.len() > n_staves
+                let old_part_count = leading_part_ext
+                    .iter()
+                    .filter_map(|e| e.as_deref().and_then(|ext| ext.part_index))
+                    .collect::<std::collections::BTreeSet<u32>>()
+                    .len();
+                let new_part_count = parsed_groups
+                    .iter()
+                    .filter_map(|g| g.part_idx)
+                    .collect::<std::collections::BTreeSet<u32>>()
+                    .len();
+                let m0_established_extra_clefs = seg_clefs.iter().any(|&(m, est, ..)| {
+                    m == 0 && est.is_some_and(|s| s >= leading_clefs.len())
+                });
+                let expands_beyond_leading = !leading_clefs.is_empty()
+                    && parsed_groups.len() > leading_clefs.len()
+                    && (new_part_count > old_part_count
+                        || (old_part_count == 0 && !m0_established_extra_clefs)
+                        || parsed_groups.len() > leading_part_ext.len());
+                let expands_part_structure = old_part_count > 0
+                    && new_part_count > old_part_count
+                    && parsed_groups.len() >= leading_clefs.len();
+                let is_expanding_cutaway = (parsed_groups.len() > n_staves
+                    || expands_beyond_leading
+                    || expands_part_structure)
                     && (parsed_groups.iter().any(|g| g.part_name.is_some())
                         || parsed_groups.iter().any(|g| g.part_idx.is_some())
                         || stream_has_explicit_staff);
                 let slot_map: Vec<usize> = if is_expanding_cutaway {
-                    let old_n = n_staves;
+                    let old_n = if parsed_groups.len() > n_staves {
+                        n_staves
+                    } else if !leading_clefs.is_empty() {
+                        leading_clefs.len()
+                    } else {
+                        n_staves
+                    };
                     let new_len = parsed_groups.len();
                     let new_clefs: Vec<Option<(char, u32, Option<i32>)>> = parsed_groups
                         .iter()
-                        .map(|g| parse_clef_token(g.clef_tok).ok())
+                        .map(|g| parse_clef_token(g.clef_tok.as_ref()).ok())
                         .collect();
                     let new_keys: Vec<Option<i32>> = parsed_groups
                         .iter()
@@ -5932,7 +5996,7 @@ fn decode_inner(
                 let mut run_time2: Option<TimeSig> = None;
                 for (grp_idx, grp) in parsed_groups.into_iter().enumerate() {
                     let staff_slot = slot_map[grp_idx];
-                    match parse_clef_token(grp.clef_tok) {
+                    match parse_clef_token(grp.clef_tok.as_ref()) {
                         Ok((s, l, o)) => {
                             seg_clefs.push((measure, Some(staff_slot), staff_slot, s, l, o));
                         }
@@ -14204,5 +14268,56 @@ mod tests {
         let dec_closed = decode_bekern(closed_stream).expect("closed span with word bar");
         assert_eq!(dec_closed.parts[0].notes.len(), 2);
         assert_eq!(dec_closed.parts[0].notes[1].pitch.as_deref(), Some("F4"));
+    }
+
+    #[test]
+    fn sys_header_missing_clef_and_expanding_cutaway_beyond_leading_clefs() {
+        // 1. System header `<part>` lacking `clef-*` in lenient mode records a warning,
+        //    synthesizes a fallback clef, and preserves that part + all trailing parts.
+        // 2. Even when an extra `<staff>` in System 0 bumps `max_staff_idx` so `n_staves == 3`,
+        //    System 1 expanding from 2 `leading_clefs` (1 part: Piano) to 3 staves (2 parts:
+        //    Solo + Piano) still triggers `is_expanding_cutaway` and aligns Piano to [1, 2].
+        let stream = "<schema:full> \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 whole E 4 <staff> voice-1 whole G 2 <staff> bar \
+            <sys> \
+            <part> <part_name> Solo </text_span> key+1 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 whole B 4 <staff> voice-1 whole D 4 <staff> voice-1 whole C 2 bar";
+        let (dec, w) = super::decode_bekern_unmerged_lenient(stream)
+            .expect("missing clef in sys header recovers in lenient mode");
+        assert!(
+            w.malformed_headers >= 1,
+            "expected malformed_headers warning for missing clef, got {w:?}"
+        );
+        assert_eq!(
+            dec.parts.len(),
+            3,
+            "all 3 staves (Solo + Piano RH/LH) must be preserved: {:?}",
+            dec.parts.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
+        assert_eq!(dec.parts[0].name, "Solo");
+        assert_eq!(dec.parts[1].name, "Piano");
+        assert_eq!(dec.parts[2].name, "Piano");
+        let solo_pitches: Vec<&str> = dec.parts[0]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(solo_pitches, vec!["B4"]);
+        let prh_pitches: Vec<&str> = dec.parts[1]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(prh_pitches, vec!["E4", "D4"]);
+        let plh_pitches: Vec<&str> = dec.parts[2]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(plh_pitches, vec!["G2", "C2"]);
     }
 }
