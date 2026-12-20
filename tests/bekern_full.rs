@@ -1531,3 +1531,343 @@ fn bekern_v4_sys_header_and_stitch_compat() {
     assert!(stitched.contains("time-open 3 time-plus 2 time-slash 8 time-close"), "stitch dropped time-open: {stitched}");
     assert!(stitched.contains("<group-stop>"), "stitch dropped <group-stop>: {stitched}");
 }
+
+#[test]
+fn ms4_combined_articulations_decompose_without_dropping_second_mark() {
+    use mscz::mscx_import::import_mscx;
+
+    let mscx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.20">
+  <Score>
+    <Division>480</Division>
+    <Part>
+      <Staff id="1"><Clef><concertClefType>G</concertClefType></Clef></Staff>
+      <trackName>Violin</trackName>
+    </Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <Chord>
+            <durationType>eighth</durationType>
+            <Articulation><subtype>articAccentStaccatoAbove</subtype></Articulation>
+            <Note><pitch>72</pitch><tpc>14</tpc></Note>
+          </Chord>
+          <Chord>
+            <durationType>eighth</durationType>
+            <Articulation><subtype>articAccentStaccatoBelow</subtype></Articulation>
+            <Note><pitch>74</pitch><tpc>16</tpc></Note>
+          </Chord>
+          <Chord>
+            <durationType>eighth</durationType>
+            <Articulation><subtype>articMarcatoStaccatoAbove</subtype></Articulation>
+            <Note><pitch>76</pitch><tpc>18</tpc></Note>
+          </Chord>
+          <Chord>
+            <durationType>eighth</durationType>
+            <Articulation><subtype>articMarcatoStaccatoBelow</subtype></Articulation>
+            <Note><pitch>77</pitch><tpc>13</tpc></Note>
+          </Chord>
+          <Chord>
+            <durationType>eighth</durationType>
+            <Articulation><subtype>articMarcatoTenutoAbove</subtype></Articulation>
+            <Note><pitch>79</pitch><tpc>15</tpc></Note>
+          </Chord>
+          <Chord>
+            <durationType>eighth</durationType>
+            <Articulation><subtype>articMarcatoTenutoBelow</subtype></Articulation>
+            <Note><pitch>81</pitch><tpc>17</tpc></Note>
+          </Chord>
+          <Chord>
+            <durationType>eighth</durationType>
+            <Articulation><subtype>articTenutoAccentAbove</subtype></Articulation>
+            <Note><pitch>83</pitch><tpc>19</tpc></Note>
+          </Chord>
+          <Chord>
+            <durationType>eighth</durationType>
+            <Articulation><subtype>articTenutoAccentBelow</subtype></Articulation>
+            <Note><pitch>84</pitch><tpc>14</tpc></Note>
+          </Chord>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>"#;
+
+    let imported = import_mscx(mscx).expect("import combined MS4 articulations");
+    let notes = &imported.parts[0].notes;
+    assert_eq!(notes.len(), 8);
+    assert_eq!(notes[0].articulations, vec!["accent", "stacc"]);
+    assert_eq!(notes[1].articulations, vec!["accent", "stacc"]);
+    assert_eq!(notes[2].articulations, vec!["marcato", "stacc"]);
+    assert_eq!(notes[3].articulations, vec!["marcato", "stacc"]);
+    assert_eq!(notes[4].articulations, vec!["marcato", "tenuto"]);
+    assert_eq!(notes[5].articulations, vec!["marcato", "tenuto"]);
+    assert_eq!(notes[6].articulations, vec!["tenuto", "accent"]);
+    assert_eq!(notes[7].articulations, vec!["tenuto", "accent"]);
+}
+
+#[test]
+fn bekern_v4_p0_p1_extended_roundtrip_and_v3_zero_leak() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <part-group type="start" number="1"><group-symbol>square</group-symbol></part-group>
+    <score-part id="P1"><part-name>Flute</part-name></score-part>
+    <score-part id="P2"><part-name>Guitar</part-name></score-part>
+    <part-group type="stop" number="1"/>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths><cancel>0</cancel><key-step>B</key-step><key-alter>-1</key-alter><key-step>F</key-step><key-alter>1</key-alter></key>
+        <time><beats>2</beats><beat-type>4</beat-type><beats>3</beats><beat-type>8</beat-type></time>
+        <clef size="cue"><sign>G</sign><line>2</line></clef>
+        <staff-divide type="up"/>
+      </attributes>
+      <direction placement="above"><direction-type><rehearsal enclosure="square">A</rehearsal></direction-type></direction>
+      <direction placement="below"><direction-type><wedge type="crescendo" line-type="dashed"/></direction-type></direction>
+      <direction placement="above"><direction-type><principal-voice type="start" symbol="Hauptstimme"/></direction-type></direction>
+      <direction placement="above"><direction-type><bracket type="start" line-end="up"/></direction-type></direction>
+      <direction placement="above"><direction-type><metronome><metronome-note><metronome-type>quarter</metronome-type><metronome-dot/></metronome-note><metronome-relation>equals</metronome-relation><metronome-note><metronome-type>half</metronome-type></metronome-note></metronome></direction-type></direction>
+      <note><pitch><step>C</step><alter>1</alter><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><accidental editorial="yes">sharp-up</accidental><stem>sprechgesang</stem><notations><slur type="start" number="1" line-type="dotted"/><tied type="start" line-type="dotted"/><ornaments><tremolo type="start">2</tremolo><accidental-mark placement="above">sharp</accidental-mark></ornaments><technical><harmonic><natural/></harmonic><harmon-mute><harmon-closed>half</harmon-closed></harmon-mute><fingering substitution="yes">2</fingering></technical></notations></note>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><notations><slur type="stop" number="1"/><ornaments><tremolo type="stop">2</tremolo></ornaments></notations></note>
+      <barline location="middle"><bar-style>dashed</bar-style></barline>
+      <direction placement="below"><direction-type><wedge type="stop"/></direction-type></direction>
+      <direction placement="below"><direction-type><wedge type="diminuendo" line-type="dotted"/></direction-type></direction>
+      <direction placement="above"><direction-type><principal-voice type="stop" symbol="none"/></direction-type></direction>
+      <direction placement="above"><direction-type><bracket type="stop" line-end="up"/></direction-type></direction>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>1</duration><voice>1</voice><type>16th</type><beam number="1" fan="accel">begin</beam></note>
+      <note><pitch><step>F</step><octave>5</octave></pitch><duration>1</duration><voice>1</voice><type>16th</type><beam number="1">continue</beam><beam number="2">begin</beam></note>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice><type>eighth</type><beam number="1" fan="rit">end</beam></note>
+      <note><rest><display-step>G</display-step><display-octave>4</display-octave></rest><duration>2</duration><voice>1</voice><type>eighth</type></note>
+      <note><grace steal-time-previous="50"/><pitch><step>A</step><octave>5</octave></pitch><voice>1</voice><type>eighth</type></note>
+      <direction placement="below"><direction-type><wedge type="stop"/></direction-type></direction>
+    </measure>
+    <measure number="2">
+      <attributes>
+        <time symbol="single-number"><beats>3</beats><beat-type>4</beat-type></time>
+        <measure-style><measure-repeat type="start">1</measure-repeat></measure-style>
+      </attributes>
+      <barline location="left"><ending number="1,2" type="start"/></barline>
+      <direction placement="above"><direction-type><rehearsal enclosure="circle">B</rehearsal></direction-type></direction>
+      <direction placement="below"><direction-type><harp-pedals>
+        <pedal-tuning><pedal-step>D</pedal-step><pedal-alter>-1</pedal-alter></pedal-tuning>
+        <pedal-tuning><pedal-step>C</pedal-step><pedal-alter>0</pedal-alter></pedal-tuning>
+        <pedal-tuning><pedal-step>B</pedal-step><pedal-alter>0</pedal-alter></pedal-tuning>
+        <pedal-tuning><pedal-step>E</pedal-step><pedal-alter>0</pedal-alter></pedal-tuning>
+        <pedal-tuning><pedal-step>F</pedal-step><pedal-alter>1</pedal-alter></pedal-tuning>
+        <pedal-tuning><pedal-step>G</pedal-step><pedal-alter>0</pedal-alter></pedal-tuning>
+        <pedal-tuning><pedal-step>A</pedal-step><pedal-alter>-1</pedal-alter></pedal-tuning>
+      </harp-pedals></direction-type></direction>
+      <note><rest measure="yes"/><duration>12</duration><voice>1</voice></note>
+      <barline location="right"><ending number="1,2" type="stop"/><repeat direction="backward" times="3"/></barline>
+    </measure>
+    <measure number="3">
+      <attributes>
+        <time><beats>8</beats><beat-type>1</beat-type></time>
+        <measure-style><measure-repeat type="stop"/></measure-style>
+      </attributes>
+      <barline location="left"><ending number="5" type="start"/></barline>
+      <direction placement="above"><direction-type><rehearsal enclosure="bracket">C</rehearsal></direction-type></direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>128</duration><voice>1</voice><type>maxima</type></note>
+      <barline location="right"><ending number="5" type="discontinue"/></barline>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>2</beats><beat-type>4</beat-type><beats>3</beats><beat-type>8</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <harmony><frame><frame-strings>6</frame-strings><frame-frets>4</frame-frets><first-fret>1</first-fret><frame-note><string>5</string><fret>3</fret></frame-note><frame-note><string>4</string><fret>2</fret></frame-note><frame-note><string>3</string><fret>0</fret></frame-note><frame-note><string>2</string><fret>1</fret></frame-note><frame-note><string>1</string><fret>0</fret></frame-note></frame></harmony>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>14</duration><voice>1</voice><type>half</type><dot/><dot/><notations><technical><harmonic><artificial/></harmonic><bend><bend-alter>2</bend-alter><pre-bend/><release/></bend></technical></notations></note>
+    </measure>
+    <measure number="2">
+      <attributes><time symbol="single-number"><beats>3</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>12</duration><voice>1</voice><type>half</type><dot/></note>
+    </measure>
+    <measure number="3">
+      <attributes><time><beats>8</beats><beat-type>1</beat-type></time></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>128</duration><voice>1</voice><type>maxima</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+    let headers = staff_headers(xml).expect("staff_headers");
+    let events = bekern_events(xml).expect("bekern_events");
+
+    // 1. V4 tokenization must preserve all P0/P1 constructs.
+    let (v4_toks, _) =
+        to_bekern_with_dialect(&events, &headers, BekernDialect::FullV4).expect("to_bekern_v4");
+    let v4_str = v4_toks.join(" ");
+    for needle in [
+        "<group> square",
+        "key-cancel",
+        "key-custom-open B a-1 F a1 key-custom-close",
+        "time-open 2 time-slash 4 time-plus 3 time-slash 8 time-close",
+        "clef-cue",
+        "staff-div-up",
+        "reh-box",
+        "reh-circle",
+        "reh-bracket",
+        "hairpin-dashed",
+        "hairpin-dotted",
+        "pvoice-H",
+        "pvoice-stop",
+        "bracket-open-up",
+        "bracket-close-up",
+        "<tempo-eq> quarter dot eq-equals half </tempo-eq>",
+        "<harp-pedal> harp-flat harp-nat harp-nat harp-nat harp-sharp harp-nat harp-flat",
+        "<fret-grid> fg-first 1 fg-mute fg-dot 3 fg-dot 2 fg-open fg-dot 1 fg-open </fret-grid>",
+        "<bar-mid> bar-dashed",
+        "a1-up",
+        "acc-edit",
+        "stem-sprech",
+        "slur-dotted",
+        "tie-dotted",
+        "tremolo-2n-2",
+        "orn-acc-up-#",
+        "harm-natural",
+        "harm-artificial",
+        "tech-harmon-half",
+        "fing-sub",
+        "beam-feather-accel",
+        "beam-feather-rit",
+        "beam-break-1",
+        "rest eighth G 4",
+        "grace-after",
+        "time-single",
+        "mrep-1",
+        "mrep-stop",
+        "volta-open 1 volta-comma 2 volta-close",
+        "volta-5",
+        "rep-count 3",
+        "maxima",
+        "bend-full",
+        "bend-pre",
+        "bend-release",
+    ] {
+        assert!(
+            v4_str.contains(needle),
+            "v4 stream missing `{needle}`:\n{v4_str}"
+        );
+    }
+
+    // 2. Full round-trip: v4 -> decode_bekern_unmerged -> parse_score -> to_musicxml -> validate_musicxml
+    let dec = decode_bekern_unmerged(&v4_str).expect("decode_bekern_unmerged v4");
+    let (sc, mut losses) = parse_score(&dec).expect("parse_score v4");
+    let out_xml = to_musicxml(&sc, &mut losses);
+    let issues = validate_musicxml(&out_xml);
+    assert!(
+        !has_errors(&issues),
+        "round-trip MusicXML validation errors: {issues:?}\n{out_xml}"
+    );
+    for xml_needle in [
+        "<group-symbol>square</group-symbol>",
+        "<beats>2</beats><beat-type>4</beat-type><beats>3</beats><beat-type>8</beat-type>",
+        "<time symbol=\"single-number\"><beats>3</beats><beat-type>4</beat-type></time>",
+        "<rehearsal enclosure=\"square\">A</rehearsal>",
+        "<rehearsal enclosure=\"circle\">B</rehearsal>",
+        "<rehearsal enclosure=\"bracket\">C</rehearsal>",
+        "<barline location=\"middle\"><bar-style>dashed</bar-style></barline>",
+        "<ending number=\"1,2\" type=\"start\"/>",
+        "<ending number=\"5\" type=\"start\"/>",
+        "<measure-repeat type=\"stop\"/>",
+        "<type>maxima</type>",
+        "<rest><display-step>G</display-step><display-octave>4</display-octave></rest>",
+        "<accidental editorial=\"yes\">sharp-up</accidental>",
+        "<stem>sprechgesang</stem>",
+        "line-type=\"dotted\"",
+        "line-type=\"dashed\"",
+        "<tremolo type=\"start\">2</tremolo>",
+        "<accidental-mark placement=\"above\">sharp</accidental-mark>",
+        "<harmonic><natural/></harmonic>",
+        "<harmonic><artificial/></harmonic>",
+        "<harmon-mute><harmon-closed>half</harmon-closed></harmon-mute>",
+        "<fingering substitution=\"yes\"/>",
+        "fan=\"accel\"",
+        "<beam number=\"2\">begin</beam>",
+        "<grace steal-time-previous=\"50\"/>",
+        "<harp-pedals>",
+        "<frame>",
+        "<metronome-note>",
+        "<principal-voice type=\"start\" symbol=\"Hauptstimme\"/>",
+        "<bracket type=\"start\" line-end=\"up\"/>",
+        "<staff-divide type=\"up\"/>",
+        "<cancel>0</cancel>",
+        "<key-step>B</key-step><key-alter>-1</key-alter>",
+        "<bend><bend-alter>2</bend-alter><pre-bend/><release/></bend>",
+    ] {
+        assert!(
+            out_xml.contains(xml_needle),
+            "round-trip MusicXML missing `{xml_needle}`:\n{out_xml}"
+        );
+    }
+
+    // 3. `to_bekern_full` (`v3` 760-vocab) zero-leak test:
+    // (a) `maxima` (32 beats) must be rejected by v3 rather than leaking `maxima`.
+    assert!(
+        to_bekern_full(&events, &headers).is_err(),
+        "v3 must reject `maxima` duration instead of emitting v4-only `maxima`"
+    );
+    // (b) Clamp >=16-beat notes to `breve` (8 beats) and verify zero v4 tokens leak on all other events.
+    let mut v3_events = events.clone();
+    for ev in &mut v3_events {
+        if ev.dur_beats >= 16.0 {
+            ev.dur_beats = 8.0;
+        }
+    }
+    let (v3_toks, _) = to_bekern_full(&v3_events, &headers).expect("to_bekern_full zero-leak");
+    let v3_str = v3_toks.join(" ");
+    for v4_only in [
+        "square",
+        "key-cancel",
+        "key-custom-open",
+        "clef-cue",
+        "staff-div-up",
+        "reh-box",
+        "reh-circle",
+        "reh-bracket",
+        "hairpin-dashed",
+        "hairpin-dotted",
+        "pvoice-H",
+        "pvoice-stop",
+        "bracket-open-up",
+        "<tempo-eq>",
+        "<harp-pedal>",
+        "<fret-grid>",
+        "<bar-mid>",
+        "a1-up",
+        "acc-edit",
+        "stem-sprech",
+        "slur-dotted",
+        "tie-dotted",
+        "tremolo-2n-2",
+        "orn-acc-up-#",
+        "harm-natural",
+        "harm-artificial",
+        "tech-harmon-half",
+        "fing-sub",
+        "beam-feather-accel",
+        "beam-break-1",
+        "grace-after",
+        "time-single",
+        "mrep-stop",
+        "volta-open",
+        "volta-5",
+        "rep-count",
+        "maxima",
+        "bend-full",
+        "bend-pre",
+        "bend-release",
+    ] {
+        assert!(
+            !v3_toks.iter().any(|t| t == v4_only),
+            "v3 zero-leak violation: found `{v4_only}` in:\n{v3_str}"
+        );
+    }
+}

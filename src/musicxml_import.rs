@@ -430,6 +430,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                     Item::Direction(_)
                     | Item::Barline(_)
                     | Item::Harmony(_)
+                    | Item::FretGrid(_)
                     | Item::FiguredBass(_) => {}
                     Item::Backup(d) => {
                         cur_beats = (cur_beats - ticks_to_beats(d, dp.divisions)).max(mstart_beats);
@@ -503,6 +504,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                         if emit_dur_beats <= 1e-9 {
                             continue;
                         }
+                        let rest_disp = n.full.as_deref().and_then(|f| f.rest_display);
                         dp.notes.push(RawNote {
                             page,
                             note: NoteInput {
@@ -511,9 +513,10 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                                 onset: start_beats,
                                 dur: emit_dur_beats,
                                 voice,
-                                full: n.measure_rest.then(|| {
+                                full: (n.measure_rest || rest_disp.is_some()).then(|| {
                                     Box::new(FullNoteExt {
-                                        measure_rest: true,
+                                        measure_rest: n.measure_rest,
+                                        rest_display: rest_disp,
                                         ..Default::default()
                                     })
                                 }),
@@ -732,12 +735,14 @@ struct DirEv {
 }
 
 /// A `<barline>` element: `left` is the `location="left"` attribute,
-/// `style` the `<bar-style>` text, `repeat` the `<repeat>` direction,
-/// `volta` the `<ending number="1|2" type="start"/>` token.
+/// `middle` is `location="middle"`, `style` the `<bar-style>` text, `repeat`
+/// the `<repeat>` direction, `volta` the `<ending number="..." type="start"/>` token.
 struct BarEv {
     left: bool,
+    middle: bool,
     style: Option<String>,
     repeat: Option<String>,
+    repeat_times: Option<u32>,
     volta: Option<String>,
     volta_stop: Option<&'static str>,
     navigation: Vec<String>,
@@ -775,12 +780,17 @@ struct AttrEv {
     slash_use_stems: bool,
     /// Intra-bar beat repeat (`Some(1)` = `brep-1`, `Some(2)` = `brep-2`, `Some(0)` = `brep-stop`).
     beat_repeat: Option<u8>,
+    /// `bekern_v4` attribute-anchored direction tokens (`key-cancel`, `key-custom:...`,
+    /// `key-atonal`, `key-hidden`, `clef-cue`, `clef-after-barline`, `clef-hidden`,
+    /// `staff-div-*`, `time-hidden`, `time-rel-*`).
+    v4_directions: Vec<String>,
 }
 
 /// Engraved beats for a grace `<type>`; grace notes carry no duration,
 /// so an absent or unknown type defaults to the common eighth.
 fn grace_beats(note_type: &Option<String>) -> f64 {
     match note_type.as_deref() {
+        Some("maxima") => 32.0,
         Some("long") => 16.0,
         Some("breve") => 8.0,
         Some("whole") => 4.0,
@@ -800,7 +810,7 @@ fn grace_beats(note_type: &Option<String>) -> f64 {
 /// over style (mirroring the renderer's repeat-first mapping, so the
 /// pair is idempotent); plain styles emit no token.
 fn right_barline_token(b: &BarEv) -> Option<String> {
-    if b.left {
+    if b.left || b.middle {
         return None;
     }
     if b.repeat.as_deref() == Some("backward") || b.repeat.as_deref() == Some("both") {
@@ -817,7 +827,7 @@ fn right_barline_token(b: &BarEv) -> Option<String> {
 /// `bekern_v4` extended right-barline token (includes `bar-repeat-both`, `bar-dashed`,
 /// `bar-dotted`, `bar-none`, `bar-tick`, `bar-short`, `bar-heavy`, `bar-heavy-light`, `bar-heavy-heavy`).
 fn v4_right_barline_token(b: &BarEv) -> Option<String> {
-    if b.left {
+    if b.left || b.middle {
         return None;
     }
     if b.repeat.as_deref() == Some("both") {
@@ -841,7 +851,7 @@ fn v4_right_barline_token(b: &BarEv) -> Option<String> {
 
 /// Left-barline token: only a forward repeat opens a measure.
 fn left_barline_token(b: &BarEv) -> Option<String> {
-    if b.left && b.repeat.as_deref() == Some("forward") {
+    if b.left && !b.middle && b.repeat.as_deref() == Some("forward") {
         Some("bar-repeat-left".to_string())
     } else {
         None
@@ -928,6 +938,8 @@ pub struct FullBekernNoteExt {
     pub notehead_filled: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden_rest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_display: Option<(char, i32)>,
     pub tab_string: Option<u32>,
     pub tab_fret: Option<u32>,
     pub tab_bend: bool,
@@ -1007,8 +1019,11 @@ fn parse_part_list_meta(xml: &str) -> Vec<(Option<String>, Option<String>, Optio
             if blk.contains("type=\"start\"") {
                 if let Some(sym) = tag_text(blk, "group-symbol") {
                     let s = sym.to_ascii_lowercase();
-                    if matches!(s.as_str(), "brace" | "bracket" | "barline" | "line") {
-                        pending_group = Some(if s == "line" { "barline".to_string() } else { s });
+                    if matches!(
+                        s.as_str(),
+                        "brace" | "bracket" | "barline" | "square" | "line" | "none"
+                    ) {
+                        pending_group = Some(s);
                     }
                 }
             } else if blk.contains("type=\"stop\"") {
@@ -1763,7 +1778,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         }
                         if let Some(mrep_ev) = a.measure_repeat {
                             active_mrep = mrep_ev;
-                            pend_mrep = mrep_ev;
+                            pend_mrep = Some(mrep_ev.unwrap_or(0));
                         }
                         if let Some(sl) = a.slash_style {
                             active_slash = sl;
@@ -1777,6 +1792,9 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         for hidden_st in a.staff_hidden {
                             pend_staff_hidden.insert(hidden_st, true);
                         }
+                        if !a.v4_directions.is_empty() {
+                            pend_v4_dirs.extend(a.v4_directions);
+                        }
                         if let Some(tr) = a.transpose {
                             let is_initial_header =
                                 measure == 1 && cursor == 0 && last_plain.is_none();
@@ -1789,6 +1807,9 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                     Item::NewPage(_) | Item::NewSystem => {}
                     Item::Harmony(h) => {
                         pend_text_spans.push(("<harm>".to_string(), h));
+                    }
+                    Item::FretGrid(fg) => {
+                        pend_text_spans.push(("<fret-grid>".to_string(), fg));
                     }
                     Item::FiguredBass(fb) => {
                         pend_text_spans.push(("<fb>".to_string(), fb));
@@ -1853,6 +1874,17 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         }
                     }
                     Item::Barline(b) => {
+                        if b.middle {
+                            let st = match b.style.as_deref() {
+                                Some("light-light") => "double",
+                                Some(s) => s,
+                                None => "single",
+                            };
+                            pend_v4_dirs.push(format!("bar-mid:{st}"));
+                        }
+                        if let Some(cnt) = b.repeat_times {
+                            pend_v4_dirs.push(format!("rep-count:{cnt}"));
+                        }
                         if let Some(tok) = left_barline_token(&b) {
                             pend_bleft = Some(tok);
                         }
@@ -2485,6 +2517,7 @@ pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
                     | Item::Direction(_)
                     | Item::Barline(_)
                     | Item::Harmony(_)
+                    | Item::FretGrid(_)
                     | Item::FiguredBass(_) => {}
                     // No lower clamp: the reference lets the cursor go
                     // negative on over-long backups.
@@ -2607,6 +2640,7 @@ pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
                     | Item::NewSystem
                     | Item::Barline(_)
                     | Item::Harmony(_)
+                    | Item::FretGrid(_)
                     | Item::FiguredBass(_) => {}
                     Item::Direction(d) => {
                         if let Some(tok) = d.notation_dynamic {
@@ -2715,6 +2749,7 @@ enum Item {
     Direction(DirEv),
     Barline(BarEv),
     Harmony(String),
+    FretGrid(String),
     FiguredBass(String),
 }
 
@@ -2825,8 +2860,12 @@ fn measure_items(meas: &str) -> Vec<Item> {
             match rest.find("</harmony>") {
                 Some(q) => {
                     let e = q + "</harmony>".len();
-                    if let Some(h) = parse_harmony(&rest[..e]) {
+                    let blk = &rest[..e];
+                    if let Some(h) = parse_harmony(blk) {
                         out.push(Item::Harmony(h));
+                    }
+                    if let Some(fg) = parse_harmony_frame(blk) {
+                        out.push(Item::FretGrid(fg));
                     }
                     rest = &rest[e..];
                 }
@@ -2864,13 +2903,65 @@ fn measure_items(meas: &str) -> Vec<Item> {
     }
 }
 
+fn strip_xml_block(s: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find(&open) {
+        let after_name = pos + open.len();
+        if !is_tag_boundary(rest.as_bytes().get(after_name).copied()) {
+            out.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let Some(gt) = tail.find('>') else {
+            return out;
+        };
+        if tail[..=gt].ends_with("/>") {
+            rest = &tail[gt + 1..];
+        } else if let Some(cend) = tail[gt + 1..].find(&close) {
+            rest = &tail[gt + 1 + cend + close.len()..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
 fn parse_attributes(s: &str) -> AttrEv {
     let divisions = tag_text(s, "divisions").and_then(|v| v.parse::<u32>().ok());
     let mut time_symbol: Option<String> = None;
     let mut time_beats_expr: Option<String> = None;
+    let mut v4_directions: Vec<String> = Vec::new();
     let time = if let Some(tb) = block_inclusive(s, "time") {
         let open_end = tb.find('>').unwrap_or(tb.len());
-        let sym = attr_value(&tb[..open_end], "symbol");
+        let open_tag = &tb[..open_end];
+        let sym = attr_value(open_tag, "symbol");
+        if is_hidden_element(open_tag) {
+            v4_directions.push("time-hidden".to_string());
+        }
+        if let Some(tr) = tag_text(tb, "time-relation") {
+            match tr.trim() {
+                "parentheses" | "paren" => v4_directions.push("time-rel-paren".to_string()),
+                "bracket" => v4_directions.push("time-rel-bracket".to_string()),
+                "equals" => v4_directions.push("time-rel-equals".to_string()),
+                "slash" => v4_directions.push("time-rel-slash".to_string()),
+                _ => {}
+            }
+        }
         if has_open(tb, "senza-misura") {
             time_symbol = Some("senza-misura".to_string());
             Some(TimeSig {
@@ -2879,63 +2970,168 @@ fn parse_attributes(s: &str) -> AttrEv {
             })
         } else {
             if let Some(ref sym_val) = sym {
-                if matches!(sym_val.as_str(), "common" | "cut") {
+                if matches!(
+                    sym_val.as_str(),
+                    "common" | "cut" | "single-number" | "note" | "dotted-note"
+                ) {
                     time_symbol = Some(sym_val.clone());
                 }
             }
-            match (tag_text(tb, "beats"), tag_text(tb, "beat-type")) {
-                (Some(b), Some(t)) => {
-                    let b_trim = b.trim();
-                    if let (Ok(beats), Ok(beat_type)) =
-                        (b_trim.parse::<u32>(), t.trim().parse::<u32>())
-                    {
-                        if beats > 0 && beat_type > 0 {
-                            Some(TimeSig { beats, beat_type })
-                        } else {
-                            None
-                        }
+            let tb_clean = strip_xml_block(tb, "interchangeable");
+            let beats_elems: Vec<String> = blocks_inclusive(&tb_clean, "beats")
+                .into_iter()
+                .filter_map(|b| tag_text(b, "beats"))
+                .collect();
+            let types_elems: Vec<String> = blocks_inclusive(&tb_clean, "beat-type")
+                .into_iter()
+                .filter_map(|b| tag_text(b, "beat-type"))
+                .collect();
+            if beats_elems.len() >= 2 && beats_elems.len() == types_elems.len() {
+                let mut pairs: Vec<(u64, u64, String)> = Vec::new();
+                let mut ok = true;
+                for (b_raw, t_raw) in beats_elems.iter().zip(types_elems.iter()) {
+                    let b_trim = b_raw.trim();
+                    let t_trim = t_raw.trim();
+                    let Ok(den) = t_trim.parse::<u64>() else {
+                        ok = false;
+                        break;
+                    };
+                    if den == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let num_sum: u64 = if let Ok(v) = b_trim.parse::<u64>() {
+                        v
                     } else if b_trim.contains('+') {
-                        let terms: Vec<&str> = b_trim
+                        b_trim
                             .split('+')
-                            .map(|p| p.trim())
+                            .filter_map(|p| p.trim().parse::<u64>().ok())
+                            .sum()
+                    } else {
+                        0
+                    };
+                    if num_sum == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let b_canon = if b_trim.contains('+') {
+                        b_trim
+                            .split('+')
+                            .map(str::trim)
                             .filter(|p| !p.is_empty())
-                            .collect();
-                        let sum: u32 = terms
-                            .iter()
-                            .filter_map(|p| p.parse::<u32>().ok())
-                            .sum();
-                        if let Ok(beat_type) = t.trim().parse::<u32>() {
-                            if sum > 0 && beat_type > 0 {
-                                time_beats_expr = Some(terms.join("+"));
-                                Some(TimeSig {
-                                    beats: sum,
-                                    beat_type,
-                                })
+                            .collect::<Vec<_>>()
+                            .join("+")
+                    } else {
+                        b_trim.to_string()
+                    };
+                    pairs.push((num_sum, den, format!("{b_canon}/{t_trim}")));
+                }
+                if ok && !pairs.is_empty() {
+                    let lcm_den = pairs
+                        .iter()
+                        .fold(1u64, |acc, &(_, d, _)| (acc / gcd_u64(acc, d)).saturating_mul(d));
+                    let total_num: u64 = pairs
+                        .iter()
+                        .map(|&(n, d, _)| n.saturating_mul(lcm_den / d))
+                        .sum();
+                    if total_num > 0 && lcm_den > 0 {
+                        let expr_terms: Vec<String> = pairs.into_iter().map(|(_, _, s)| s).collect();
+                        time_beats_expr = Some(expr_terms.join("+"));
+                        Some(TimeSig {
+                            beats: total_num.min(u32::MAX as u64) as u32,
+                            beat_type: lcm_den.min(u32::MAX as u64) as u32,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                match (beats_elems.first(), types_elems.first()) {
+                    (Some(b), Some(t)) => {
+                        let b_trim = b.trim();
+                        if let (Ok(beats), Ok(beat_type)) =
+                            (b_trim.parse::<u32>(), t.trim().parse::<u32>())
+                        {
+                            if beats > 0 && beat_type > 0 {
+                                Some(TimeSig { beats, beat_type })
+                            } else {
+                                None
+                            }
+                        } else if b_trim.contains('+') {
+                            let terms: Vec<&str> = b_trim
+                                .split('+')
+                                .map(|p| p.trim())
+                                .filter(|p| !p.is_empty())
+                                .collect();
+                            let sum: u32 = terms
+                                .iter()
+                                .filter_map(|p| p.parse::<u32>().ok())
+                                .sum();
+                            if let Ok(beat_type) = t.trim().parse::<u32>() {
+                                if sum > 0 && beat_type > 0 {
+                                    time_beats_expr = Some(terms.join("+"));
+                                    Some(TimeSig {
+                                        beats: sum,
+                                        beat_type,
+                                    })
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
                         } else {
                             None
                         }
-                    } else {
-                        None
                     }
+                    _ if time_symbol.as_deref() == Some("common") => Some(TimeSig {
+                        beats: 4,
+                        beat_type: 4,
+                    }),
+                    _ if time_symbol.as_deref() == Some("cut") => Some(TimeSig {
+                        beats: 2,
+                        beat_type: 2,
+                    }),
+                    _ => None,
                 }
-                _ if time_symbol.as_deref() == Some("common") => Some(TimeSig {
-                    beats: 4,
-                    beat_type: 4,
-                }),
-                _ if time_symbol.as_deref() == Some("cut") => Some(TimeSig {
-                    beats: 2,
-                    beat_type: 2,
-                }),
-                _ => None,
             }
         }
     } else {
         None
     };
-    let key_fifths = tag_text(s, "fifths").and_then(|v| v.parse::<i32>().ok());
+    let mut key_fifths = None;
+    if let Some(kb) = block_inclusive(s, "key") {
+        if is_hidden_element(kb) {
+            v4_directions.push("key-hidden".to_string());
+        }
+        if kb.contains("<cancel") {
+            v4_directions.push("key-cancel".to_string());
+        }
+        let kf = tag_text(kb, "fifths").and_then(|v| v.parse::<i32>().ok());
+        key_fifths = kf;
+        if kb.contains("<key-step") {
+            let steps: Vec<String> = blocks_inclusive(kb, "key-step")
+                .into_iter()
+                .filter_map(|b| tag_text(b, "key-step"))
+                .collect();
+            let alters: Vec<String> = blocks_inclusive(kb, "key-alter")
+                .into_iter()
+                .filter_map(|b| tag_text(b, "key-alter"))
+                .collect();
+            if !steps.is_empty() {
+                let mut pairs = Vec::new();
+                for (idx, st) in steps.iter().enumerate() {
+                    let alt = alters.get(idx).map(|s| s.trim()).unwrap_or("0");
+                    pairs.push(format!("{}:{alt}", st.trim()));
+                }
+                v4_directions.push(format!("key-custom:{}", pairs.join(",")));
+            }
+        } else if kf.is_none() && tag_text(kb, "mode").as_deref() == Some("none") {
+            v4_directions.push("key-atonal".to_string());
+        }
+    }
     let staves = tag_text(s, "staves").and_then(|v| v.parse::<u32>().ok());
     // `elements` drops opening tags, so scan clefs with attributes intact.
     let mut clefs = Vec::new();
@@ -2944,6 +3140,15 @@ fn parse_attributes(s: &str) -> AttrEv {
         let body = &rest[p..];
         let open_end = body.find('>').unwrap_or(body.len());
         let open_tag = &body[..open_end];
+        if attr_value(open_tag, "size").as_deref() == Some("cue") {
+            v4_directions.push("clef-cue".to_string());
+        }
+        if attr_value(open_tag, "after-barline").as_deref() == Some("yes") {
+            v4_directions.push("clef-after-barline".to_string());
+        }
+        if attr_value(open_tag, "print-object").as_deref() == Some("no") {
+            v4_directions.push("clef-hidden".to_string());
+        }
         let num = open_tag
             .split("number=\"")
             .nth(1)
@@ -3164,6 +3369,15 @@ fn parse_attributes(s: &str) -> AttrEv {
             }
         })
     });
+    for sd in blocks_inclusive(s, "staff-divide") {
+        let open_end = sd.find('>').unwrap_or(sd.len());
+        match attr_value(&sd[..open_end], "type").as_deref() {
+            Some("up") => v4_directions.push("staff-div-up".to_string()),
+            Some("down") => v4_directions.push("staff-div-down".to_string()),
+            Some("up-down") => v4_directions.push("staff-div-updown".to_string()),
+            _ => {}
+        }
+    }
     AttrEv {
         divisions,
         time,
@@ -3182,6 +3396,7 @@ fn parse_attributes(s: &str) -> AttrEv {
         slash_style,
         slash_use_stems,
         beat_repeat,
+        v4_directions,
     }
 }
 
@@ -3295,13 +3510,6 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
     if is_hidden_element(s) {
         return None;
     }
-    let root = tag_text(s, "root-step")?;
-    let root = root.trim();
-    if root.is_empty() {
-        return None;
-    }
-    let alter = harmony_alter_str(parse_harmony_alter(tag_text(s, "root-alter")));
-    let root_str = format!("{root}{alter}");
     let kind_text_attr = blocks_inclusive(s, "kind")
         .into_iter()
         .next()
@@ -3310,6 +3518,19 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
             attr_value(&kb[..open_end], "text")
         })
         .map(|t| unescape_xml(t.trim()));
+    if s.contains("<frame")
+        && tag_text(s, "kind").as_deref().map(str::trim) == Some("none")
+        && kind_text_attr.as_deref().is_some_and(|t| t.is_empty())
+    {
+        return None;
+    }
+    let root = tag_text(s, "root-step")?;
+    let root = root.trim();
+    if root.is_empty() {
+        return None;
+    }
+    let alter = harmony_alter_str(parse_harmony_alter(tag_text(s, "root-alter")));
+    let root_str = format!("{root}{alter}");
     let suffix = if let Some(txt) = kind_text_attr {
         strip_harmony_root(&txt, root, alter).to_string()
     } else {
@@ -3380,6 +3601,71 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+fn parse_harmony_frame(s: &str) -> Option<String> {
+    if is_hidden_element(s) {
+        return None;
+    }
+    let frame = block_inclusive(s, "frame")?;
+    let mut toks: Vec<String> = Vec::new();
+    if let Some(ff) = tag_text(frame, "first-fret").and_then(|v| v.trim().parse::<u32>().ok()) {
+        if ff > 0 {
+            toks.push("fg-first".to_string());
+            toks.push(ff.to_string());
+        }
+    }
+    let n_strings = tag_text(frame, "frame-strings")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| (1..=12).contains(&n))
+        .unwrap_or(6);
+    let mut notes: Vec<(u32, u32, Option<String>)> = Vec::new();
+    for fn_blk in blocks_inclusive(frame, "frame-note") {
+        let Some(st) = tag_text(fn_blk, "string").and_then(|v| v.trim().parse::<u32>().ok()) else {
+            continue;
+        };
+        let fret = tag_text(fn_blk, "fret")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let barre = blocks_inclusive(fn_blk, "barre")
+            .into_iter()
+            .next()
+            .and_then(|bb| {
+                let oe = bb.find('>').unwrap_or(bb.len());
+                attr_value(&bb[..oe], "type")
+            });
+        notes.push((st, fret, barre));
+    }
+    if notes.is_empty() {
+        return None;
+    }
+    for st in (1..=n_strings).rev() {
+        let matching: Vec<&(u32, u32, Option<String>)> =
+            notes.iter().filter(|n| n.0 == st).collect();
+        if matching.is_empty() {
+            toks.push("fg-mute".to_string());
+        } else {
+            for &(_, fret, ref barre) in matching {
+                if barre.as_deref() == Some("start") {
+                    toks.push("fg-barre-open".to_string());
+                }
+                if fret == 0 {
+                    toks.push("fg-open".to_string());
+                } else {
+                    toks.push("fg-dot".to_string());
+                    toks.push(fret.to_string());
+                }
+                if barre.as_deref() == Some("stop") {
+                    toks.push("fg-barre-close".to_string());
+                }
+            }
+        }
+    }
+    if toks.is_empty() {
+        None
+    } else {
+        Some(toks.join(" "))
+    }
 }
 
 fn figured_bass_accidental(s: &str) -> Option<&'static str> {
@@ -3459,19 +3745,34 @@ fn parse_figured_bass(s: &str) -> Option<String> {
 
 fn parse_note(s: &str) -> NoteEv {
     let grace = has_open(s, "grace");
-    let grace_slash = match s.find("<grace") {
+    let (grace_slash, grace_after) = match s.find("<grace") {
         Some(p) => {
             let t = &s[p..];
             let e = t.find('>').map(|q| q + 1).unwrap_or(t.len());
-            t[..e].contains("slash=\"yes\"")
+            let gt = &t[..e];
+            (gt.contains("slash=\"yes\""), gt.contains("steal-time-previous"))
         }
-        None => false,
+        None => (false, false),
     };
     let cue = has_open(s, "cue");
     let print_object_no = is_hidden_element(s);
     let chord = has_open(s, "chord");
     let rest = has_open(s, "rest");
     let unpitched = !rest && has_open(s, "unpitched");
+    let rest_display = if rest {
+        match (
+            tag_text(s, "display-step")
+                .and_then(|v| v.chars().next())
+                .map(|c| c.to_ascii_uppercase())
+                .filter(|c| matches!(c, 'A'..='G')),
+            tag_text(s, "display-octave").and_then(|v| v.parse::<i32>().ok()),
+        ) {
+            (Some(ds), Some(do_)) => Some((ds, do_)),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let rest_hidden = rest
         && (print_object_no
             || s.find("<rest").is_some_and(|p| {
@@ -3552,6 +3853,14 @@ fn parse_note(s: &str) -> NoteEv {
     let mut acc_parentheses = false;
     let mut acc_bracket = false;
     let mut acc_compound: Option<String> = None;
+    let mut note_v4_arts: Vec<String> = Vec::new();
+    if grace && grace_after {
+        note_v4_arts.push(if grace_slash {
+            "grace-after-slash".to_string()
+        } else {
+            "grace-after".to_string()
+        });
+    }
     if let Some(ab) = block_inclusive(s, "accidental") {
         let open_end = ab.find('>').unwrap_or(ab.len());
         let open_tag = &ab[..open_end];
@@ -3563,6 +3872,9 @@ fn parse_note(s: &str) -> NoteEv {
         }
         if open_tag.contains("bracket=\"yes\"") {
             acc_bracket = true;
+        }
+        if open_tag.contains("editorial=\"yes\"") {
+            note_v4_arts.push("acc-edit".to_string());
         }
         if let Some(acc_txt) = tag_text(ab, "accidental") {
             match acc_txt.as_str() {
@@ -3577,6 +3889,22 @@ fn parse_note(s: &str) -> NoteEv {
                 "three-quarters-flat" if microtone.is_none() => {
                     microtone = Some("3qb".to_string())
                 }
+                "sharp-up" if microtone.is_none() => microtone = Some("a1-up".to_string()),
+                "sharp-down" if microtone.is_none() => microtone = Some("a1-dn".to_string()),
+                "flat-up" if microtone.is_none() => microtone = Some("a-1-up".to_string()),
+                "flat-down" if microtone.is_none() => microtone = Some("a-1-dn".to_string()),
+                "natural-up" if microtone.is_none() => {
+                    microtone = Some("a0-up".to_string());
+                    explicit_natural = true;
+                }
+                "natural-down" if microtone.is_none() => {
+                    microtone = Some("a0-dn".to_string());
+                    explicit_natural = true;
+                }
+                "double-sharp-up" if microtone.is_none() => microtone = Some("a2-up".to_string()),
+                "double-sharp-down" if microtone.is_none() => microtone = Some("a2-dn".to_string()),
+                "flat-flat-up" if microtone.is_none() => microtone = Some("a-2-up".to_string()),
+                "flat-flat-down" if microtone.is_none() => microtone = Some("a-2-dn".to_string()),
                 _ => {}
             }
         }
@@ -3585,19 +3913,51 @@ fn parse_note(s: &str) -> NoteEv {
         "up" => Some("stem-up".to_string()),
         "down" => Some("stem-down".to_string()),
         "none" => Some("stem-none".to_string()),
+        "sprechgesang" | "sprech" => Some("stem-sprech".to_string()),
         _ => None,
     });
-    let beam = block_inclusive(s, "beam").and_then(|bb| {
-        let txt = tag_text(bb, "beam")?;
-        match txt.as_str() {
-            "begin" => Some("beam-start".to_string()),
-            "continue" => Some("beam-cont".to_string()),
-            "end" => Some("beam-end".to_string()),
-            "backward hook" => Some("beam-hook-l".to_string()),
-            "forward hook" => Some("beam-hook-r".to_string()),
-            _ => None,
+    let mut beam: Option<String> = None;
+    for bb in blocks_inclusive(s, "beam") {
+        let open_end = bb.find('>').unwrap_or(bb.len());
+        let open_tag = &bb[..open_end];
+        let bnum = attr_value(open_tag, "number")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(1);
+        match attr_value(open_tag, "fan").as_deref() {
+            Some("accel") if !note_v4_arts.iter().any(|a| a == "beam-feather-accel") => {
+                note_v4_arts.push("beam-feather-accel".to_string());
+            }
+            Some("rit") if !note_v4_arts.iter().any(|a| a == "beam-feather-rit") => {
+                note_v4_arts.push("beam-feather-rit".to_string());
+            }
+            _ => {}
         }
-    });
+        let Some(txt) = tag_text(bb, "beam") else {
+            continue;
+        };
+        if bnum == 1 && beam.is_none() {
+            beam = match txt.as_str() {
+                "begin" => Some("beam-start".to_string()),
+                "continue" => Some("beam-cont".to_string()),
+                "end" => Some("beam-end".to_string()),
+                "backward hook" => Some("beam-hook-l".to_string()),
+                "forward hook" => Some("beam-hook-r".to_string()),
+                _ => None,
+            };
+        } else if bnum == 2
+            && txt == "begin"
+            && beam.as_deref() != Some("beam-start")
+            && !note_v4_arts.iter().any(|a| a == "beam-break-1")
+        {
+            note_v4_arts.push("beam-break-1".to_string());
+        } else if bnum == 3
+            && txt == "begin"
+            && beam.as_deref() != Some("beam-start")
+            && !note_v4_arts.iter().any(|a| a == "beam-break-2")
+        {
+            note_v4_arts.push("beam-break-2".to_string());
+        }
+    }
     let mut notehead_paren = false;
     let mut notehead_filled: Option<bool> = None;
     let notehead = block_inclusive(s, "notehead").and_then(|nb| {
@@ -3713,13 +4073,18 @@ fn parse_note(s: &str) -> NoteEv {
         articulations,
         v2_articulations,
         full_arts,
-        v4_arts,
+        mut v4_arts,
         numbered_slurs,
         tab_string,
         tab_fret,
         tab_bend,
         tab_hopo,
     ) = parse_notations(s);
+    for tok in note_v4_arts {
+        if !v4_arts.iter().any(|a| a == &tok) {
+            v4_arts.push(tok);
+        }
+    }
     let voice = tag_text(s, "voice")
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(1);
@@ -3746,6 +4111,7 @@ fn parse_note(s: &str) -> NoteEv {
         || notehead_paren
         || notehead_filled.is_some()
         || rest_hidden
+        || rest_display.is_some()
         || tab_string.is_some()
         || tab_fret.is_some()
         || tab_bend
@@ -3769,6 +4135,7 @@ fn parse_note(s: &str) -> NoteEv {
             notehead_paren,
             notehead_filled,
             hidden_rest: rest_hidden,
+            rest_display,
             tab_string,
             tab_fret,
             tab_bend,
@@ -3880,8 +4247,10 @@ fn parse_notations(
             }
             _ => {}
         }
-        if attr_value(t, "line-type").as_deref() == Some("dashed") {
-            push_v4("slur-dashed");
+        match attr_value(t, "line-type").as_deref() {
+            Some("dashed") => push_v4("slur-dashed"),
+            Some("dotted") => push_v4("slur-dotted"),
+            _ => {}
         }
         pos = tag_start + end;
     }
@@ -3891,8 +4260,10 @@ fn parse_notations(
         if attr_value(ot, "type").as_deref() == Some("let-ring") {
             push_v4("tie-lv");
         }
-        if attr_value(ot, "line-type").as_deref() == Some("dashed") {
-            push_v4("tie-dashed");
+        match attr_value(ot, "line-type").as_deref() {
+            Some("dashed") => push_v4("tie-dashed"),
+            Some("dotted") => push_v4("tie-dotted"),
+            _ => {}
         }
     }
     let mut tab_string = None;
@@ -3962,14 +4333,22 @@ fn parse_notations(
         }
         if let Some(tr_blk) = block_inclusive(ob, "tremolo") {
             v2_arts.push("art-tremolo".to_string());
+            let strokes = tag_text(tr_blk, "tremolo").unwrap_or_default();
             if tr_blk.contains("type=\"unmeasured\"") {
                 full_arts.push("tremolo-3".to_string());
                 push_v4("tremolo-unmeasured");
             } else if tr_blk.contains("type=\"start\"") || tr_blk.contains("type=\"stop\"") {
                 full_arts.push("tremolo-2n".to_string());
+                let v4_tok = match strokes.trim() {
+                    "1" => "tremolo-2n-1",
+                    "2" => "tremolo-2n-2",
+                    "4" => "tremolo-2n-4",
+                    "0" | "unmeasured" => "tremolo-2n-unmeasured",
+                    _ => "tremolo-2n-3",
+                };
+                push_v4(v4_tok);
             } else {
-                let strokes = tag_text(tr_blk, "tremolo").unwrap_or_default();
-                let tok = match strokes.as_str() {
+                let tok = match strokes.trim() {
                     "1" => "tremolo-1",
                     "2" => "tremolo-2",
                     "4" => {
@@ -3983,6 +4362,27 @@ fn parse_notations(
         } else if ob.contains("<tremolo") {
             v2_arts.push("art-tremolo".to_string());
             full_arts.push("tremolo-3".to_string());
+        }
+        for am in blocks_inclusive(ob, "accidental-mark") {
+            let oe = am.find('>').unwrap_or(am.len());
+            let side = if attr_value(&am[..oe], "placement").as_deref() == Some("below") {
+                "lo"
+            } else {
+                "up"
+            };
+            if let Some(acc) = tag_text(am, "accidental-mark") {
+                let sym = match acc.trim() {
+                    "sharp" => Some("#"),
+                    "flat" => Some("b"),
+                    "natural" => Some("0"),
+                    "double-sharp" => Some("##"),
+                    "flat-flat" => Some("bb"),
+                    _ => None,
+                };
+                if let Some(sym) = sym {
+                    push_v4(&format!("orn-acc-{side}-{sym}"));
+                }
+            }
         }
         if ob.contains("<inverted-mordent") {
             v2_arts.push("art-mordent".to_string());
@@ -4030,6 +4430,14 @@ fn parse_notations(
             v2_arts.push("art-down-bow".to_string());
         }
         for fb in blocks_inclusive(tb, "fingering") {
+            let oe = fb.find('>').unwrap_or(fb.len());
+            let open_tag = &fb[..oe];
+            if attr_value(open_tag, "substitution").as_deref() == Some("yes") {
+                push_v4("fing-sub");
+            }
+            if attr_value(open_tag, "alternate").as_deref() == Some("yes") {
+                push_v4("fing-alt");
+            }
             if let Some(fing) = tag_text(fb, "fingering") {
                 if let Ok(n) = fing.parse::<u8>() {
                     if n == 0 {
@@ -4040,8 +4448,25 @@ fn parse_notations(
                 }
             }
         }
-        if tb.contains("<harmonic") {
+        if let Some(hb) = block_inclusive(tb, "harmonic") {
             full_arts.push("harmonics".to_string());
+            if hb.contains("<natural") {
+                push_v4("harm-natural");
+            }
+            if hb.contains("<artificial") {
+                push_v4("harm-artificial");
+            }
+            if hb.contains("<touching-pitch") {
+                push_v4("harm-touching");
+            }
+        }
+        if let Some(hm) = block_inclusive(tb, "harmon-mute") {
+            match tag_text(hm, "harmon-closed").as_deref().map(str::trim) {
+                Some("yes") => push_v4("tech-harmon-closed"),
+                Some("no") => push_v4("tech-harmon-open"),
+                Some("half") => push_v4("tech-harmon-half"),
+                _ => {}
+            }
         }
         if has_open(tb, "flip") {
             push_v4("jazz-flip");
@@ -4116,8 +4541,27 @@ fn parse_notations(
         }
         tab_string = tag_text(tb, "string").and_then(|v| v.parse::<u32>().ok());
         tab_fret = tag_text(tb, "fret").and_then(|v| v.parse::<u32>().ok());
-        if tb.contains("<bend") {
+        if let Some(bb) = block_inclusive(tb, "bend") {
             tab_bend = true;
+            if bb.contains("<pre-bend") {
+                push_v4("bend-pre");
+            }
+            if bb.contains("<release") {
+                push_v4("bend-release");
+            }
+            if let Some(alt_f) = tag_text(bb, "bend-alter").and_then(|v| v.trim().parse::<f64>().ok()) {
+                if (alt_f - 0.5).abs() < 0.1 {
+                    push_v4("bend-qtr");
+                } else if (alt_f - 1.0).abs() < 0.1 {
+                    push_v4("bend-half");
+                } else if (alt_f - 2.0).abs() < 0.1 {
+                    push_v4("bend-full");
+                } else if (alt_f - 3.0).abs() < 0.1 {
+                    push_v4("bend-1.5");
+                } else if (alt_f - 4.0).abs() < 0.1 {
+                    push_v4("bend-2");
+                }
+            }
         }
         if tb.contains("<hammer-on") || tb.contains("<pull-off") {
             tab_hopo = true;
@@ -4127,13 +4571,14 @@ fn parse_notations(
         arts.push("fermata".to_string());
         for fb in blocks_inclusive(block, "fermata") {
             let open_end = fb.find('>').map(|q| q + 1).unwrap_or(fb.len());
-            if attr_value(&fb[..open_end], "type").as_deref() == Some("inverted") {
-                push_v4("fermata-inv");
-            }
-            match tag_text(fb, "fermata").as_deref() {
-                Some("angled") => push_v4("fermata-angled"),
-                Some("square") => push_v4("fermata-square"),
-                _ => {}
+            let is_inv = attr_value(&fb[..open_end], "type").as_deref() == Some("inverted");
+            match (is_inv, tag_text(fb, "fermata").as_deref()) {
+                (true, Some("angled")) => push_v4("fermata-angled-inv"),
+                (true, Some("square")) => push_v4("fermata-square-inv"),
+                (false, Some("angled")) => push_v4("fermata-angled"),
+                (false, Some("square")) => push_v4("fermata-square"),
+                (true, _) => push_v4("fermata-inv"),
+                (false, _) => {}
             }
         }
     }
@@ -4402,6 +4847,15 @@ fn parse_direction(s: &str) -> DirEv {
             {
                 v4_directions.push("hairpin-niente".to_string());
             }
+            match attr_value(t, "line-type").as_deref() {
+                Some("dashed") if !v4_directions.iter().any(|x| x == "hairpin-dashed") => {
+                    v4_directions.push("hairpin-dashed".to_string());
+                }
+                Some("dotted") if !v4_directions.iter().any(|x| x == "hairpin-dotted") => {
+                    v4_directions.push("hairpin-dotted".to_string());
+                }
+                _ => {}
+            }
         }
         for db in blocks_inclusive(dt, "dashes") {
             if is_hidden_element(db) {
@@ -4558,10 +5012,91 @@ fn parse_direction(s: &str) -> DirEv {
             if is_hidden_element(rb) {
                 continue;
             }
+            let open_end = rb.find('>').unwrap_or(rb.len());
+            match attr_value(&rb[..open_end], "enclosure").as_deref() {
+                Some("square" | "box" | "rectangle") => v4_directions.push("reh-box".to_string()),
+                Some("circle") => v4_directions.push("reh-circle".to_string()),
+                Some("bracket") => v4_directions.push("reh-bracket".to_string()),
+                _ => {}
+            }
             if let Some(reh) = tag_text(rb, "rehearsal") {
                 if !reh.is_empty() {
                     text_spans.push(("<reh>".to_string(), reh));
                 }
+            }
+        }
+        for hp in blocks_inclusive(dt, "harp-pedals") {
+            if is_hidden_element(hp) {
+                continue;
+            }
+            let mut pedals = ['n'; 7]; // D, C, B, E, F, G, A
+            let mut any_pt = false;
+            for pt in blocks_inclusive(hp, "pedal-tuning") {
+                let Some(step) = tag_text(pt, "pedal-step").and_then(|v| v.chars().next()) else {
+                    continue;
+                };
+                let alter = tag_text(pt, "pedal-alter")
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .unwrap_or(0);
+                let ch = match alter {
+                    -1 => 'b',
+                    1 => '#',
+                    _ => 'n',
+                };
+                let slot = match step.to_ascii_uppercase() {
+                    'D' => Some(0),
+                    'C' => Some(1),
+                    'B' => Some(2),
+                    'E' => Some(3),
+                    'F' => Some(4),
+                    'G' => Some(5),
+                    'A' => Some(6),
+                    _ => None,
+                };
+                if let Some(idx) = slot {
+                    pedals[idx] = ch;
+                    any_pt = true;
+                }
+            }
+            if any_pt {
+                let spec: String = pedals.iter().collect();
+                text_spans.push(("<harp-pedal>".to_string(), spec));
+            }
+        }
+        for pv in blocks_inclusive(dt, "principal-voice") {
+            if is_hidden_element(pv) {
+                continue;
+            }
+            let oe = pv.find('>').unwrap_or(pv.len());
+            let ot = &pv[..oe];
+            if attr_value(ot, "type").as_deref() == Some("stop") {
+                v4_directions.push("pvoice-stop".to_string());
+            } else {
+                let tok = match attr_value(ot, "symbol").as_deref() {
+                    Some("Hauptstimme") => "pvoice-H",
+                    Some("Nebenstimme") => "pvoice-N",
+                    _ => "pvoice-plain",
+                };
+                v4_directions.push(tok.to_string());
+            }
+        }
+        for br in blocks_inclusive(dt, "bracket") {
+            if is_hidden_element(br) {
+                continue;
+            }
+            let oe = br.find('>').unwrap_or(br.len());
+            let ot = &br[..oe];
+            let btype = attr_value(ot, "type");
+            let lend = attr_value(ot, "line-end");
+            let tok = match (btype.as_deref(), lend.as_deref()) {
+                (Some("start"), Some("up")) => Some("bracket-open-up"),
+                (Some("start"), Some("down") | None) => Some("bracket-open-down"),
+                (Some("stop"), Some("up")) => Some("bracket-close-up"),
+                (Some("stop"), Some("down") | None) => Some("bracket-close-down"),
+                _ => None,
+            };
+            if let Some(t) = tok {
+                v4_directions.push(t.to_string());
             }
         }
         for mb in blocks_inclusive(dt, "metronome") {
@@ -4571,6 +5106,55 @@ fn parse_direction(s: &str) -> DirEv {
             if let (Some(bu), Some(pm)) = (tag_text(mb, "beat-unit"), tag_text(mb, "per-minute")) {
                 let dots = ".".repeat(blocks_inclusive(mb, "beat-unit-dot").len());
                 text_spans.push(("<tempo>".to_string(), format!("{bu}{dots}={pm}")));
+            } else if mb.contains("<metronome-note") {
+                let mut eq_toks: Vec<String> = Vec::new();
+                let mut scan = mb;
+                while let Some(pos) = scan.find('<') {
+                    scan = &scan[pos..];
+                    if scan.starts_with("<metronome-note") {
+                        if let Some(cend) = scan.find("</metronome-note>") {
+                            let nb = &scan[..cend + "</metronome-note>".len()];
+                            if nb.contains("<metronome-tuplet") && nb.contains("type=\"start\"") {
+                                eq_toks.push("tup-open".to_string());
+                            }
+                            if let Some(mt) = tag_text(nb, "metronome-type") {
+                                if !mt.is_empty() {
+                                    eq_toks.push(mt);
+                                }
+                            }
+                            for _ in 0..blocks_inclusive(nb, "metronome-dot").len() {
+                                eq_toks.push("dot".to_string());
+                            }
+                            if nb.contains("<metronome-tuplet") && nb.contains("type=\"stop\"") {
+                                eq_toks.push("tup-close".to_string());
+                            }
+                            scan = &scan[cend + "</metronome-note>".len()..];
+                            continue;
+                        }
+                    } else if scan.starts_with("<metronome-relation") {
+                        if let Some(cend) = scan.find("</metronome-relation>") {
+                            let rb = &scan[..cend + "</metronome-relation>".len()];
+                            if let Some(rel) = tag_text(rb, "metronome-relation") {
+                                match rel.trim() {
+                                    "equals" => eq_toks.push("eq-equals".to_string()),
+                                    "approx" | "approximately" => {
+                                        eq_toks.push("eq-approx".to_string())
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            scan = &scan[cend + "</metronome-relation>".len()..];
+                            continue;
+                        }
+                    }
+                    match scan.find('>') {
+                        Some(q) => scan = &scan[q + 1..],
+                        None => break,
+                    }
+                }
+                if !eq_toks.is_empty() {
+                    text_spans.push(("<tempo-eq>".to_string(), eq_toks.join(" ")));
+                }
             }
         }
         for odb in blocks_inclusive(dt, "other-direction") {
@@ -4641,6 +5225,14 @@ fn parse_direction(s: &str) -> DirEv {
             if !navigation.iter().any(|n| n == "Fine") {
                 navigation.push("Fine".to_string());
             }
+        } else if wl == "swing" {
+            v4_directions.push("feel-swing".to_string());
+        } else if wl == "straight" {
+            v4_directions.push("feel-straight".to_string());
+        } else if wl == "double time" || wl == "double-time" {
+            v4_directions.push("feel-double-time".to_string());
+        } else if wl == "half time" || wl == "half-time" {
+            v4_directions.push("feel-half-time".to_string());
         } else if wl == "inst-change" || wl.starts_with("muta in ") {
             inst_change = Some(wt.to_string());
         } else if let Some(rest_inst) = wl
@@ -4694,10 +5286,12 @@ fn parse_direction(s: &str) -> DirEv {
 
 fn parse_barline(open_tag: &str, body: &str) -> BarEv {
     let left = open_tag.contains("location=\"left\"");
+    let middle = open_tag.contains("location=\"middle\"");
     let style = tag_text(body, "bar-style");
     let mut repeat_fwd = false;
     let mut repeat_bwd = false;
     let mut repeat_both = false;
+    let mut repeat_times: Option<u32> = None;
     let mut rpos = 0;
     while let Some(p) = body[rpos..].find("<repeat") {
         let tag = &body[rpos + p..];
@@ -4712,6 +5306,11 @@ fn parse_barline(open_tag: &str, body: &str) -> BarEv {
         if t.contains("direction=\"both\"") {
             repeat_both = true;
         }
+        if let Some(tm) = attr_value(t, "times").and_then(|v| v.parse::<u32>().ok()) {
+            if tm > 0 {
+                repeat_times = Some(tm);
+            }
+        }
         rpos += p + end;
     }
     let repeat = if repeat_both || (repeat_fwd && repeat_bwd) {
@@ -4725,21 +5324,21 @@ fn parse_barline(open_tag: &str, body: &str) -> BarEv {
     };
     let mut volta = None;
     let mut volta_stop = None;
-    if let Some(p) = body.find("<ending") {
-        let tag = &body[p..];
-        let end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
-        let t = &tag[..end];
-        if t.contains("type=\"start\"") {
-            if let Some(num) = attr_value(t, "number") {
-                let clean: String = num.chars().filter(|c| !c.is_whitespace()).collect();
-                if !clean.is_empty() {
-                    volta = Some(format!("volta-{clean}"));
+    for eb in blocks_inclusive(body, "ending") {
+        let open_end = eb.find('>').unwrap_or(eb.len());
+        let t = &eb[..open_end];
+        match attr_value(t, "type").as_deref() {
+            Some("start") => {
+                if let Some(num) = attr_value(t, "number") {
+                    let clean: String = num.chars().filter(|c| !c.is_whitespace()).collect();
+                    if !clean.is_empty() {
+                        volta = Some(format!("volta-{clean}"));
+                    }
                 }
             }
-        } else if t.contains("type=\"stop\"") {
-            volta_stop = Some("stop");
-        } else if t.contains("type=\"discontinue\"") {
-            volta_stop = Some("discontinue");
+            Some("stop") => volta_stop = Some("stop"),
+            Some("discontinue") => volta_stop = Some("discontinue"),
+            _ => {}
         }
     }
     let mut navigation = Vec::new();
@@ -4757,8 +5356,10 @@ fn parse_barline(open_tag: &str, body: &str) -> BarEv {
     }
     BarEv {
         left,
+        middle,
         style,
         repeat,
+        repeat_times,
         volta,
         volta_stop,
         navigation,

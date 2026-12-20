@@ -182,6 +182,9 @@ pub struct FullNoteExt {
     /// True when this rest originated from a whole-measure rest (`bar-rest` / `<rest measure="yes"/>`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub measure_rest: bool,
+    /// Engraved pitch position `(step, octave)` for a positioned rest (`<rest><display-step>...</display-step><display-octave>...</display-octave></rest>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_display: Option<(char, i32)>,
 }
 
 /// Optional `bekern-full` (Layer 0) part/staff extensions.
@@ -961,7 +964,8 @@ fn parse_pitch(s: &str) -> Result<(char, i32, i32, i32, Option<i32>), String> {
 /// written exactly and is skipped, so quantisation records real loss.
 pub fn quantize_duration(ticks: i64, divisions: u32) -> (&'static str, u8, i64) {
     // (type name, divisor of divisions for one base unit; negative = multiply)
-    const BASES: [(&str, i64); 11] = [
+    const BASES: [(&str, i64); 12] = [
+        ("maxima", -32),
         ("long", -16),
         ("breve", -8),
         ("whole", -4),
@@ -1067,7 +1071,7 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
             "time beats {beats} / beat_type {beat_type} out of range (beats must be in 1..={MAX_TIME_BEATS})"
         ));
     }
-    if !matches!(beat_type, 1 | 2 | 4 | 8 | 16 | 32) {
+    if !matches!(beat_type, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
         return Err(format!("unsupported beat_type {beat_type}"));
     }
     let validate_attr_time = |t: TimeSig| -> Result<(), String> {
@@ -1077,7 +1081,7 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
                 t.beats
             ));
         }
-        if !matches!(t.beat_type, 1 | 2 | 4 | 8 | 16 | 32) {
+        if !matches!(t.beat_type, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
             return Err(format!(
                 "measure_attrs unsupported beat_type {}",
                 t.beat_type
@@ -1826,6 +1830,7 @@ fn write_notations_xml(
                 | "art-plop"
                 | "art-doit"
                 | "art-falloff"
+                | "art-espressivo"
                 | "marcato"
                 | "breath"
                 | "breath-tick"
@@ -1833,81 +1838,113 @@ fn write_notations_xml(
         )
     });
     let has_orn = seg.note.articulations.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "art-trill"
-                | "art-tremolo"
-                | "art-mordent"
-                | "art-turn"
-                | "mordent-up"
-                | "mordent-lo"
-                | "turn"
-                | "turn-inv"
-                | "orn-shake"
-                | "orn-turn-delayed"
-                | "orn-turn-delayed-inv"
-                | "orn-schleifer"
-                | "tremolo-1"
-                | "tremolo-2"
-                | "tremolo-3"
-                | "tremolo-4"
-                | "tremolo-unmeasured"
-                | "tremolo-2n"
-                | "trill-line-open"
-                | "trill-line-close"
-        )
+        a.starts_with("orn-acc-")
+            || matches!(
+                a.as_str(),
+                "art-trill"
+                    | "art-tremolo"
+                    | "art-mordent"
+                    | "art-turn"
+                    | "mordent-up"
+                    | "mordent-lo"
+                    | "turn"
+                    | "turn-inv"
+                    | "orn-shake"
+                    | "orn-turn-delayed"
+                    | "orn-turn-delayed-inv"
+                    | "orn-schleifer"
+                    | "tremolo-1"
+                    | "tremolo-2"
+                    | "tremolo-3"
+                    | "tremolo-4"
+                    | "tremolo-unmeasured"
+                    | "tremolo-2n"
+                    | "tremolo-2n-1"
+                    | "tremolo-2n-2"
+                    | "tremolo-2n-3"
+                    | "tremolo-2n-4"
+                    | "tremolo-2n-unmeasured"
+                    | "tremolo-buzz"
+                    | "trill-line-open"
+                    | "trill-line-close"
+            )
     });
     let has_tab_tech = full.is_some_and(|f| {
         f.tab_string.is_some() || f.tab_fret.is_some() || f.tab_bend || f.tab_hopo
     });
     let has_tech = has_tab_tech
         || seg.note.articulations.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "art-up-bow"
-                    | "art-down-bow"
-                    | "fing-0"
-                    | "fing-1"
-                    | "fing-2"
-                    | "fing-3"
-                    | "fing-4"
-                    | "fing-5"
-                    | "harmonics"
-                    | "jazz-flip"
-                    | "jazz-smear"
-                    | "jazz-bend"
-                    | "tech-stopped"
-                    | "tech-open"
-                    | "tech-half-muted"
-                    | "tech-snap-pizz"
-                    | "tech-thumb"
-                    | "tech-open-string"
-                    | "tech-heel"
-                    | "tech-toe"
-                    | "tech-double-tongue"
-                    | "tech-triple-tongue"
-                    | "strum-down"
-                    | "strum-up"
-                    | "pluck-p"
-                    | "pluck-i"
-                    | "pluck-m"
-                    | "pluck-a"
-                    | "ho-open"
-                    | "ho-close"
-                    | "po-open"
-                    | "po-close"
-            )
+            a.starts_with("bend-")
+                || a.starts_with("capo-")
+                || a.starts_with("pstr-")
+                || matches!(
+                    a.as_str(),
+                    "art-up-bow"
+                        | "art-down-bow"
+                        | "fing-0"
+                        | "fing-1"
+                        | "fing-2"
+                        | "fing-3"
+                        | "fing-4"
+                        | "fing-5"
+                        | "fing-sub"
+                        | "fing-alt"
+                        | "harmonics"
+                        | "harm-natural"
+                        | "harm-artificial"
+                        | "harm-touching"
+                        | "jazz-flip"
+                        | "jazz-smear"
+                        | "jazz-bend"
+                        | "tech-stopped"
+                        | "tech-open"
+                        | "tech-half-muted"
+                        | "tech-snap-pizz"
+                        | "tech-thumb"
+                        | "tech-open-string"
+                        | "tech-heel"
+                        | "tech-toe"
+                        | "tech-double-tongue"
+                        | "tech-triple-tongue"
+                        | "tech-harmon-closed"
+                        | "tech-harmon-open"
+                        | "tech-harmon-half"
+                        | "strum-down"
+                        | "strum-up"
+                        | "pluck-p"
+                        | "pluck-i"
+                        | "pluck-m"
+                        | "pluck-a"
+                        | "ho-open"
+                        | "ho-close"
+                        | "po-open"
+                        | "po-close"
+                        | "fret-x"
+                        | "barre-open"
+                        | "barre-close"
+                )
         });
     let has_fermata = seg.note.articulations.iter().any(|a| {
         matches!(
             a.as_str(),
-            "fermata" | "fermata-inv" | "fermata-angled" | "fermata-square"
+            "fermata"
+                | "fermata-inv"
+                | "fermata-angled"
+                | "fermata-square"
+                | "fermata-angled-inv"
+                | "fermata-square-inv"
         )
     });
     let arpeggiate = seg.note.articulations.iter().any(|a| {
         matches!(
             a.as_str(),
-            "art-arpeggiate" | "arp-up" | "arp-down" | "arp-non" | "arp-non-top" | "arp-non-bot"
+            "art-arpeggiate"
+                | "arp-up"
+                | "arp-down"
+                | "arp-non"
+                | "arp-non-top"
+                | "arp-non-bot"
+                | "arp-xstaff"
         )
     });
     let has_gliss = seg
@@ -1922,15 +1959,30 @@ fn write_notations_xml(
         .any(|a| matches!(a.as_str(), "slide-open" | "slide-close"));
     let has_tie_lv = seg.note.articulations.iter().any(|a| a == "tie-lv");
     let has_tie_dashed = seg.note.articulations.iter().any(|a| a == "tie-dashed");
+    let has_tie_dotted = seg.note.articulations.iter().any(|a| a == "tie-dotted");
+    let has_tie_repeat = seg
+        .note
+        .articulations
+        .iter()
+        .any(|a| matches!(a.as_str(), "tie-repeat" | "tie-in"));
+    let has_tie_out = seg.note.articulations.iter().any(|a| a == "tie-out");
     let has_slur_dashed = seg.note.articulations.iter().any(|a| a == "slur-dashed");
+    let has_slur_dotted = seg.note.articulations.iter().any(|a| a == "slur-dotted");
+    let has_slur_in = seg.note.articulations.iter().any(|a| a == "slur-in");
+    let has_slur_out = seg.note.articulations.iter().any(|a| a == "slur-out");
     if !tie_start
         && !tie_stop
         && !has_tie_lv
         && !has_tie_dashed
+        && !has_tie_dotted
+        && !has_tie_repeat
+        && !has_tie_out
         && !tuplet_start
         && !tuplet_stop
         && !seg.note.slur_start
         && !seg.note.slur_stop
+        && !has_slur_in
+        && !has_slur_out
         && !has_num_slurs
         && !has_art
         && !has_orn
@@ -1943,16 +1995,17 @@ fn write_notations_xml(
         return;
     }
     out.push_str("        <notations>");
-    if tie_start {
-        if has_tie_dashed {
-            out.push_str("<tied type=\"start\" line-type=\"dashed\"/>");
-        } else {
-            out.push_str("<tied type=\"start\"/>");
-        }
+    let tie_ltype = if has_tie_dotted {
+        " line-type=\"dotted\""
     } else if has_tie_dashed {
-        out.push_str("<tied type=\"start\" line-type=\"dashed\"/>");
+        " line-type=\"dashed\""
+    } else {
+        ""
+    };
+    if tie_start || has_tie_dashed || has_tie_dotted || has_tie_out {
+        let _ = write!(out, "<tied type=\"start\"{tie_ltype}/>");
     }
-    if tie_stop {
+    if tie_stop || has_tie_repeat {
         out.push_str("<tied type=\"stop\"/>");
     }
     if has_tie_lv {
@@ -1964,31 +2017,27 @@ fn write_notations_xml(
     if tuplet_stop {
         out.push_str("<tuplet type=\"stop\"/>");
     }
+    let slur_ltype = if has_slur_dotted {
+        " line-type=\"dotted\""
+    } else if has_slur_dashed {
+        " line-type=\"dashed\""
+    } else {
+        ""
+    };
     if has_num_slurs {
         if let Some(f) = full {
             for &n in &f.slur_starts {
-                if has_slur_dashed {
-                    let _ = write!(
-                        out,
-                        "<slur type=\"start\" number=\"{n}\" line-type=\"dashed\"/>"
-                    );
-                } else {
-                    let _ = write!(out, "<slur type=\"start\" number=\"{n}\"/>");
-                }
+                let _ = write!(out, "<slur type=\"start\" number=\"{n}\"{slur_ltype}/>");
             }
             for &n in &f.slur_stops {
                 let _ = write!(out, "<slur type=\"stop\" number=\"{n}\"/>");
             }
         }
     } else {
-        if seg.note.slur_start {
-            if has_slur_dashed {
-                out.push_str("<slur type=\"start\" number=\"1\" line-type=\"dashed\"/>");
-            } else {
-                out.push_str("<slur type=\"start\" number=\"1\"/>");
-            }
+        if seg.note.slur_start || has_slur_out {
+            let _ = write!(out, "<slur type=\"start\" number=\"1\"{slur_ltype}/>");
         }
-        if seg.note.slur_stop {
+        if seg.note.slur_stop || has_slur_in {
             out.push_str("<slur type=\"stop\" number=\"1\"/>");
         }
     }
@@ -2008,6 +2057,7 @@ fn write_notations_xml(
                 "art-plop" => out.push_str("<plop/>"),
                 "art-doit" => out.push_str("<doit/>"),
                 "art-falloff" => out.push_str("<falloff/>"),
+                "art-espressivo" => out.push_str("<other-articulation>espressivo</other-articulation>"),
                 "breath" => out.push_str("<breath-mark/>"),
                 "breath-tick" => out.push_str("<breath-mark>tick</breath-mark>"),
                 "caesura" => out.push_str("<caesura/>"),
@@ -2026,15 +2076,33 @@ fn write_notations_xml(
                 "tremolo-2" => out.push_str("<tremolo type=\"single\">2</tremolo>"),
                 "tremolo-3" => out.push_str("<tremolo type=\"single\">3</tremolo>"),
                 "tremolo-4" => out.push_str("<tremolo type=\"single\">4</tremolo>"),
-                "tremolo-unmeasured" => out.push_str("<tremolo type=\"unmeasured\">0</tremolo>"),
-                "tremolo-2n" => {
-                    if *tremolo_2n_open {
-                        out.push_str("<tremolo type=\"stop\">3</tremolo>");
-                        *tremolo_2n_open = false;
-                    } else {
-                        out.push_str("<tremolo type=\"start\">3</tremolo>");
-                        *tremolo_2n_open = true;
-                    }
+                "tremolo-unmeasured" | "tremolo-buzz" => {
+                    out.push_str("<tremolo type=\"unmeasured\">0</tremolo>")
+                }
+                "tremolo-2n" | "tremolo-2n-3" => {
+                    let tt = if *tremolo_2n_open { "stop" } else { "start" };
+                    *tremolo_2n_open = !*tremolo_2n_open;
+                    let _ = write!(out, "<tremolo type=\"{tt}\">3</tremolo>");
+                }
+                "tremolo-2n-1" => {
+                    let tt = if *tremolo_2n_open { "stop" } else { "start" };
+                    *tremolo_2n_open = !*tremolo_2n_open;
+                    let _ = write!(out, "<tremolo type=\"{tt}\">1</tremolo>");
+                }
+                "tremolo-2n-2" => {
+                    let tt = if *tremolo_2n_open { "stop" } else { "start" };
+                    *tremolo_2n_open = !*tremolo_2n_open;
+                    let _ = write!(out, "<tremolo type=\"{tt}\">2</tremolo>");
+                }
+                "tremolo-2n-4" => {
+                    let tt = if *tremolo_2n_open { "stop" } else { "start" };
+                    *tremolo_2n_open = !*tremolo_2n_open;
+                    let _ = write!(out, "<tremolo type=\"{tt}\">4</tremolo>");
+                }
+                "tremolo-2n-unmeasured" => {
+                    let tt = if *tremolo_2n_open { "stop" } else { "start" };
+                    *tremolo_2n_open = !*tremolo_2n_open;
+                    let _ = write!(out, "<tremolo type=\"{tt}\">0</tremolo>");
                 }
                 "art-mordent" | "mordent-up" => out.push_str("<inverted-mordent/>"),
                 "mordent-lo" => out.push_str("<mordent/>"),
@@ -2046,6 +2114,16 @@ fn write_notations_xml(
                 "orn-schleifer" => out.push_str("<schleifer/>"),
                 "trill-line-open" => out.push_str("<wavy-line type=\"start\"/>"),
                 "trill-line-close" => out.push_str("<wavy-line type=\"stop\"/>"),
+                "orn-acc-up-#" => out.push_str("<accidental-mark placement=\"above\">sharp</accidental-mark>"),
+                "orn-acc-up-b" => out.push_str("<accidental-mark placement=\"above\">flat</accidental-mark>"),
+                "orn-acc-up-0" => out.push_str("<accidental-mark placement=\"above\">natural</accidental-mark>"),
+                "orn-acc-up-##" => out.push_str("<accidental-mark placement=\"above\">double-sharp</accidental-mark>"),
+                "orn-acc-up-bb" => out.push_str("<accidental-mark placement=\"above\">flat-flat</accidental-mark>"),
+                "orn-acc-lo-#" => out.push_str("<accidental-mark placement=\"below\">sharp</accidental-mark>"),
+                "orn-acc-lo-b" => out.push_str("<accidental-mark placement=\"below\">flat</accidental-mark>"),
+                "orn-acc-lo-0" => out.push_str("<accidental-mark placement=\"below\">natural</accidental-mark>"),
+                "orn-acc-lo-##" => out.push_str("<accidental-mark placement=\"below\">double-sharp</accidental-mark>"),
+                "orn-acc-lo-bb" => out.push_str("<accidental-mark placement=\"below\">flat-flat</accidental-mark>"),
                 _ => {}
             }
         }
@@ -2053,6 +2131,13 @@ fn write_notations_xml(
     }
     if has_tech {
         out.push_str("<technical>");
+        let has_typed_harm = seg.note.articulations.iter().any(|a| {
+            matches!(a.as_str(), "harm-natural" | "harm-artificial" | "harm-touching")
+        });
+        let mut has_bend_tok = false;
+        let mut bend_pre = false;
+        let mut bend_rel = false;
+        let mut bend_alter: Option<&str> = None;
         for a in &seg.note.articulations {
             match a.as_str() {
                 "art-up-bow" => out.push_str("<up-bow/>"),
@@ -2063,7 +2148,12 @@ fn write_notations_xml(
                 "fing-3" => out.push_str("<fingering>3</fingering>"),
                 "fing-4" => out.push_str("<fingering>4</fingering>"),
                 "fing-5" => out.push_str("<fingering>5</fingering>"),
-                "harmonics" => out.push_str("<harmonic/>"),
+                "fing-sub" => out.push_str("<fingering substitution=\"yes\"/>"),
+                "fing-alt" => out.push_str("<fingering alternate=\"yes\"/>"),
+                "harmonics" if !has_typed_harm => out.push_str("<harmonic/>"),
+                "harm-natural" => out.push_str("<harmonic><natural/></harmonic>"),
+                "harm-artificial" => out.push_str("<harmonic><artificial/></harmonic>"),
+                "harm-touching" => out.push_str("<harmonic><touching-pitch/></harmonic>"),
                 "jazz-flip" => out.push_str("<flip/>"),
                 "jazz-smear" => out.push_str("<smear/>"),
                 "jazz-bend" => out.push_str("<brass-bend/>"),
@@ -2077,6 +2167,9 @@ fn write_notations_xml(
                 "tech-toe" => out.push_str("<toe/>"),
                 "tech-double-tongue" => out.push_str("<double-tongue/>"),
                 "tech-triple-tongue" => out.push_str("<triple-tongue/>"),
+                "tech-harmon-closed" => out.push_str("<harmon-mute><harmon-closed>yes</harmon-closed></harmon-mute>"),
+                "tech-harmon-open" => out.push_str("<harmon-mute><harmon-closed>no</harmon-closed></harmon-mute>"),
+                "tech-harmon-half" => out.push_str("<harmon-mute><harmon-closed>half</harmon-closed></harmon-mute>"),
                 "strum-down" => out.push_str("<arrow><arrow-direction>down</arrow-direction></arrow>"),
                 "strum-up" => out.push_str("<arrow><arrow-direction>up</arrow-direction></arrow>"),
                 "pluck-p" => out.push_str("<pluck>p</pluck>"),
@@ -2087,6 +2180,54 @@ fn write_notations_xml(
                 "ho-close" => out.push_str("<hammer-on number=\"1\" type=\"stop\"/>"),
                 "po-open" => out.push_str("<pull-off number=\"1\" type=\"start\">P</pull-off>"),
                 "po-close" => out.push_str("<pull-off number=\"1\" type=\"stop\"/>"),
+                "fret-x" => out.push_str("<other-technical>fret-x</other-technical>"),
+                "barre-open" => out.push_str("<other-technical>barre-start</other-technical>"),
+                "barre-close" => out.push_str("<other-technical>barre-stop</other-technical>"),
+                s if s.starts_with("capo-") => {
+                    if let Some(n) = s.strip_prefix("capo-") {
+                        out.push_str("<other-technical>capo-");
+                        write_escaped_xml(out, n);
+                        out.push_str("</other-technical>");
+                    }
+                }
+                s if s.starts_with("pstr-") => {
+                    if let Some(n) = s.strip_prefix("pstr-") {
+                        out.push_str("<string>");
+                        write_escaped_xml(out, n);
+                        out.push_str("</string>");
+                    }
+                }
+                "bend-pre" => {
+                    has_bend_tok = true;
+                    bend_pre = true;
+                }
+                "bend-release" => {
+                    has_bend_tok = true;
+                    bend_rel = true;
+                }
+                "bend-hold" => {
+                    has_bend_tok = true;
+                }
+                "bend-qtr" => {
+                    has_bend_tok = true;
+                    bend_alter = Some("0.5");
+                }
+                "bend-half" => {
+                    has_bend_tok = true;
+                    bend_alter = Some("1");
+                }
+                "bend-full" => {
+                    has_bend_tok = true;
+                    bend_alter = Some("2");
+                }
+                "bend-1.5" => {
+                    has_bend_tok = true;
+                    bend_alter = Some("3");
+                }
+                "bend-2" => {
+                    has_bend_tok = true;
+                    bend_alter = Some("4");
+                }
                 _ => {}
             }
         }
@@ -2097,12 +2238,32 @@ fn write_notations_xml(
             if let Some(fr) = f.tab_fret {
                 let _ = write!(out, "<fret>{fr}</fret>");
             }
-            if f.tab_bend {
-                out.push_str("<bend><bend-alter>2</bend-alter></bend>");
+            if f.tab_bend || has_bend_tok {
+                out.push_str("<bend>");
+                let alt = bend_alter.unwrap_or("2");
+                let _ = write!(out, "<bend-alter>{alt}</bend-alter>");
+                if bend_pre {
+                    out.push_str("<pre-bend/>");
+                }
+                if bend_rel {
+                    out.push_str("<release/>");
+                }
+                out.push_str("</bend>");
             }
             if f.tab_hopo {
                 out.push_str("<hammer-on number=\"1\" type=\"start\">H</hammer-on><hammer-on number=\"1\" type=\"stop\"/>");
             }
+        } else if has_bend_tok {
+            out.push_str("<bend>");
+            let alt = bend_alter.unwrap_or("2");
+            let _ = write!(out, "<bend-alter>{alt}</bend-alter>");
+            if bend_pre {
+                out.push_str("<pre-bend/>");
+            }
+            if bend_rel {
+                out.push_str("<release/>");
+            }
+            out.push_str("</bend>");
         }
         out.push_str("</technical>");
     }
@@ -2113,6 +2274,8 @@ fn write_notations_xml(
                 "fermata-inv" => out.push_str("<fermata type=\"inverted\"/>"),
                 "fermata-angled" => out.push_str("<fermata>angled</fermata>"),
                 "fermata-square" => out.push_str("<fermata>square</fermata>"),
+                "fermata-angled-inv" => out.push_str("<fermata type=\"inverted\">angled</fermata>"),
+                "fermata-square-inv" => out.push_str("<fermata type=\"inverted\">square</fermata>"),
                 _ => {}
             }
         }
@@ -2120,7 +2283,7 @@ fn write_notations_xml(
     if arpeggiate {
         for a in &seg.note.articulations {
             match a.as_str() {
-                "art-arpeggiate" => out.push_str("<arpeggiate/>"),
+                "art-arpeggiate" | "arp-xstaff" => out.push_str("<arpeggiate/>"),
                 "arp-up" => out.push_str("<arpeggiate direction=\"up\"/>"),
                 "arp-down" => out.push_str("<arpeggiate direction=\"down\"/>"),
                 "arp-non" | "arp-non-bot" => out.push_str("<non-arpeggiate type=\"bottom\"/>"),
@@ -2216,6 +2379,16 @@ fn write_note_accidental_xml(out: &mut String, seg: &Segment, acc_state: &mut Me
         Some("qb") => Some("quarter-flat"),
         Some("3q#") => Some("three-quarters-sharp"),
         Some("3qb") => Some("three-quarters-flat"),
+        Some("a1-up") => Some("sharp-up"),
+        Some("a1-dn") => Some("sharp-down"),
+        Some("a-1-up") => Some("flat-up"),
+        Some("a-1-dn") => Some("flat-down"),
+        Some("a0-up") => Some("natural-up"),
+        Some("a0-dn") => Some("natural-down"),
+        Some("a2-up") => Some("double-sharp-up"),
+        Some("a2-dn") => Some("double-sharp-down"),
+        Some("a-2-up") => Some("flat-flat-up"),
+        Some("a-2-dn") => Some("flat-flat-down"),
         _ => None,
     });
     let compound_acc = full.and_then(|f| match f.acc_compound.as_deref() {
@@ -2226,12 +2399,22 @@ fn write_note_accidental_xml(out: &mut String, seg: &Segment, acc_state: &mut Me
     let caut = full.is_some_and(|f| f.acc_cautionary);
     let paren = full.is_some_and(|f| f.acc_parentheses);
     let bracket = full.is_some_and(|f| f.acc_bracket);
+    let editorial = seg
+        .note
+        .articulations
+        .iter()
+        .any(|a| a == "acc-edit" || a == "acc-ficta");
     let exp_nat = full.is_some_and(|f| f.explicit_natural);
     let expected = acc_state.current_alter(seg.note.step, seg.note.octave);
     let acc_name = compound_acc.or(micro_acc).or_else(|| {
         if exp_nat && seg.note.alter == 0 {
             Some("natural")
-        } else if caut || paren || bracket || (seg.note.alter != expected && !seg.tie_in) {
+        } else if caut
+            || paren
+            || bracket
+            || editorial
+            || (seg.note.alter != expected && !seg.tie_in)
+        {
             if seg.note.alter == 0 {
                 Some("natural")
             } else {
@@ -2252,6 +2435,9 @@ fn write_note_accidental_xml(out: &mut String, seg: &Segment, acc_state: &mut Me
         }
         if bracket {
             out.push_str(" bracket=\"yes\"");
+        }
+        if editorial {
+            out.push_str(" editorial=\"yes\"");
         }
         let _ = writeln!(out, ">{acc}</accidental>");
     }
@@ -2368,6 +2554,43 @@ fn compute_tuplet_edges(segs: &[Segment], divisions: u32) -> Vec<(bool, bool)> {
     edges
 }
 
+fn write_note_stem_xml(out: &mut String, full: Option<&FullNoteExt>, articulations: &[String]) {
+    if let Some(stem) = full.and_then(|f| f.stem.as_deref()) {
+        out.push_str("        <stem>");
+        if stem == "stem-sprech" || stem == "sprech" {
+            out.push_str("sprechgesang");
+        } else {
+            write_escaped_xml(out, stem);
+        }
+        out.push_str("</stem>\n");
+    } else if articulations.iter().any(|a| a == "stem-sprech") {
+        out.push_str("        <stem>sprechgesang</stem>\n");
+    }
+}
+
+fn write_note_beams_xml(out: &mut String, full: Option<&FullNoteExt>, articulations: &[String]) {
+    let fan_attr = if articulations.iter().any(|a| a == "beam-feather-accel") {
+        " fan=\"accel\""
+    } else if articulations.iter().any(|a| a == "beam-feather-rit") {
+        " fan=\"rit\""
+    } else {
+        ""
+    };
+    if let Some(bm) = full.and_then(|f| f.beam.as_deref()) {
+        let _ = write!(out, "        <beam number=\"1\"{fan_attr}>");
+        write_escaped_xml(out, bm);
+        out.push_str("</beam>\n");
+    } else if !fan_attr.is_empty() {
+        let _ = writeln!(out, "        <beam number=\"1\"{fan_attr}>begin</beam>");
+    }
+    if articulations.iter().any(|a| a == "beam-break-1") {
+        out.push_str("        <beam number=\"2\">begin</beam>\n");
+    }
+    if articulations.iter().any(|a| a == "beam-break-2") {
+        out.push_str("        <beam number=\"3\">begin</beam>\n");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_note_xml(
     out: &mut String,
@@ -2399,7 +2622,24 @@ fn push_note_xml(
     // reads, so grace round-trips as zero-duration events).
     if seg.note.grace {
         out.push_str("      <note>\n");
-        if full.is_some_and(|f| f.grace_slash) {
+        let is_grace_after = seg
+            .note
+            .articulations
+            .iter()
+            .any(|a| a == "grace-after" || a == "grace-after-slash");
+        let is_grace_slash = full.is_some_and(|f| f.grace_slash)
+            || seg
+                .note
+                .articulations
+                .iter()
+                .any(|a| a == "grace-after-slash");
+        if is_grace_after {
+            if is_grace_slash {
+                out.push_str("        <grace steal-time-previous=\"50\" slash=\"yes\"/>\n");
+            } else {
+                out.push_str("        <grace steal-time-previous=\"50\"/>\n");
+            }
+        } else if is_grace_slash {
             out.push_str("        <grace slash=\"yes\"/>\n");
         } else {
             out.push_str("        <grace/>\n");
@@ -2411,7 +2651,14 @@ fn push_note_xml(
             out.push_str("        <chord/>\n");
         }
         if seg.note.rest {
-            out.push_str("        <rest/>\n");
+            if let Some((ds, doct)) = full.and_then(|f| f.rest_display) {
+                let _ = writeln!(
+                    out,
+                    "        <rest><display-step>{ds}</display-step><display-octave>{doct}</display-octave></rest>"
+                );
+            } else {
+                out.push_str("        <rest/>\n");
+            }
         } else {
             write_note_pitch_xml(out, seg, staff_unpitched);
         }
@@ -2438,20 +2685,12 @@ fn push_note_xml(
         if !seg.note.rest {
             write_note_accidental_xml(out, seg, acc_state);
         }
-        if let Some(stem) = full.and_then(|f| f.stem.as_deref()) {
-            out.push_str("        <stem>");
-            write_escaped_xml(out, stem);
-            out.push_str("</stem>\n");
-        }
+        write_note_stem_xml(out, full, &seg.note.articulations);
         write_notehead_xml(out, full);
         if let Some(st) = effective_staff {
             let _ = writeln!(out, "        <staff>{st}</staff>");
         }
-        if let Some(bm) = full.and_then(|f| f.beam.as_deref()) {
-            out.push_str("        <beam number=\"1\">");
-            write_escaped_xml(out, bm);
-            out.push_str("</beam>\n");
-        }
+        write_note_beams_xml(out, full, &seg.note.articulations);
         write_notations_xml(out, seg, tremolo_2n_open, (false, false));
         out.push_str("      </note>\n");
         return;
@@ -2501,6 +2740,11 @@ fn push_note_xml(
             out.push_str("        <rest print-object=\"no\"/>\n");
         } else if seg.note.measure_rest {
             out.push_str("        <rest measure=\"yes\"/>\n");
+        } else if let Some((ds, doct)) = full.and_then(|f| f.rest_display) {
+            let _ = writeln!(
+                out,
+                "        <rest><display-step>{ds}</display-step><display-octave>{doct}</display-octave></rest>"
+            );
         } else {
             out.push_str("        <rest/>\n");
         }
@@ -2529,20 +2773,12 @@ fn push_note_xml(
             "        <time-modification><actual-notes>{actual}</actual-notes><normal-notes>{normal}</normal-notes></time-modification>"
         );
     }
-    if let Some(stem) = full.and_then(|f| f.stem.as_deref()) {
-        out.push_str("        <stem>");
-        write_escaped_xml(out, stem);
-        out.push_str("</stem>\n");
-    }
+    write_note_stem_xml(out, full, &seg.note.articulations);
     write_notehead_xml(out, full);
     if let Some(st) = effective_staff {
         let _ = writeln!(out, "        <staff>{st}</staff>");
     }
-    if let Some(bm) = full.and_then(|f| f.beam.as_deref()) {
-        out.push_str("        <beam number=\"1\">");
-        write_escaped_xml(out, bm);
-        out.push_str("</beam>\n");
-    }
+    write_note_beams_xml(out, full, &seg.note.articulations);
     if !seg.note.rest {
         write_notations_xml(out, seg, tremolo_2n_open, tuplet_edge);
         if let Some(f) = full.filter(|f| !f.lyrics.is_empty()) {
@@ -2844,34 +3080,52 @@ fn write_hairpin_direction_xml(out: &mut String, hairpin: &str, staff_num: Optio
     write_hairpin_direction_xml_offset(out, hairpin, staff_num, None);
 }
 
+fn parse_hairpin_spec(hairpin: &str) -> (&'static str, bool, Option<&'static str>) {
+    let niente = hairpin.contains("-niente");
+    let line_type = if hairpin.contains("-dashed") {
+        Some("dashed")
+    } else if hairpin.contains("-dotted") {
+        Some("dotted")
+    } else {
+        None
+    };
+    let wedge = if hairpin.starts_with("cresc") || hairpin == "in" {
+        "crescendo"
+    } else if hairpin.starts_with("dim") || hairpin == "out" {
+        "diminuendo"
+    } else {
+        "stop"
+    };
+    (wedge, niente, line_type)
+}
+
+fn write_dir_tail_xml(out: &mut String, offset_ticks: Option<i64>, staff_num: Option<u32>) {
+    if let Some(off) = offset_ticks.filter(|&o| o != 0) {
+        let _ = write!(out, "<offset>{off}</offset>");
+    }
+    if let Some(st) = staff_num {
+        let _ = write!(out, "<staff>{st}</staff>");
+    }
+    out.push_str("</direction>\n");
+}
+
 fn write_hairpin_direction_xml_offset(
     out: &mut String,
     hairpin: &str,
     staff_num: Option<u32>,
     offset_ticks: Option<i64>,
 ) {
-    let (wedge, niente) = match hairpin {
-        "cresc" => ("crescendo", false),
-        "cresc-niente" => ("crescendo", true),
-        "dim" => ("diminuendo", false),
-        "dim-niente" => ("diminuendo", true),
-        "stop-niente" => ("stop", true),
-        _ => ("stop", false),
-    };
+    let (wedge, niente, line_type) = parse_hairpin_spec(hairpin);
     let niente_attr = if niente { " niente=\"yes\"" } else { "" };
+    let ltype_attr = match line_type {
+        Some(lt) => format!(" line-type=\"{lt}\""),
+        None => String::new(),
+    };
     let _ = write!(
         out,
-        "      <direction placement=\"below\"><direction-type><wedge type=\"{wedge}\"{niente_attr}/></direction-type>"
+        "      <direction placement=\"below\"><direction-type><wedge type=\"{wedge}\"{niente_attr}{ltype_attr}/></direction-type>"
     );
-    if let Some(off) = offset_ticks {
-        if off != 0 {
-            let _ = write!(out, "<offset>{off}</offset>");
-        }
-    }
-    if let Some(st) = staff_num {
-        let _ = write!(out, "<staff>{st}</staff>");
-    }
-    out.push_str("</direction>\n");
+    write_dir_tail_xml(out, offset_ticks, staff_num);
 }
 
 /// Write `<direction>` carrying an `<octave-shift>` (`8va` = down, `8vb` = up, `stop`).
@@ -2908,34 +3162,40 @@ fn write_time_xml(
     time_symbol: Option<&str>,
     time_beats_expr: Option<&str>,
 ) {
-    match time_symbol {
-        Some("senza-misura") => {
-            out.push_str("        <time><senza-misura/></time>\n");
+    if time_symbol == Some("senza-misura") {
+        out.push_str("        <time><senza-misura/></time>\n");
+        return;
+    }
+    let time_attr = match time_symbol {
+        Some(sym @ ("common" | "cut" | "single-number" | "note" | "dotted-note")) => {
+            format!(" symbol=\"{sym}\"")
         }
-        Some("common") => {
-            let _ = writeln!(
-                out,
-                "        <time symbol=\"common\"><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>"
-            );
-        }
-        Some("cut") => {
-            let _ = writeln!(
-                out,
-                "        <time symbol=\"cut\"><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>"
-            );
-        }
-        _ => {
-            if let Some(expr) = time_beats_expr.filter(|s| !s.is_empty()) {
-                out.push_str("        <time><beats>");
-                write_escaped_xml(out, expr);
-                let _ = writeln!(out, "</beats><beat-type>{beat_type}</beat-type></time>");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "        <time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>"
-                );
+        Some("hidden") => " print-object=\"no\"".to_string(),
+        _ => String::new(),
+    };
+    if let Some(expr) = time_beats_expr.filter(|s| !s.is_empty()) {
+        if expr.contains('/') {
+            let _ = write!(out, "        <time{time_attr}>");
+            for grp in expr.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((num_s, den_s)) = grp.split_once('/') {
+                    out.push_str("<beats>");
+                    write_escaped_xml(out, num_s.trim());
+                    out.push_str("</beats><beat-type>");
+                    write_escaped_xml(out, den_s.trim());
+                    out.push_str("</beat-type>");
+                }
             }
+            out.push_str("</time>\n");
+        } else {
+            let _ = write!(out, "        <time{time_attr}><beats>");
+            write_escaped_xml(out, expr);
+            let _ = writeln!(out, "</beats><beat-type>{beat_type}</beat-type></time>");
         }
+    } else {
+        let _ = writeln!(
+            out,
+            "        <time{time_attr}><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>"
+        );
     }
 }
 
@@ -2962,11 +3222,16 @@ fn write_measure_style_xml(out: &mut String, mf: &FullMeasureExt, measure_repeat
             "        <measure-style><multiple-rest>{mr}</multiple-rest></measure-style>"
         );
     } else if let Some(mrep) = mf.measure_repeat {
-        let _ = writeln!(
-            out,
-            "        <measure-style><measure-repeat type=\"start\">{mrep}</measure-repeat></measure-style>"
-        );
-        *measure_repeat_open = true;
+        if mrep == 0 {
+            out.push_str("        <measure-style><measure-repeat type=\"stop\"/></measure-style>\n");
+            *measure_repeat_open = false;
+        } else {
+            let _ = writeln!(
+                out,
+                "        <measure-style><measure-repeat type=\"start\">{mrep}</measure-repeat></measure-style>"
+            );
+            *measure_repeat_open = true;
+        }
     }
     if let Some(sl) = mf.slash_style {
         if sl && mf.slash_use_stems {
@@ -3023,17 +3288,17 @@ fn write_midbar_attr_xml(out: &mut String, kind: &str, value: &str, staff_num: O
             }
         }
         "time" => {
-            if value == "common" {
+            if matches!(
+                value,
+                "common" | "cut" | "senza-misura" | "single-number" | "note" | "dotted-note" | "hidden"
+            ) {
+                let (b, bt) = if value == "cut" { (2, 2) } else { (4, 4) };
                 out.push_str("      <attributes>\n");
-                write_time_xml(out, 4, 4, Some("common"), None);
+                write_time_xml(out, b, bt, Some(value), None);
                 out.push_str("      </attributes>\n");
-            } else if value == "cut" {
+            } else if value.contains('/') {
                 out.push_str("      <attributes>\n");
-                write_time_xml(out, 2, 2, Some("cut"), None);
-                out.push_str("      </attributes>\n");
-            } else if value == "senza-misura" {
-                out.push_str("      <attributes>\n");
-                write_time_xml(out, 4, 4, Some("senza-misura"), None);
+                write_time_xml(out, 4, 4, None, Some(value));
                 out.push_str("      </attributes>\n");
             } else if let Some((b_str, t_str)) = value.split_once('-') {
                 if let Ok(t) = t_str.parse::<u32>() {
@@ -3422,26 +3687,17 @@ fn write_timed_event_xml(
         "hairpin-num" => {
             if let Some((num, kind)) = ev.value.split_once(':') {
                 if let Some(n) = num.trim().parse::<u32>().ok().filter(|&n| n >= 1) {
-                    let (wedge, niente) = match kind {
-                        "cresc" => ("crescendo", false),
-                        "cresc-niente" => ("crescendo", true),
-                        "dim" => ("diminuendo", false),
-                        "dim-niente" => ("diminuendo", true),
-                        "stop-niente" => ("stop", true),
-                        _ => ("stop", false),
-                    };
+                    let (wedge, niente, line_type) = parse_hairpin_spec(kind);
                     let niente_attr = if niente { " niente=\"yes\"" } else { "" };
+                    let ltype_attr = match line_type {
+                        Some(lt) => format!(" line-type=\"{lt}\""),
+                        None => String::new(),
+                    };
                     let _ = write!(
                         out,
-                        "      <direction placement=\"below\"><direction-type><wedge type=\"{wedge}\" number=\"{n}\"{niente_attr}/></direction-type>"
+                        "      <direction placement=\"below\"><direction-type><wedge type=\"{wedge}\" number=\"{n}\"{niente_attr}{ltype_attr}/></direction-type>"
                     );
-                    if let Some(off) = offset_ticks.filter(|&o| o != 0) {
-                        let _ = write!(out, "<offset>{off}</offset>");
-                    }
-                    if let Some(st) = staff_num {
-                        let _ = write!(out, "<staff>{st}</staff>");
-                    }
-                    out.push_str("</direction>\n");
+                    write_dir_tail_xml(out, offset_ticks, staff_num);
                 }
             }
         }
@@ -3622,29 +3878,283 @@ fn write_timed_event_xml(
             out.push_str("</direction>\n");
         }
         "reh" => {
-            out.push_str("      <direction placement=\"above\"><direction-type><rehearsal>");
-            write_escaped_xml(out, &ev.value);
+            let (enc_attr, text) = if let Some(t) = ev.value.strip_prefix("box:") {
+                (" enclosure=\"square\"", t)
+            } else if let Some(t) = ev.value.strip_prefix("circle:") {
+                (" enclosure=\"circle\"", t)
+            } else if let Some(t) = ev.value.strip_prefix("bracket:") {
+                (" enclosure=\"bracket\"", t)
+            } else {
+                ("", ev.value.as_str())
+            };
+            let _ = write!(
+                out,
+                "      <direction placement=\"above\"><direction-type><rehearsal{enc_attr}>"
+            );
+            write_escaped_xml(out, text);
             out.push_str("</rehearsal></direction-type>");
+            write_dir_tail_xml(out, offset_ticks, staff_num);
+        }
+        "bar-mid" => {
+            let bstyle = match ev.value.as_str() {
+                "single" => "regular",
+                "double" => "light-light",
+                other => other,
+            };
+            out.push_str("      <barline location=\"middle\"><bar-style>");
+            write_escaped_xml(out, bstyle);
+            out.push_str("</bar-style></barline>\n");
+        }
+        "harp-pedal" => {
+            const STEPS: [char; 7] = ['D', 'C', 'B', 'E', 'F', 'G', 'A'];
+            out.push_str("      <direction placement=\"below\"><direction-type><harp-pedals>");
+            for (idx, step) in STEPS.iter().enumerate() {
+                let alter = match ev.value.as_bytes().get(idx).copied() {
+                    Some(b'b' | b'B') => -1,
+                    Some(b'#') => 1,
+                    _ => 0,
+                };
+                let _ = write!(
+                    out,
+                    "<pedal-tuning><pedal-step>{step}</pedal-step><pedal-alter>{alter}</pedal-alter></pedal-tuning>"
+                );
+            }
+            out.push_str("</harp-pedals></direction-type>");
+            write_dir_tail_xml(out, offset_ticks, staff_num);
+        }
+        "fret-grid" => {
+            let toks: Vec<&str> = ev.value.split_whitespace().collect();
+            let n_strings = toks
+                .iter()
+                .filter(|&&t| matches!(t, "fg-mute" | "fg-open" | "fg-dot"))
+                .count()
+                .clamp(1, 12);
+            let mut first_fret: Option<u32> = None;
+            let mut notes: Vec<(usize, u32, bool, bool)> = Vec::new();
+            let mut cur_str = n_strings;
+            let mut barre_start = false;
+            let mut ti = 0;
+            while ti < toks.len() {
+                match toks[ti] {
+                    "fg-first" => {
+                        if let Some(ff) = toks.get(ti + 1).and_then(|s| s.parse::<u32>().ok()) {
+                            first_fret = Some(ff);
+                            ti += 2;
+                            continue;
+                        }
+                    }
+                    "fg-barre-open" => barre_start = true,
+                    "fg-barre-close" => {
+                        if let Some(last) = notes.last_mut() {
+                            last.3 = true;
+                        }
+                    }
+                    "fg-mute" => cur_str = cur_str.saturating_sub(1),
+                    "fg-open" => {
+                        if cur_str >= 1 {
+                            notes.push((cur_str, 0, barre_start, false));
+                            cur_str -= 1;
+                        }
+                        barre_start = false;
+                    }
+                    "fg-dot" => {
+                        let fret = toks
+                            .get(ti + 1)
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(1);
+                        if cur_str >= 1 {
+                            notes.push((cur_str, fret, barre_start, false));
+                            cur_str -= 1;
+                        }
+                        barre_start = false;
+                        if toks.get(ti + 1).and_then(|s| s.parse::<u32>().ok()).is_some() {
+                            ti += 2;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                ti += 1;
+            }
+            out.push_str("      <harmony><root><root-step text=\"\">C</root-step></root><kind text=\"\">none</kind><frame>");
+            let _ = write!(out, "<frame-strings>{n_strings}</frame-strings><frame-frets>4</frame-frets>");
+            if let Some(ff) = first_fret {
+                let _ = write!(out, "<first-fret>{ff}</first-fret>");
+            }
+            for (st, fr, b_start, b_stop) in notes {
+                let _ = write!(out, "<frame-note><string>{st}</string><fret>{fr}</fret>");
+                if b_start {
+                    out.push_str("<barre type=\"start\"/>");
+                }
+                if b_stop {
+                    out.push_str("<barre type=\"stop\"/>");
+                }
+                out.push_str("</frame-note>");
+            }
+            out.push_str("</frame>");
             if let Some(off) = offset_ticks.filter(|&o| o != 0) {
                 let _ = write!(out, "<offset>{off}</offset>");
             }
             if let Some(st) = staff_num {
                 let _ = write!(out, "<staff>{st}</staff>");
             }
-            out.push_str("</direction>\n");
+            out.push_str("</harmony>\n");
+        }
+        "tempo-eq" => {
+            let toks: Vec<&str> = ev.value.split_whitespace().collect();
+            #[derive(Clone)]
+            enum EqItem<'a> {
+                Note { typ: &'a str, dots: usize, tup_start: bool, tup_stop: bool },
+                Rel(&'static str),
+            }
+            let mut items: Vec<EqItem<'_>> = Vec::new();
+            let mut pending_tup_start = false;
+            for tok in toks {
+                match tok {
+                    "tup-open" => pending_tup_start = true,
+                    "tup-close" => {
+                        if let Some(EqItem::Note { tup_stop, .. }) = items.last_mut() {
+                            *tup_stop = true;
+                        }
+                    }
+                    "eq-equals" => items.push(EqItem::Rel("equals")),
+                    "eq-approx" => items.push(EqItem::Rel("approximately")),
+                    "dot" => {
+                        if let Some(EqItem::Note { dots, .. }) = items.last_mut() {
+                            *dots += 1;
+                        }
+                    }
+                    other => {
+                        items.push(EqItem::Note {
+                            typ: other,
+                            dots: 0,
+                            tup_start: std::mem::take(&mut pending_tup_start),
+                            tup_stop: false,
+                        });
+                    }
+                }
+            }
+            out.push_str("      <direction placement=\"above\"><direction-type><metronome>");
+            for item in items {
+                match item {
+                    EqItem::Rel(rel) => {
+                        let _ = write!(out, "<metronome-relation>{rel}</metronome-relation>");
+                    }
+                    EqItem::Note { typ, dots, tup_start, tup_stop } => {
+                        out.push_str("<metronome-note><metronome-type>");
+                        write_escaped_xml(out, typ);
+                        out.push_str("</metronome-type>");
+                        for _ in 0..dots {
+                            out.push_str("<metronome-dot/>");
+                        }
+                        if tup_start {
+                            out.push_str("<metronome-tuplet type=\"start\"/>");
+                        }
+                        if tup_stop {
+                            out.push_str("<metronome-tuplet type=\"stop\"/>");
+                        }
+                        out.push_str("</metronome-note>");
+                    }
+                }
+            }
+            out.push_str("</metronome></direction-type>");
+            write_dir_tail_xml(out, offset_ticks, staff_num);
+        }
+        "tempo-feel" => {
+            let txt = match ev.value.as_str() {
+                "feel-swing" => "Swing",
+                "feel-straight" => "Straight",
+                "feel-double-time" => "Double time",
+                "feel-half-time" => "Half time",
+                other => other,
+            };
+            out.push_str("      <direction placement=\"above\"><direction-type><words>");
+            write_escaped_xml(out, txt);
+            out.push_str("</words></direction-type>");
+            write_dir_tail_xml(out, offset_ticks, staff_num);
+        }
+        "pvoice" => {
+            out.push_str("      <direction placement=\"above\"><direction-type>");
+            match ev.value.as_str() {
+                "H" => out.push_str("<principal-voice type=\"start\" symbol=\"Hauptstimme\"/>"),
+                "N" => out.push_str("<principal-voice type=\"start\" symbol=\"Nebenstimme\"/>"),
+                "plain" => out.push_str("<principal-voice type=\"start\" symbol=\"plain\"/>"),
+                _ => out.push_str("<principal-voice type=\"stop\" symbol=\"none\"/>"),
+            }
+            out.push_str("</direction-type>");
+            write_dir_tail_xml(out, offset_ticks, staff_num);
+        }
+        "bracket" => {
+            let (btype, lend) = match ev.value.as_str() {
+                "open-up" => ("start", "up"),
+                "open-down" => ("start", "down"),
+                "close-up" => ("stop", "up"),
+                _ => ("stop", "down"),
+            };
+            let _ = write!(
+                out,
+                "      <direction placement=\"above\"><direction-type><bracket type=\"{btype}\" line-end=\"{lend}\"/></direction-type>"
+            );
+            write_dir_tail_xml(out, offset_ticks, staff_num);
+        }
+        "staff-div" => match ev.value.as_str() {
+            "up" => out.push_str("      <attributes><staff-divide type=\"up\"/></attributes>\n"),
+            "down" => out.push_str("      <attributes><staff-divide type=\"down\"/></attributes>\n"),
+            "updown" => {
+                out.push_str("      <attributes><staff-divide type=\"up-down\"/></attributes>\n")
+            }
+            other => {
+                out.push_str("      <direction><direction-type><other-direction print-object=\"no\">staff-div-");
+                write_escaped_xml(out, other);
+                out.push_str("</other-direction></direction-type>");
+                write_dir_tail_xml(out, offset_ticks, staff_num);
+            }
+        },
+        "key-cancel" => {
+            out.push_str("      <attributes><key><cancel>0</cancel><fifths>0</fifths></key></attributes>\n");
+        }
+        "key-custom" => {
+            out.push_str("      <attributes><key>");
+            for pair in ev.value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((step, alt)) = pair.split_once(':') {
+                    out.push_str("<key-step>");
+                    write_escaped_xml(out, step.trim());
+                    out.push_str("</key-step><key-alter>");
+                    write_escaped_xml(out, alt.trim());
+                    out.push_str("</key-alter>");
+                }
+            }
+            out.push_str("</key></attributes>\n");
+        }
+        "key-attr" => match ev.value.as_str() {
+            "atonal" => out.push_str("      <attributes><key><mode>none</mode></key></attributes>\n"),
+            "hidden" => {
+                out.push_str("      <attributes><key print-object=\"no\"><fifths>0</fifths></key></attributes>\n")
+            }
+            _ => {}
+        },
+        "numeral" => {
+            out.push_str("      <direction placement=\"below\"><direction-type><words>");
+            write_escaped_xml(out, &ev.value);
+            out.push_str("</words></direction-type>");
+            write_dir_tail_xml(out, offset_ticks, staff_num);
+        }
+        "caut" | "clef-mod" | "time-attr" | "time-rel" | "ossia" | "rep-count" | "kicks"
+        | "cadenza" | "textline" | "tempo-span" | "fb-ext" | "palm-mute" | "let-ring"
+        | "custos" | "mensur" | "bar-fermata" | "slash-except-voice" | "brep-except-voice" => {
+            out.push_str("      <direction><direction-type><other-direction print-object=\"no\">");
+            write_escaped_xml(out, &ev.kind);
+            out.push(':');
+            write_escaped_xml(out, &ev.value);
+            out.push_str("</other-direction></direction-type>");
+            write_dir_tail_xml(out, offset_ticks, staff_num);
         }
         "fb" => {
             write_figured_bass_xml(out, &ev.value, staff_num);
         }
         "inst-change" => {
             out.push_str("      <direction placement=\"above\"><direction-type><other-direction print-object=\"no\">inst-change</other-direction></direction-type>");
-            if let Some(off) = offset_ticks.filter(|&o| o != 0) {
-                let _ = write!(out, "<offset>{off}</offset>");
-            }
-            if let Some(st) = staff_num {
-                let _ = write!(out, "<staff>{st}</staff>");
-            }
-            out.push_str("</direction>\n");
+            write_dir_tail_xml(out, offset_ticks, staff_num);
         }
         "clef" | "key" | "time" | "transpose" => {
             write_midbar_attr_xml(out, &ev.kind, &ev.value, staff_num);
@@ -3664,6 +4174,9 @@ fn dedup_timed_events<'a>(timed: &mut Vec<(i64, &'a TimedEvent)>) {
             "dir" => Some("dir"),
             "reh" => Some("reh"),
             "harm" | "harmony" => Some("harm"),
+            "fret-grid" => Some("fret-grid"),
+            "harp-pedal" => Some("harp-pedal"),
+            "tempo-eq" => Some("tempo-eq"),
             "fb" => Some("fb"),
             "dynamic" => Some("dynamic"),
             _ => None,
@@ -3741,9 +4254,16 @@ fn push_voice_with_timed_events(
                         | "pedal"
                         | "harm"
                         | "harmony"
+                        | "fret-grid"
+                        | "harp-pedal"
                         | "tempo"
+                        | "tempo-eq"
+                        | "tempo-feel"
+                        | "pvoice"
+                        | "bracket"
                         | "dir"
                         | "reh"
+                        | "numeral"
                         | "fb"
                 )
             {
@@ -7618,6 +8138,55 @@ fn read_beats_value(xml: &str, start: usize) -> Option<(i64, usize)> {
     Some((v, e + close.len()))
 }
 
+fn read_time_pairs(xml: &str) -> Option<Vec<(i64, i64)>> {
+    let tb_start = find_open_tag(xml, "time")?;
+    let tb_end = xml[tb_start..].find("</time>").map(|e| tb_start + e)?;
+    let tb = &xml[tb_start..tb_end];
+    // Ignore <interchangeable>...</interchangeable> alternate meters when computing measure capacity.
+    let active_tb = if let Some(ic_start) = find_open_tag(tb, "interchangeable") {
+        if let Some(ic_end) = tb[ic_start..].find("</interchangeable>") {
+            format!("{}{}", &tb[..ic_start], &tb[ic_start + ic_end + "</interchangeable>".len()..])
+        } else {
+            tb[..ic_start].to_string()
+        }
+    } else {
+        tb.to_string()
+    };
+    let mut beats_list = Vec::new();
+    let mut pos = 0;
+    while let Some((b, next)) = read_beats_value(&active_tb, pos) {
+        beats_list.push(b);
+        pos = next;
+    }
+    let mut btype_list = Vec::new();
+    let mut pos = 0;
+    while let Some((bt, next)) = read_tag_value(&active_tb, pos, "beat-type") {
+        btype_list.push(bt);
+        pos = next;
+    }
+    if beats_list.is_empty() || btype_list.is_empty() {
+        return None;
+    }
+    let pairs: Vec<(i64, i64)> = beats_list
+        .into_iter()
+        .zip(btype_list)
+        .collect();
+    Some(pairs)
+}
+
+fn expected_ticks_for_time_pairs(pairs: &[(i64, i64)], divisions: i64) -> i128 {
+    let mut acc = MscxFrac::ZERO;
+    for &(b, bt) in pairs {
+        if b > 0 && bt > 0 {
+            acc = acc.add(MscxFrac::new(b as i128 * 4, bt as i128));
+        }
+    }
+    if acc.is_zero() {
+        return divisions as i128 * 4;
+    }
+    (acc.num.saturating_mul(divisions as i128) / acc.den.max(1)).max(1)
+}
+
 /// Return the largest UTF-8 char boundary in `s` at or before `idx`.
 fn floor_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
@@ -7706,11 +8275,8 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
         ));
         return out;
     }
-    let mut beats = read_beats_value(xml, 0).map(|(v, _)| v).unwrap_or(4);
-    let mut beat_type = read_tag_value(xml, 0, "beat-type")
-        .map(|(v, _)| v)
-        .unwrap_or(4);
-    if beats <= 0 || beat_type <= 0 {
+    let mut time_pairs = read_time_pairs(xml).unwrap_or_else(|| vec![(4, 4)]);
+    if time_pairs.iter().any(|&(b, bt)| b <= 0 || bt <= 0) {
         out.push(error(
             "xml-time",
             "time beats/beat-type must be positive".to_string(),
@@ -7718,9 +8284,8 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
         return out;
     }
     let init_divisions = divisions;
-    let init_beats = beats;
-    let init_beat_type = beat_type;
-    let mut expected = beats.saturating_mul(divisions).saturating_mul(4) / beat_type;
+    let init_time_pairs = time_pairs.clone();
+    let mut expected = expected_ticks_for_time_pairs(&time_pairs, divisions);
     let mut senza_misura = false;
     let mut pos = 0;
     let mut mnum = 0;
@@ -7730,9 +8295,8 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
         let mstart = pos + mp;
         if xml[pos..mstart].contains("<part ") {
             divisions = init_divisions;
-            beats = init_beats;
-            beat_type = init_beat_type;
-            expected = beats.saturating_mul(divisions).saturating_mul(4) / beat_type;
+            time_pairs = init_time_pairs.clone();
+            expected = expected_ticks_for_time_pairs(&time_pairs, divisions);
             senza_misura = false;
         }
         let mend = match xml[mstart..].find("</measure>") {
@@ -7752,7 +8316,7 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
         if let Some((md, _)) = read_tag_value(body, 0, "divisions") {
             if md > 0 {
                 divisions = md;
-                expected = beats.saturating_mul(divisions).saturating_mul(4) / beat_type;
+                expected = expected_ticks_for_time_pairs(&time_pairs, divisions);
             } else {
                 out.push(error(
                     "xml-divisions",
@@ -7762,18 +8326,14 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
         }
         if body.contains("<senza-misura") {
             senza_misura = true;
-        } else if let (Some((mb, _)), Some((mbt, _))) = (
-            read_beats_value(body, 0),
-            read_tag_value(body, 0, "beat-type"),
-        ) {
-            if mb > 0 && mbt > 0 {
-                beats = mb;
-                beat_type = mbt;
-                expected = beats.saturating_mul(divisions).saturating_mul(4) / beat_type;
+        } else if let Some(pairs) = read_time_pairs(body) {
+            if pairs.iter().all(|&(b, bt)| b > 0 && bt > 0) {
+                time_pairs = pairs;
+                expected = expected_ticks_for_time_pairs(&time_pairs, divisions);
                 senza_misura = false;
             }
         }
-        let mut t = 0i64;
+        let mut t = 0i128;
         let mut k = 0;
         let mut ctx = 0u8; // 0 none, 1 note, 2 backup, 3 forward, 4 attributes(skip)
         let mut chord_tone = false;
@@ -7814,7 +8374,7 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
                 if let Some((md, next)) = read_tag_value(body, k, "divisions") {
                     if md > 0 {
                         divisions = md;
-                        expected = beats.saturating_mul(divisions).saturating_mul(4) / beat_type;
+                        expected = expected_ticks_for_time_pairs(&time_pairs, divisions);
                     }
                     k = next;
                 } else {
@@ -7831,11 +8391,11 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
                                 format!("measure {mnum}: non-positive duration {v}"),
                             ));
                         } else if ctx == 2 {
-                            t = t.saturating_sub(v);
+                            t = t.saturating_sub(v as i128);
                         } else if ctx == 1 && chord_tone {
                             // Chord tone: shares onset, no time advance.
                         } else {
-                            t = t.saturating_add(v);
+                            t = t.saturating_add(v as i128);
                         }
                         k = next;
                     }

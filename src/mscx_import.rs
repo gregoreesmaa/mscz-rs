@@ -131,6 +131,7 @@ fn parse_mscx_clef(ct: &str) -> (char, u32, Option<i32>) {
 
 fn duration_type_beats(dtype: &str) -> Option<f64> {
     match dtype.trim() {
+        "maxima" => Some(32.0),
         "long" => Some(16.0),
         "breve" => Some(8.0),
         "whole" => Some(4.0),
@@ -401,32 +402,45 @@ fn strip_inline_tags(s: &str) -> String {
     unescape_xml(out.trim())
 }
 
-/// Map a MuseScore `<Articulation><subtype>` string to a canonical `bekern+`
-/// articulation name.
-fn parse_mscx_articulation(sub: &str) -> Option<&'static str> {
+/// Map a MuseScore `<Articulation><subtype>` string to canonical `bekern+`
+/// articulation name(s), decomposing combined MS4 articulation subtypes
+/// into their constituent marks instead of dropping the second mark.
+fn parse_mscx_articulations(sub: &str) -> &'static [&'static str] {
     let s = sub.trim();
-    if s.contains("Staccatissimo") {
-        Some("art-staccatissimo")
+    if s.contains("AccentStaccato") {
+        &["accent", "stacc"]
+    } else if s.contains("MarcatoStaccato") {
+        &["marcato", "stacc"]
+    } else if s.contains("MarcatoTenuto") {
+        &["marcato", "tenuto"]
+    } else if s.contains("TenutoAccent") {
+        &["tenuto", "accent"]
+    } else if s.contains("TenutoStaccato") {
+        &["art-detached-legato"]
+    } else if s.contains("StaccatissimoWedge") {
+        &["art-spiccato"]
+    } else if s.contains("Staccatissimo") {
+        &["art-staccatissimo"]
     } else if s.contains("Staccato") {
-        Some("stacc")
+        &["stacc"]
     } else if s.contains("SoftAccent") {
-        Some("art-soft-accent")
+        &["art-soft-accent"]
     } else if s.contains("Marcato") {
-        Some("marcato")
+        &["marcato"]
     } else if s.contains("Accent") {
-        Some("accent")
+        &["accent"]
     } else if s.contains("Tenuto") {
-        Some("tenuto")
+        &["tenuto"]
     } else if s.contains("UpBow") {
-        Some("art-up-bow")
+        &["art-up-bow"]
     } else if s.contains("DownBow") {
-        Some("art-down-bow")
+        &["art-down-bow"]
     } else if s.contains("Mordent") {
-        Some("art-mordent")
+        &["art-mordent"]
     } else if s.contains("Turn") {
-        Some("art-turn")
+        &["art-turn"]
     } else {
-        None
+        &[]
     }
 }
 
@@ -1094,7 +1108,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                     }
                                 } else if cc.name == "Articulation" {
                                     if let Some(sub) = child_text(cc.inner, "subtype") {
-                                        if let Some(a) = parse_mscx_articulation(&sub) {
+                                        for &a in parse_mscx_articulations(&sub) {
                                             if !arts.iter().any(|x| x == a) {
                                                 arts.push(a.to_string());
                                             }

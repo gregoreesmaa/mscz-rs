@@ -23,6 +23,7 @@ use crate::{
 
 fn written_dur(token: &str) -> Option<f64> {
     match token {
+        "maxima" => Some(32.0),
         "longa" => Some(16.0),
         "breve" => Some(8.0),
         "whole" => Some(4.0),
@@ -50,9 +51,24 @@ fn is_tab_tuning_token(t: &str) -> bool {
     )
 }
 
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+fn lcm_u32(a: u32, b: u32) -> u32 {
+    let a = a.max(1);
+    let b = b.max(1);
+    (a / gcd_u32(a, b)).saturating_mul(b).max(1)
+}
+
 /// Parse `time-common`, `time-cut`, `time-senza-misura`, or compositional
-/// `time-open <num> [time-plus <num>]* time-slash <den> time-close` starting at `i`.
-/// Returns `(TimeSig, time_symbol, time_beats_expr, next_i)`.
+/// `time-open <num> [time-plus <num>]* time-slash <den> [time-plus <num> ... time-slash <den>]* time-close`
+/// starting at `i`. Returns `(TimeSig, time_symbol, time_beats_expr, next_i)`.
 fn parse_time_v4_at(
     toks: &[&str],
     i: usize,
@@ -87,44 +103,112 @@ fn parse_time_v4_at(
         )),
         "time-open" => {
             let mut j = i + 1;
-            let mut num_terms: Vec<u32> = Vec::new();
-            let mut den: Option<u32> = None;
-            let mut seen_slash = false;
+            let mut groups: Vec<(Vec<u32>, Option<u32>)> = vec![(Vec::new(), None)];
+            let mut in_den = false;
             while let Some(&tk) = toks.get(j) {
                 j += 1;
                 if tk == "time-close" {
                     break;
                 } else if tk == "time-plus" {
-                    continue;
+                    if in_den {
+                        groups.push((Vec::new(), None));
+                        in_den = false;
+                    }
                 } else if tk == "time-slash" {
-                    seen_slash = true;
+                    in_den = true;
                 } else if let Ok(v) = tk.parse::<u32>() {
                     if v > 0 {
-                        if seen_slash {
-                            den = Some(v);
-                        } else {
-                            num_terms.push(v);
+                        if in_den {
+                            if let Some(last) = groups.last_mut() {
+                                last.1 = Some(v);
+                            }
+                        } else if let Some(last) = groups.last_mut() {
+                            last.0.push(v);
                         }
                     }
                 }
             }
-            let total_beats: u32 = num_terms.iter().copied().sum::<u32>().max(1);
-            let beat_type = den.unwrap_or(4).max(1);
-            let expr = if num_terms.len() > 1 {
+            groups.retain(|(nums, _)| !nums.is_empty());
+            if groups.is_empty() {
+                return Some((
+                    TimeSig {
+                        beats: 4,
+                        beat_type: 4,
+                    },
+                    None,
+                    None,
+                    j,
+                ));
+            }
+            if groups.len() == 1 {
+                let (nums, den_opt) = &groups[0];
+                let total_beats: u32 = nums.iter().copied().sum::<u32>().max(1);
+                let beat_type = den_opt.unwrap_or(4).max(1);
+                let expr = if nums.len() > 1 {
+                    Some(
+                        nums.iter()
+                            .map(|n| n.to_string())
+                            .collect::<Vec<_>>()
+                            .join("+"),
+                    )
+                } else {
+                    None
+                };
+                return Some((
+                    TimeSig {
+                        beats: total_beats,
+                        beat_type,
+                    },
+                    None,
+                    expr,
+                    j,
+                ));
+            }
+            let default_den = groups.iter().rev().find_map(|(_, d)| *d).unwrap_or(4).max(1);
+            let mut lcm_den = 1u32;
+            for &(_, d) in &groups {
+                lcm_den = lcm_u32(lcm_den, d.unwrap_or(default_den));
+            }
+            let total_beats: u32 = groups
+                .iter()
+                .map(|(nums, d)| {
+                    let sum_n: u32 = nums.iter().copied().sum();
+                    sum_n.saturating_mul(lcm_den / d.unwrap_or(default_den).max(1))
+                })
+                .sum::<u32>()
+                .max(1);
+            let first_den = groups[0].1.unwrap_or(default_den);
+            let all_same_den = groups
+                .iter()
+                .all(|(_, d)| d.unwrap_or(default_den) == first_den);
+            let expr = if all_same_den {
                 Some(
-                    num_terms
+                    groups
                         .iter()
-                        .map(|n| n.to_string())
+                        .flat_map(|(nums, _)| nums.iter().map(ToString::to_string))
                         .collect::<Vec<_>>()
                         .join("+"),
                 )
             } else {
-                None
+                Some(
+                    groups
+                        .iter()
+                        .map(|(nums, d)| {
+                            let ns = nums
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("+");
+                            format!("{ns}/{}", d.unwrap_or(default_den).max(1))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("+"),
+                )
             };
             Some((
                 TimeSig {
                     beats: total_beats,
-                    beat_type,
+                    beat_type: lcm_den,
                 },
                 None,
                 expr,
@@ -182,6 +266,17 @@ impl NoteMods {
                 m.explicit_natural |= b.explicit_natural;
                 m.acc_cautionary |= b.acc_cautionary;
                 m.acc_parentheses |= b.acc_parentheses;
+                m.acc_bracket |= b.acc_bracket;
+                if m.acc_compound.is_none() {
+                    m.acc_compound = b.acc_compound.clone();
+                }
+                m.notehead_paren |= b.notehead_paren;
+                if m.notehead_filled.is_none() {
+                    m.notehead_filled = b.notehead_filled;
+                }
+                if m.rest_display.is_none() {
+                    m.rest_display = b.rest_display;
+                }
                 if m.stem.is_none() {
                     m.stem = b.stem.clone();
                 }
@@ -454,6 +549,57 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
             *i += 1;
             true
         }
+        Some("tup-norm") => {
+            *i += 1;
+            let tok = if let Some(&d) = toks.get(*i).filter(|d| written_dur(d).is_some()) {
+                *i += 1;
+                format!("tup-norm-{d}")
+            } else {
+                "tup-norm".to_string()
+            };
+            if !mods.articulations.iter().any(|a| a == &tok) {
+                mods.articulations.push(tok);
+            }
+            true
+        }
+        Some(s)
+            if s.strip_prefix("tup-norm-")
+                .is_some_and(|d| written_dur(d).is_some()) =>
+        {
+            if !mods.articulations.iter().any(|a| a == s) {
+                mods.articulations.push(s.to_string());
+            }
+            *i += 1;
+            true
+        }
+        Some("capo") => {
+            *i += 1;
+            let tok = if let Some(n) = toks
+                .get(*i)
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| (1..=24).contains(&n))
+            {
+                *i += 1;
+                format!("capo-{n}")
+            } else {
+                "capo".to_string()
+            };
+            if !mods.articulations.iter().any(|a| a == &tok) {
+                mods.articulations.push(tok);
+            }
+            true
+        }
+        Some(s)
+            if s.strip_prefix("capo-")
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| (1..=24).contains(&n)) =>
+        {
+            if !mods.articulations.iter().any(|a| a == s) {
+                mods.articulations.push(s.to_string());
+            }
+            *i += 1;
+            true
+        }
         Some(s)
             if matches!(
                 s,
@@ -464,6 +610,8 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "fermata-inv"
                     | "fermata-angled"
                     | "fermata-square"
+                    | "fermata-angled-inv"
+                    | "fermata-square-inv"
                     | "art-arpeggiate"
                     | "art-trill"
                     | "art-tremolo"
@@ -479,6 +627,7 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "art-plop"
                     | "art-doit"
                     | "art-falloff"
+                    | "art-espressivo"
                     | "marcato"
                     | "mordent-up"
                     | "mordent-lo"
@@ -488,6 +637,18 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "orn-turn-delayed"
                     | "orn-turn-delayed-inv"
                     | "orn-schleifer"
+                    | "orn-acc-up-#"
+                    | "orn-acc-up-b"
+                    | "orn-acc-up-0"
+                    | "orn-acc-up-##"
+                    | "orn-acc-up-bb"
+                    | "orn-acc-lo-#"
+                    | "orn-acc-lo-b"
+                    | "orn-acc-lo-0"
+                    | "orn-acc-lo-##"
+                    | "orn-acc-lo-bb"
+                    | "acc-ficta"
+                    | "acc-edit"
                     | "jazz-flip"
                     | "jazz-smear"
                     | "jazz-bend"
@@ -497,11 +658,19 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "tremolo-4"
                     | "tremolo-unmeasured"
                     | "tremolo-2n"
+                    | "tremolo-2n-1"
+                    | "tremolo-2n-2"
+                    | "tremolo-2n-3"
+                    | "tremolo-2n-4"
+                    | "tremolo-2n-unmeasured"
+                    | "tremolo-buzz"
                     | "arp-up"
                     | "arp-down"
                     | "arp-non"
                     | "arp-non-top"
                     | "arp-non-bot"
+                    | "arp-xstaff"
+                    | "xstaff-stem-span"
                     | "trill-line-open"
                     | "trill-line-close"
                     | "gliss-open"
@@ -510,7 +679,28 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "slide-close"
                     | "tie-lv"
                     | "tie-dashed"
+                    | "tie-dotted"
+                    | "tie-repeat"
+                    | "tie-in"
+                    | "tie-out"
                     | "slur-dashed"
+                    | "slur-dotted"
+                    | "slur-in"
+                    | "slur-out"
+                    | "beam-break-1"
+                    | "beam-break-2"
+                    | "beam-feather-accel"
+                    | "beam-feather-rit"
+                    | "beam-span-open"
+                    | "beam-span-close"
+                    | "tup-span-open"
+                    | "tup-span-close"
+                    | "tup-bracket-no"
+                    | "tup-curved"
+                    | "tup-show-both"
+                    | "tup-show-none"
+                    | "grace-after"
+                    | "grace-after-slash"
                     | "breath"
                     | "breath-tick"
                     | "caesura"
@@ -520,7 +710,12 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "fing-3"
                     | "fing-4"
                     | "fing-5"
+                    | "fing-sub"
+                    | "fing-alt"
                     | "harmonics"
+                    | "harm-natural"
+                    | "harm-artificial"
+                    | "harm-touching"
                     | "tech-stopped"
                     | "tech-open"
                     | "tech-half-muted"
@@ -531,6 +726,9 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "tech-toe"
                     | "tech-double-tongue"
                     | "tech-triple-tongue"
+                    | "tech-harmon-closed"
+                    | "tech-harmon-open"
+                    | "tech-harmon-half"
                     | "strum-down"
                     | "strum-up"
                     | "pluck-p"
@@ -541,6 +739,48 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "ho-close"
                     | "po-open"
                     | "po-close"
+                    | "bend-pre"
+                    | "bend-release"
+                    | "bend-hold"
+                    | "bend-qtr"
+                    | "bend-half"
+                    | "bend-full"
+                    | "bend-1.5"
+                    | "bend-2"
+                    | "fret-x"
+                    | "barre-open"
+                    | "barre-close"
+                    | "pstr-1"
+                    | "pstr-2"
+                    | "pstr-3"
+                    | "pstr-4"
+                    | "pstr-5"
+                    | "pstr-6"
+                    | "stem-sprech"
+                    | "stick-R"
+                    | "stick-L"
+                    | "stick-r"
+                    | "stick-l"
+                    | "stick-B"
+                    | "stick-K"
+                    | "perc-rimshot"
+                    | "perc-choke"
+                    | "perc-flam"
+                    | "perc-drag"
+                    | "perc-bell"
+                    | "cluster-sq"
+                    | "cluster-rd"
+                    | "cluster-open"
+                    | "cluster-close"
+                    | "palm-mute-open"
+                    | "palm-mute-close"
+                    | "let-ring-open"
+                    | "let-ring-close"
+                    | "custos"
+                    | "lig-open"
+                    | "lig-close"
+                    | "colored-start"
+                    | "colored-stop"
             ) =>
         {
             if !mods.articulations.iter().any(|a| a == s) {
@@ -604,7 +844,7 @@ fn attr_for(attrs: &mut Vec<MeasureAttr>, measure_1based: u32) -> &mut MeasureAt
 
 /// Parse a `clef-<sign>-<line>` or `clef-<sign>-<line>-8vb|8va` token.
 fn parse_clef_token(t: &str) -> Result<(char, u32, Option<i32>), String> {
-    if t == "clef-none" {
+    if t == "clef-none" || t == "clef-hidden" {
         return Ok(('N', 0, None));
     }
     let body = t
@@ -772,6 +1012,67 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
             }
             continue;
         }
+        if matches!(
+            tok,
+            "<fret-grid>" | "<tempo-eq>" | "key-custom-open" | "volta-open" | "time-open"
+        ) {
+            let closer = match tok {
+                "<fret-grid>" => "</fret-grid>",
+                "<tempo-eq>" => "</tempo-eq>",
+                "key-custom-open" => "key-custom-close",
+                "volta-open" => "volta-close",
+                _ => "time-close",
+            };
+            j += 1;
+            while let Some(&tk) = toks.get(j) {
+                j += 1;
+                if tk == closer {
+                    break;
+                }
+            }
+            continue;
+        }
+        if tok == "<caut>" || tok == "<bar-mid>" {
+            j += 1;
+            if let Some(&nt) = toks.get(j) {
+                if nt == "time-open" || nt == "key-custom-open" {
+                    let closer = if nt == "time-open" {
+                        "time-close"
+                    } else {
+                        "key-custom-close"
+                    };
+                    j += 1;
+                    while let Some(&tk) = toks.get(j) {
+                        j += 1;
+                        if tk == closer {
+                            break;
+                        }
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        if matches!(
+            tok,
+            "rep-count" | "slash-except-voice" | "brep-except-voice" | "capo" | "tup-norm"
+        ) {
+            j += 1;
+            if toks.get(j).is_some_and(|s| {
+                s.parse::<u32>().is_ok() || written_dur(s).is_some()
+            }) {
+                j += 1;
+            }
+            continue;
+        }
+        if tok == "<harp-pedal>" {
+            j += 1;
+            while toks.get(j).is_some_and(|s| s.starts_with("harp-")) {
+                j += 1;
+            }
+            continue;
+        }
         if tok.starts_with("clef-")
             || tok.starts_with("key")
             || tok.starts_with("time-")
@@ -784,6 +1085,16 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
             || tok.starts_with("brep-")
             || tok.starts_with("volta-")
             || tok.starts_with("nav-")
+            || tok.starts_with("staff-div-")
+            || tok.starts_with("bracket-")
+            || tok.starts_with("pvoice-")
+            || tok.starts_with("reh-")
+            || tok.starts_with("feel-")
+            || tok.starts_with("mensur-")
+            || tok.starts_with("palm-mute-")
+            || tok.starts_with("let-ring-")
+            || tok.starts_with("fb-ext-")
+            || tok.starts_with("tempo-span-")
             || is_tab_tuning_token(tok)
             || matches!(
                 tok,
@@ -801,6 +1112,18 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
                     | "<multirest>"
                     | "<inst-change>"
                     | "<staff-hidden>"
+                    | "<staff-ossia>"
+                    | "<ossia-start>"
+                    | "<ossia-stop>"
+                    | "<staff-split>"
+                    | "<staff-merge>"
+                    | "<kicks-open>"
+                    | "<kicks-close>"
+                    | "<cadenza-start>"
+                    | "<cadenza-stop>"
+                    | "<textline-open>"
+                    | "<textline-close>"
+                    | "custos"
                     | "<slash-start>"
                     | "<slash-rhythm-start>"
                     | "<slash-stop>"
@@ -840,6 +1163,7 @@ fn barline_right_of(t: &str) -> Option<&'static str> {
         "bar-heavy" => Some("heavy"),
         "bar-heavy-light" => Some("heavy-light"),
         "bar-heavy-heavy" => Some("heavy-heavy"),
+        "bar-mensurstrich" => Some("mensurstrich"),
         _ => None,
     }
 }
@@ -2467,8 +2791,15 @@ fn decode_inner(
         }
         if t == "<group>" {
             if let Some(&sym) = toks.get(i + 1) {
-                if matches!(sym, "brace" | "bracket" | "barline") {
-                    pending_group_sym = Some(sym.to_string());
+                if matches!(
+                    sym,
+                    "brace" | "bracket" | "barline" | "square" | "line" | "group-none"
+                ) {
+                    pending_group_sym = Some(if sym == "group-none" {
+                        "none".to_string()
+                    } else {
+                        sym.to_string()
+                    });
                     i += 2;
                     continue;
                 }
@@ -2526,6 +2857,7 @@ fn decode_inner(
                             | "<dir>"
                             | "<reh>"
                             | "<fb>"
+                            | "<numeral>"
                     )
                 {
                     break;
@@ -2596,6 +2928,61 @@ fn decode_inner(
             i += 1;
             continue;
         }
+        if matches!(t, "clef-cue" | "clef-after-barline") {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            t,
+            "<staff-ossia>" | "mensur-O" | "mensur-O-dot" | "mensur-C-dot" | "<caut>"
+        ) {
+            i += 1;
+            continue;
+        }
+        if t == "key-custom-open" {
+            i += 1;
+            while i < toks.len() {
+                let tk = toks[i];
+                i += 1;
+                if tk == "key-custom-close" {
+                    break;
+                }
+            }
+            if let Some(slot) = leading_keys.last_mut() {
+                *slot = Some(0);
+            }
+            continue;
+        }
+        if matches!(t, "key-cancel" | "key-atonal" | "key-hidden") {
+            if matches!(t, "key-atonal" | "key-hidden") {
+                if let Some(slot) = leading_keys.last_mut() {
+                    *slot = Some(0);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if t == "time-single" {
+            initial_time_symbol = Some("single-number");
+            i += 1;
+            continue;
+        }
+        if t == "time-denom-note" {
+            initial_time_symbol = Some("note");
+            i += 1;
+            continue;
+        }
+        if t == "time-hidden" {
+            if initial_time_symbol.is_none() {
+                initial_time_symbol = Some("hidden");
+            }
+            i += 1;
+            continue;
+        }
+        if t.starts_with("time-rel-") {
+            i += 1;
+            continue;
+        }
         if t.starts_with("clef-") {
             let (sign, line, oct) = match parse_clef_token(t) {
                 Ok(c) => c,
@@ -2657,7 +3044,9 @@ fn decode_inner(
             if !time_set {
                 time = ts_v4;
                 time_set = true;
-                initial_time_symbol = sym_v4;
+                if let Some(s) = sym_v4 {
+                    initial_time_symbol = Some(s);
+                }
                 initial_time_beats_expr = expr_v4;
             }
             i = next_i;
@@ -2717,6 +3106,8 @@ fn decode_inner(
                         | "<brest>"
                         | "grace"
                         | "grace-slash"
+                        | "grace-after"
+                        | "grace-after-slash"
                         | "unpitched"
                         | "<staff>"
                         | "<sys>"
@@ -2739,10 +3130,13 @@ fn decode_inner(
                         || matches!(
                             lt,
                             "rest"
+                                | "rest-hidden"
                                 | "bar-rest"
                                 | "<brest>"
                                 | "grace"
                                 | "grace-slash"
+                                | "grace-after"
+                                | "grace-after-slash"
                                 | "unpitched"
                                 | "<staff>"
                                 | "<sys>"
@@ -2813,6 +3207,12 @@ fn decode_inner(
         mf.time_beats_expr = initial_time_beats_expr.clone();
     }
     let mut pending_hairpin_niente = false;
+    let mut pending_hairpin_line_style: Option<&'static str> = None;
+    let mut reh_enclosures: std::collections::BTreeMap<u32, &'static str> =
+        std::collections::BTreeMap::new();
+    let mut cadenza_active = false;
+    let mut grace_after_pending = false;
+    let mut grace_after_run = false;
     let mut seg_clefs: Vec<(u32, Option<usize>, usize, char, u32, Option<i32>)> = Vec::new();
     let mut seg_keys: Vec<(u32, Option<usize>, usize, i32)> = Vec::new();
     let mut seg_dyns: Vec<(u32, Option<usize>, usize, f64, String)> = Vec::new();
@@ -3502,7 +3902,7 @@ fn decode_inner(
             } else {
                 barlen
             };
-            partial_bar_measure = false;
+            partial_bar_measure = cadenza_active;
             bar_start += step_beats;
             measure += 1;
             if let Some((ts0, ts1)) = alt_time_pair {
@@ -3533,7 +3933,62 @@ fn decode_inner(
                 spans.push(Vec::new());
             }
             grace_run = false;
+            grace_after_run = false;
             i += 1;
+            if let Some(&bf) = toks.get(i).filter(|&&s| {
+                matches!(
+                    s,
+                    "fermata"
+                        | "fermata-inv"
+                        | "fermata-angled"
+                        | "fermata-square"
+                        | "fermata-angled-inv"
+                        | "fermata-square-inv"
+                        | "caesura"
+                )
+            }) {
+                attr_for(&mut measure_attrs, measure)
+                    .timed_events
+                    .push(TimedEvent {
+                        onset_beats: step_beats,
+                        kind: "bar-fermata".to_string(),
+                        value: bf.to_string(),
+                    });
+                i += 1;
+            }
+            continue;
+        }
+        if t == "<bar-mid>" {
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            i += 1;
+            let style = if let Some(&btok) = toks.get(i).filter(|&&s| is_barline_token(s)) {
+                i += 1;
+                if btok == "bar" {
+                    "single".to_string()
+                } else {
+                    barline_right_of(btok).unwrap_or("single").to_string()
+                }
+            } else {
+                "single".to_string()
+            };
+            let te = TimedEvent {
+                onset_beats,
+                kind: "bar-mid".to_string(),
+                value: style,
+            };
+            if !is_multistaff_stream {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(te);
+            } else {
+                seg_timed.push((measure, explicit_st, target_seg, te));
+            }
             continue;
         }
         if t == "<staff>" {
@@ -3726,7 +4181,13 @@ fn decode_inner(
                     || next_tok.starts_with("<sys_lyr:")
                     || matches!(
                         next_tok,
-                        "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                        "<harm>"
+                            | "<tempo>"
+                            | "<dir>"
+                            | "<reh>"
+                            | "<fb>"
+                            | "<numeral>"
+                            | "<part_name>"
                     );
                 if !is_boundary_or_meta {
                     let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
@@ -3764,6 +4225,33 @@ fn decode_inner(
                 Some("repeat-left".to_string());
             cur_measure_has_repeat_left = true;
             i += 1;
+            continue;
+        }
+        if t == "volta-open" {
+            i += 1;
+            let mut nums: Vec<&str> = Vec::new();
+            let mut closed = false;
+            while i < toks.len() {
+                let tk = toks[i];
+                if tk == "volta-close" {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                if tk == "<sys>" || tk == "<page>" || tk == "<eos>" || is_barline_token(tk) {
+                    break;
+                }
+                if tk != "volta-comma" {
+                    nums.push(tk);
+                }
+                i += 1;
+            }
+            if !closed && lenient {
+                warnings.unclosed_spans += 1;
+            }
+            if !nums.is_empty() {
+                attr_for(&mut measure_attrs, measure + 1).volta = Some(nums.join(","));
+            }
             continue;
         }
         if t == "volta-stop" || t == "volta-discontinue" {
@@ -3850,6 +4338,25 @@ fn decode_inner(
                 .full
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
                 .multirest = Some(n);
+            i += 1;
+            continue;
+        }
+        if t == "mrep-stop" {
+            cur_measure_has_mrep = true;
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                    .measure_repeat = Some(0);
+            } else {
+                seg_mrep.push((measure, explicit_st, target_seg, 0));
+            }
             i += 1;
             continue;
         }
@@ -4147,6 +4654,7 @@ fn decode_inner(
                             | "<dir>"
                             | "<reh>"
                             | "<fb>"
+                            | "<numeral>"
                             | "<part_name>"
                             | "<part>"
                             | "<staff-def>"
@@ -4227,6 +4735,7 @@ fn decode_inner(
                             | "<dir>"
                             | "<reh>"
                             | "<fb>"
+                            | "<numeral>"
                             | "<part_name>"
                             | "<part>"
                             | "<staff-def>"
@@ -4267,13 +4776,17 @@ fn decode_inner(
             }
             continue;
         }
-        if matches!(t, "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>") {
+        if matches!(
+            t,
+            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<numeral>"
+        ) {
             let kind = match t {
                 "<harm>" => "harm",
                 "<tempo>" => "tempo",
                 "<dir>" => "dir",
                 "<reh>" => "reh",
                 "<fb>" => "fb",
+                "<numeral>" => "numeral",
                 _ => "dir",
             };
             let inline_m = measure;
@@ -4309,6 +4822,7 @@ fn decode_inner(
                             | "<dir>"
                             | "<reh>"
                             | "<fb>"
+                            | "<numeral>"
                             | "<part_name>"
                             | "<part>"
                             | "<staff-def>"
@@ -4446,10 +4960,19 @@ fn decode_inner(
                     st_idx = 0;
                     orig_seg = 0;
                 }
+                let te_val = if kind == "reh" {
+                    if let Some(enc) = reh_enclosures.remove(&m) {
+                        format!("{enc}:{text}")
+                    } else {
+                        text
+                    }
+                } else {
+                    text
+                };
                 let te = TimedEvent {
                     onset_beats: onset_in_meas,
                     kind: kind.to_string(),
-                    value: text,
+                    value: te_val,
                 };
                 if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
                     attr_for(&mut measure_attrs, m + 1).timed_events.push(te);
@@ -4459,7 +4982,7 @@ fn decode_inner(
             }
             continue;
         }
-        if t == "grace" || t == "grace-slash" {
+        if t == "grace" || t == "grace-slash" || t == "grace-after" || t == "grace-after-slash" {
             if grace_pending {
                 if lenient {
                     warnings.skipped_tokens += 1;
@@ -4469,7 +4992,8 @@ fn decode_inner(
                 return Err(format!("double grace marker in measure {measure}"));
             }
             grace_pending = true;
-            grace_slash_pending = t == "grace-slash";
+            grace_slash_pending = t == "grace-slash" || t == "grace-after-slash";
+            grace_after_pending = t == "grace-after" || t == "grace-after-slash";
             i += 1;
             continue;
         }
@@ -4499,11 +5023,17 @@ fn decode_inner(
                 let mut g = scan;
                 if tok == "<group>" {
                     g += 1;
-                    if toks
-                        .get(g)
-                        .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
-                    {
-                        cur_grp_group_sym = Some(toks[g].to_string());
+                    if toks.get(g).is_some_and(|&s| {
+                        matches!(
+                            s,
+                            "brace" | "bracket" | "barline" | "square" | "line" | "group-none"
+                        )
+                    }) {
+                        cur_grp_group_sym = Some(if toks[g] == "group-none" {
+                            "none".to_string()
+                        } else {
+                            toks[g].to_string()
+                        });
                         g += 1;
                     }
                 }
@@ -4535,11 +5065,17 @@ fn decode_inner(
                 }
                 if toks.get(g) == Some(&"<group>") {
                     g += 1;
-                    if toks
-                        .get(g)
-                        .is_some_and(|&s| matches!(s, "brace" | "bracket" | "barline"))
-                    {
-                        cur_grp_group_sym = Some(toks[g].to_string());
+                    if toks.get(g).is_some_and(|&s| {
+                        matches!(
+                            s,
+                            "brace" | "bracket" | "barline" | "square" | "line" | "group-none"
+                        )
+                    }) {
+                        cur_grp_group_sym = Some(if toks[g] == "group-none" {
+                            "none".to_string()
+                        } else {
+                            toks[g].to_string()
+                        });
                         g += 1;
                     }
                 }
@@ -4547,6 +5083,9 @@ fn decode_inner(
                 let mut staff_tuning: Option<String> = None;
                 if toks.get(g) == Some(&"<staff-def>") {
                     g += 1;
+                    if toks.get(g) == Some(&"<staff-ossia>") {
+                        g += 1;
+                    }
                     if let Some(&ls) = toks.get(g).filter(|s| {
                         s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
                     }) {
@@ -4561,11 +5100,20 @@ fn decode_inner(
                         g += 1;
                     }
                 }
+                if toks
+                    .get(g)
+                    .is_some_and(|&s| matches!(s, "clef-cue" | "clef-after-barline"))
+                {
+                    g += 1;
+                }
                 let Some(&clef_tok) = toks.get(g).filter(|s| s.starts_with("clef-")) else {
                     break;
                 };
                 g += 1;
-                let key_tok = if let Some(&kt) = toks.get(g).filter(|s| s.starts_with("key")) {
+                let key_tok = if let Some(&kt) = toks.get(g).filter(|s| {
+                    s.strip_prefix("key")
+                        .is_some_and(|r| r.parse::<i32>().is_ok())
+                }) {
                     g += 1;
                     Some(kt)
                 } else {
@@ -5150,9 +5698,16 @@ fn decode_inner(
         if t == "<group>" {
             i += 1;
             if let Some(&sym) = toks.get(i) {
-                if matches!(sym, "brace" | "bracket" | "barline") {
+                if matches!(
+                    sym,
+                    "brace" | "bracket" | "barline" | "square" | "line" | "group-none"
+                ) {
                     if !seen_event && measure == 0 {
-                        pending_group_sym = Some(sym.to_string());
+                        pending_group_sym = Some(if sym == "group-none" {
+                            "none".to_string()
+                        } else {
+                            sym.to_string()
+                        });
                     }
                     i += 1;
                 }
@@ -5197,6 +5752,448 @@ fn decode_inner(
         }
         if is_tab_tuning_token(t) {
             i += 1;
+            continue;
+        }
+        if matches!(t, "clef-cue" | "clef-after-barline") {
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            let val = if t == "clef-cue" {
+                "cue"
+            } else {
+                "after-barline"
+            };
+            let te = TimedEvent {
+                onset_beats,
+                kind: "clef-mod".to_string(),
+                value: val.to_string(),
+            };
+            if !is_multistaff_stream {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(te);
+            } else {
+                seg_timed.push((measure, explicit_st, target_seg, te));
+            }
+            i += 1;
+            continue;
+        }
+        if t == "<caut>" {
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            i += 1;
+            let mut caut_toks: Vec<&str> = Vec::new();
+            if let Some(&nt) = toks.get(i) {
+                if nt == "time-open" || nt == "key-custom-open" {
+                    let closer = if nt == "time-open" {
+                        "time-close"
+                    } else {
+                        "key-custom-close"
+                    };
+                    caut_toks.push(nt);
+                    i += 1;
+                    while i < toks.len() {
+                        let tk = toks[i];
+                        caut_toks.push(tk);
+                        i += 1;
+                        if tk == closer {
+                            break;
+                        }
+                    }
+                } else if nt.starts_with("clef-") || nt.starts_with("key") || nt.starts_with("time-")
+                {
+                    caut_toks.push(nt);
+                    i += 1;
+                }
+            }
+            let te = TimedEvent {
+                onset_beats,
+                kind: "caut".to_string(),
+                value: caut_toks.join(" "),
+            };
+            if !is_multistaff_stream {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(te);
+            } else {
+                seg_timed.push((measure, explicit_st, target_seg, te));
+            }
+            continue;
+        }
+        if t == "<fret-grid>" || t == "<tempo-eq>" {
+            let closer = if t == "<fret-grid>" {
+                "</fret-grid>"
+            } else {
+                "</tempo-eq>"
+            };
+            let kind = if t == "<fret-grid>" {
+                "fret-grid"
+            } else {
+                "tempo-eq"
+            };
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            i += 1;
+            let mut inner: Vec<&str> = Vec::new();
+            let mut closed = false;
+            while i < toks.len() {
+                let tk = toks[i];
+                if tk == closer {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                if tk == "<sys>" || tk == "<page>" || tk == "<eos>" || is_barline_token(tk) {
+                    break;
+                }
+                inner.push(tk);
+                i += 1;
+            }
+            if !closed && lenient {
+                warnings.unclosed_spans += 1;
+            }
+            let te = TimedEvent {
+                onset_beats,
+                kind: kind.to_string(),
+                value: inner.join(" "),
+            };
+            if !is_multistaff_stream {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(te);
+            } else {
+                seg_timed.push((measure, explicit_st, target_seg, te));
+            }
+            continue;
+        }
+        if t == "</fret-grid>" || t == "</tempo-eq>" || t == "key-custom-close" || t == "volta-close"
+        {
+            if lenient {
+                warnings.orphan_closers += 1;
+                i += 1;
+                continue;
+            }
+            return Err(format!("orphan {t} in measure {measure}"));
+        }
+        if t == "<harp-pedal>" {
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            i += 1;
+            let mut slots = String::new();
+            while slots.len() < 7 {
+                match toks.get(i).copied() {
+                    Some("harp-flat") => {
+                        slots.push('b');
+                        i += 1;
+                    }
+                    Some("harp-nat") => {
+                        slots.push('n');
+                        i += 1;
+                    }
+                    Some("harp-sharp") => {
+                        slots.push('#');
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let te = TimedEvent {
+                onset_beats,
+                kind: "harp-pedal".to_string(),
+                value: slots,
+            };
+            if !is_multistaff_stream {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(te);
+            } else {
+                seg_timed.push((measure, explicit_st, target_seg, te));
+            }
+            continue;
+        }
+        if t == "key-custom-open" {
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            i += 1;
+            let mut raw: Vec<&str> = Vec::new();
+            let mut closed = false;
+            while i < toks.len() {
+                let tk = toks[i];
+                if tk == "key-custom-close" {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                if tk == "<sys>" || tk == "<page>" || tk == "<eos>" || is_barline_token(tk) {
+                    break;
+                }
+                raw.push(tk);
+                i += 1;
+            }
+            if !closed && lenient {
+                warnings.unclosed_spans += 1;
+            }
+            let mut pairs: Vec<String> = Vec::new();
+            let mut r = 0usize;
+            while r < raw.len() {
+                let step_t = raw[r];
+                if matches!(step_t, "A" | "B" | "C" | "D" | "E" | "F" | "G") && r + 1 < raw.len() {
+                    let alt_t = raw[r + 1];
+                    let alt_val = alt_t.strip_prefix('a').unwrap_or(alt_t);
+                    pairs.push(format!("{step_t}:{alt_val}"));
+                    r += 2;
+                    if r < raw.len() && raw[r].parse::<i32>().is_ok() {
+                        r += 1;
+                    }
+                } else {
+                    pairs.push(step_t.to_string());
+                    r += 1;
+                }
+            }
+            let te = TimedEvent {
+                onset_beats,
+                kind: "key-custom".to_string(),
+                value: pairs.join(","),
+            };
+            if !is_multistaff_stream {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(te);
+            } else {
+                seg_timed.push((measure, explicit_st, target_seg, te));
+            }
+            continue;
+        }
+        if matches!(t, "key-cancel" | "key-atonal" | "key-hidden") {
+            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            let (kind, val) = if t == "key-cancel" {
+                ("key-cancel", "cancel")
+            } else if t == "key-atonal" {
+                active_key = 0;
+                ("key-attr", "atonal")
+            } else {
+                ("key-attr", "hidden")
+            };
+            let te = TimedEvent {
+                onset_beats,
+                kind: kind.to_string(),
+                value: val.to_string(),
+            };
+            if !is_multistaff_stream {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(te);
+            } else {
+                seg_timed.push((measure, explicit_st, target_seg, te));
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(t, "time-single" | "time-denom-note" | "time-hidden") {
+            let sym = match t {
+                "time-single" => "single-number",
+                "time-denom-note" => "note",
+                _ => "hidden",
+            };
+            if t == "time-hidden" {
+                let onset_beats = voices.get(seg).copied().unwrap_or(0.0);
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(TimedEvent {
+                        onset_beats,
+                        kind: "time-attr".to_string(),
+                        value: "hidden".to_string(),
+                    });
+            }
+            let mf = attr_for(&mut measure_attrs, measure + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+            if t != "time-hidden" || mf.time_symbol.is_none() {
+                mf.time_symbol = Some(sym.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rel) = t.strip_prefix("time-rel-") {
+            let onset_beats = voices.get(seg).copied().unwrap_or(0.0);
+            attr_for(&mut measure_attrs, measure + 1)
+                .timed_events
+                .push(TimedEvent {
+                    onset_beats,
+                    kind: "time-rel".to_string(),
+                    value: rel.to_string(),
+                });
+            i += 1;
+            continue;
+        }
+        if matches!(t, "reh-box" | "reh-circle" | "reh-bracket") {
+            let enc = match t {
+                "reh-box" => "box",
+                "reh-circle" => "circle",
+                _ => "bracket",
+            };
+            reh_enclosures.insert(measure, enc);
+            i += 1;
+            continue;
+        }
+        if let Some((kind, val, consumes_opt_num)) = match t {
+            "<ossia-start>" => Some(("ossia", "start", false)),
+            "<ossia-stop>" => Some(("ossia", "stop", false)),
+            "<staff-ossia>" => Some(("ossia", "staff", false)),
+            "<staff-split>" => Some(("staff-div", "split", false)),
+            "<staff-merge>" => Some(("staff-div", "merge", false)),
+            "staff-div-up" => Some(("staff-div", "up", false)),
+            "staff-div-down" => Some(("staff-div", "down", false)),
+            "staff-div-updown" => Some(("staff-div", "updown", false)),
+            "<kicks-open>" => Some(("kicks", "open", false)),
+            "<kicks-close>" => Some(("kicks", "close", false)),
+            "slash-except-voice" => Some(("slash-except-voice", "1", true)),
+            "brep-except-voice" => Some(("brep-except-voice", "1", true)),
+            "<cadenza-start>" => {
+                cadenza_active = true;
+                partial_bar_measure = true;
+                Some(("cadenza", "start", false))
+            }
+            "<cadenza-stop>" => {
+                cadenza_active = false;
+                partial_bar_measure = true;
+                Some(("cadenza", "stop", false))
+            }
+            "<textline-open>" => Some(("textline", "open", false)),
+            "<textline-close>" => Some(("textline", "close", false)),
+            "tempo-span-open" => Some(("tempo-span", "open", false)),
+            "tempo-span-close" => Some(("tempo-span", "close", false)),
+            "bracket-open-up" => Some(("bracket", "open-up", false)),
+            "bracket-open-down" => Some(("bracket", "open-down", false)),
+            "bracket-close-up" => Some(("bracket", "close-up", false)),
+            "bracket-close-down" => Some(("bracket", "close-down", false)),
+            "fb-ext-start" => Some(("fb-ext", "start", false)),
+            "fb-ext-stop" => Some(("fb-ext", "stop", false)),
+            "pvoice-H" => Some(("pvoice", "H", false)),
+            "pvoice-N" => Some(("pvoice", "N", false)),
+            "pvoice-plain" => Some(("pvoice", "plain", false)),
+            "pvoice-stop" => Some(("pvoice", "stop", false)),
+            "palm-mute-open" => Some(("palm-mute", "open", false)),
+            "palm-mute-close" => Some(("palm-mute", "close", false)),
+            "let-ring-open" => Some(("let-ring", "open", false)),
+            "let-ring-close" => Some(("let-ring", "close", false)),
+            "feel-swing" => Some(("tempo-feel", "feel-swing", false)),
+            "feel-straight" => Some(("tempo-feel", "feel-straight", false)),
+            "feel-double-time" => Some(("tempo-feel", "feel-double-time", false)),
+            "feel-half-time" => Some(("tempo-feel", "feel-half-time", false)),
+            "custos" => Some(("custos", "custos", false)),
+            "mensur-O" => Some(("mensur", "O", false)),
+            "mensur-O-dot" => Some(("mensur", "O-dot", false)),
+            "mensur-C-dot" => Some(("mensur", "C-dot", false)),
+            "rep-count" => Some(("rep-count", "2", true)),
+            "capo" => Some(("capo", "0", true)),
+            "beam-span-open" => Some(("beam-span", "open", false)),
+            "beam-span-close" => Some(("beam-span", "close", false)),
+            "tup-span-open" => Some(("tuplet-attr", "span-open", false)),
+            "tup-span-close" => Some(("tuplet-attr", "span-close", false)),
+            "tup-bracket-no" => Some(("tuplet-attr", "bracket-no", false)),
+            "tup-curved" => Some(("tuplet-attr", "curved", false)),
+            "tup-show-both" => Some(("tuplet-attr", "show-both", false)),
+            "tup-show-none" => Some(("tuplet-attr", "show-none", false)),
+            _ => None,
+        } {
+            i += 1;
+            let val_str = if consumes_opt_num {
+                if let Some(&n) = toks.get(i).filter(|s| s.parse::<u32>().is_ok()) {
+                    i += 1;
+                    n.to_string()
+                } else {
+                    val.to_string()
+                }
+            } else {
+                val.to_string()
+            };
+            let target_seg = resolve_target_seg(&toks, i, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            let te = TimedEvent {
+                onset_beats,
+                kind: kind.to_string(),
+                value: val_str,
+            };
+            if !is_multistaff_stream {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(te);
+            } else {
+                seg_timed.push((measure, explicit_st, target_seg, te));
+            }
+            continue;
+        }
+        if t == "tup-norm"
+            || t.strip_prefix("tup-norm-")
+                .is_some_and(|d| written_dur(d).is_some())
+        {
+            let val_str = if t == "tup-norm" {
+                i += 1;
+                if let Some(&d) = toks.get(i).filter(|d| written_dur(d).is_some()) {
+                    i += 1;
+                    d.to_string()
+                } else {
+                    "norm".to_string()
+                }
+            } else {
+                i += 1;
+                t["tup-norm-".len()..].to_string()
+            };
+            let target_seg = resolve_target_seg(&toks, i, seg);
+            let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(cur_staff_idx).copied())
+                .unwrap_or(cur_staff_idx);
+            let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+            let te = TimedEvent {
+                onset_beats,
+                kind: "tuplet-attr".to_string(),
+                value: format!("norm-{val_str}"),
+            };
+            if !is_multistaff_stream {
+                attr_for(&mut measure_attrs, measure + 1)
+                    .timed_events
+                    .push(te);
+            } else {
+                seg_timed.push((measure, explicit_st, target_seg, te));
+            }
             continue;
         }
         if t.starts_with("clef-") {
@@ -5363,7 +6360,9 @@ fn decode_inner(
                 let mf = attr_for(&mut measure_attrs, 1)
                     .full
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
-                mf.time_symbol = sym_v4.map(str::to_string);
+                if let Some(s) = sym_v4 {
+                    mf.time_symbol = Some(s.to_string());
+                }
                 mf.time_beats_expr = expr_v4;
                 barlen = ts_v4.beats as f64 * 4.0 / ts_v4.beat_type.max(1) as f64;
                 if let Some(bl) = measure_barlens.get_mut(measure as usize) {
@@ -5390,7 +6389,9 @@ fn decode_inner(
                 let mf = a
                     .full
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
-                mf.time_symbol = sym_v4.map(str::to_string);
+                if let Some(s) = sym_v4 {
+                    mf.time_symbol = Some(s.to_string());
+                }
                 mf.time_beats_expr = expr_v4;
                 active_time = Some(ts_v4);
                 alt_time_pair = None;
@@ -5469,8 +6470,8 @@ fn decode_inner(
         if let Some(short) = t.strip_prefix("dyn-") {
             match short {
                 "pppp" | "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff" | "fff" | "ffff"
-                | "fp" | "sf" | "sfp" | "sfpp" | "sfz" | "fz" | "rf" | "rfz" | "sffz" | "pf"
-                | "n" => {
+                | "fp" | "sf" | "sp" | "spp" | "sff" | "sfp" | "sfpp" | "sfz" | "fz" | "rf"
+                | "rfz" | "sffz" | "pf" | "n" => {
                     let target_seg = resolve_target_seg(&toks, i + 1, seg);
                     let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
                     let eff_st = sys_staff_map
@@ -5498,48 +6499,65 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if t == "hairpin-niente" {
+        if matches!(
+            t,
+            "hairpin-niente" | "hairpin-dashed" | "hairpin-dotted"
+        ) {
+            let suffix = match t {
+                "hairpin-niente" => "-niente",
+                "hairpin-dashed" => "-dashed",
+                _ => "-dotted",
+            };
             let mut attached = false;
             if !is_multistaff_stream {
                 if let Some(last) = attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .last_mut()
                 {
-                    if last.kind == "hairpin" && !last.value.ends_with("-niente") {
-                        last.value.push_str("-niente");
-                        attached = true;
-                    } else if last.kind == "hairpin-num" && !last.value.ends_with("-niente") {
-                        last.value.push_str("-niente");
+                    if matches!(last.kind.as_str(), "hairpin" | "hairpin-num")
+                        && !last.value.ends_with(suffix)
+                    {
+                        last.value.push_str(suffix);
                         attached = true;
                     }
                 }
             } else if let Some(last) = seg_hairpins.last_mut() {
-                if last.0 == measure && !last.4.ends_with("-niente") {
-                    last.4.push_str("-niente");
+                if last.0 == measure && !last.4.ends_with(suffix) {
+                    last.4.push_str(suffix);
                     attached = true;
                 }
             } else if let Some(last) = seg_timed.last_mut() {
                 if last.0 == measure
                     && matches!(last.3.kind.as_str(), "hairpin" | "hairpin-num")
-                    && !last.3.value.ends_with("-niente")
+                    && !last.3.value.ends_with(suffix)
                 {
-                    last.3.value.push_str("-niente");
+                    last.3.value.push_str(suffix);
                     attached = true;
                 }
             }
             if !attached {
-                pending_hairpin_niente = true;
+                if t == "hairpin-niente" {
+                    pending_hairpin_niente = true;
+                } else {
+                    pending_hairpin_line_style = Some(if t == "hairpin-dashed" {
+                        "dashed"
+                    } else {
+                        "dotted"
+                    });
+                }
             }
             i += 1;
             continue;
         }
         if let Some(short) = t.strip_prefix("hairpin-") {
-            // Check numbered `bekern-full` hairpins: `hairpin-1..3-cresc|dim|close`.
+            // Check numbered `bekern-full` hairpins: `hairpin-1..3-cresc|dim|close|cresc-line|dim-line`.
             let numbered = short.split_once('-').and_then(|(num_s, kind_s)| {
                 let n = num_s.parse::<u8>().ok().filter(|&n| (1..=3).contains(&n))?;
                 let k = match kind_s {
                     "cresc" => "cresc",
                     "dim" => "dim",
+                    "cresc-line" => "cresc-line",
+                    "dim-line" => "dim-line",
                     "close" => "stop",
                     _ => return None,
                 };
@@ -5586,12 +6604,15 @@ fn decode_inner(
                         }
                     }
                 }
-                let val_str = if pending_hairpin_niente {
+                let mut val_str = format!("{num}:{kind}");
+                if pending_hairpin_niente {
                     pending_hairpin_niente = false;
-                    format!("{num}:{kind}-niente")
-                } else {
-                    format!("{num}:{kind}")
-                };
+                    val_str.push_str("-niente");
+                }
+                if let Some(ls) = pending_hairpin_line_style.take() {
+                    val_str.push('-');
+                    val_str.push_str(ls);
+                }
                 let te = TimedEvent {
                     onset_beats,
                     kind: "hairpin-num".to_string(),
@@ -5661,6 +6682,10 @@ fn decode_inner(
                     }
                     "stop"
                 }
+                "in" => "in",
+                "out" => "out",
+                "cresc-line" => "cresc-line",
+                "dim-line" => "dim-line",
                 _ if lenient => {
                     warnings.skipped_tokens += 1;
                     i += 1;
@@ -5668,12 +6693,15 @@ fn decode_inner(
                 }
                 _ => return Err(format!("unexpected token {t:?} in measure {measure}")),
             };
-            let hp_val = if pending_hairpin_niente {
+            let mut hp_val = hp.to_string();
+            if pending_hairpin_niente {
                 pending_hairpin_niente = false;
-                format!("{hp}-niente")
-            } else {
-                hp.to_string()
-            };
+                hp_val.push_str("-niente");
+            }
+            if let Some(ls) = pending_hairpin_line_style.take() {
+                hp_val.push('-');
+                hp_val.push_str(ls);
+            }
             if !is_multistaff_stream {
                 let a = attr_for(&mut measure_attrs, measure + 1);
                 a.push_hairpin(&hp_val);
@@ -5798,6 +6826,9 @@ fn decode_inner(
                     | "line-start"
                     | "line-change"
                     | "line-stop"
+                    | "half"
+                    | "line-half"
+                    | "bounce"
             ) {
                 let target_seg = resolve_target_seg(&toks, i + 1, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
@@ -6070,6 +7101,14 @@ fn decode_inner(
             grace_slash_pending = false;
             gs
         };
+        let is_grace_after = if chord {
+            grace_after_run
+        } else {
+            let ga = grace_after_pending;
+            grace_after_pending = false;
+            grace_after_run = ga;
+            ga
+        };
         let is_unpitched = unpitched_pending;
         unpitched_pending = false;
         // Step + octave follow the duration token (alter, dots, ties
@@ -6122,12 +7161,40 @@ fn decode_inner(
         let mut acc_caut = false;
         let mut acc_paren = false;
         let mut acc_bracket = false;
+        let mut acc_ficta_or_edit: Option<&'static str> = None;
         if pitched {
             if let Some(&mt) = toks
                 .get(i)
                 .filter(|&&s| matches!(s, "q#" | "qb" | "3q#" | "3qb"))
             {
                 microtone = Some(mt.to_string());
+                i += 1;
+            } else if let Some(&ga) = toks.get(i).filter(|&&s| {
+                matches!(
+                    s,
+                    "a1-up"
+                        | "a1-dn"
+                        | "a-1-up"
+                        | "a-1-dn"
+                        | "a0-up"
+                        | "a0-dn"
+                        | "a2-up"
+                        | "a2-dn"
+                        | "a-2-up"
+                        | "a-2-dn"
+                )
+            }) {
+                alter = match ga {
+                    "a1-up" | "a1-dn" => 1,
+                    "a-1-up" | "a-1-dn" => -1,
+                    "a2-up" | "a2-dn" => 2,
+                    "a-2-up" | "a-2-dn" => -2,
+                    _ => {
+                        explicit_natural = true;
+                        0
+                    }
+                };
+                microtone = Some(ga.to_string());
                 i += 1;
             } else if toks.get(i) == Some(&"a0#") {
                 alter = 1;
@@ -6162,6 +7229,12 @@ fn decode_inner(
                     i += 1;
                 } else if tk == "acc-bracket" {
                     acc_bracket = true;
+                    i += 1;
+                } else if tk == "acc-ficta" {
+                    acc_ficta_or_edit = Some("acc-ficta");
+                    i += 1;
+                } else if tk == "acc-edit" {
+                    acc_ficta_or_edit = Some("acc-edit");
                     i += 1;
                 } else {
                     break;
@@ -6212,6 +7285,12 @@ fn decode_inner(
         if hidden_rest_tok {
             mods.full_mut().hidden_rest = true;
         }
+        if is_grace_after {
+            mods.articulations.push("grace-after".to_string());
+        }
+        if let Some(afe) = acc_ficta_or_edit {
+            mods.articulations.push(afe.to_string());
+        }
         let mut tie_start = false;
         let mut tie_stop = false;
         if pitched {
@@ -6228,7 +7307,19 @@ fn decode_inner(
                 }
             }
         } else {
-            // Plain-rest duration token follows the `rest` marker.
+            // Plain-rest duration token follows the `rest` marker (with optional
+            // `<step> <oct>` display pitch either before or after `<dur> [dots]`).
+            if toks
+                .get(i)
+                .is_some_and(|s| matches!(*s, "A" | "B" | "C" | "D" | "E" | "F" | "G"))
+                && toks.get(i + 1).and_then(|o| o.parse::<i32>().ok()).is_some()
+                && toks.get(i + 2).is_some_and(|d| written_dur(d).is_some())
+            {
+                let dstep = toks[i].chars().next().unwrap();
+                let doct = toks[i + 1].parse::<i32>().unwrap();
+                mods.full_mut().rest_display = Some((dstep, doct));
+                i += 2;
+            }
             let Some(d) = toks.get(i) else {
                 if lenient {
                     warnings.skipped_tokens += 1;
@@ -6250,6 +7341,16 @@ fn decode_inner(
                 i += 1;
             }
             dur_written *= 2.0 - 2f64.powi(-(dots as i32));
+            if toks
+                .get(i)
+                .is_some_and(|s| matches!(*s, "A" | "B" | "C" | "D" | "E" | "F" | "G"))
+                && toks.get(i + 1).and_then(|o| o.parse::<i32>().ok()).is_some()
+            {
+                let dstep = toks[i].chars().next().unwrap();
+                let doct = toks[i + 1].parse::<i32>().unwrap();
+                mods.full_mut().rest_display = Some((dstep, doct));
+                i += 2;
+            }
             // Rests take no ties (a tie mark here ends the tail and
             // errors as an unexpected bound token, like the encoder).
             take_tail_rest(&toks, &mut i, &mut mods);
@@ -6521,6 +7622,15 @@ fn decode_inner(
         } else {
             return Err("dangling grace marker at end of stream".to_string());
         }
+    }
+    for (m, enc) in reh_enclosures {
+        attr_for(&mut measure_attrs, m + 1)
+            .timed_events
+            .push(TimedEvent {
+                onset_beats: 0.0,
+                kind: "reh-enclosure".to_string(),
+                value: enc.to_string(),
+            });
     }
     if lenient {
         if in_txt {
