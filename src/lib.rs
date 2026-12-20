@@ -2821,7 +2821,9 @@ fn push_note_xml(
         out.push_str("        <chord/>\n");
     }
     if seg.note.rest {
-        if full.is_some_and(|f| f.hidden_rest) {
+        if full.is_some_and(|f| f.hidden_rest) && seg.note.measure_rest {
+            out.push_str("        <rest measure=\"yes\" print-object=\"no\"/>\n");
+        } else if full.is_some_and(|f| f.hidden_rest) {
             out.push_str("        <rest print-object=\"no\"/>\n");
         } else if seg.note.measure_rest {
             out.push_str("        <rest measure=\"yes\"/>\n");

@@ -164,8 +164,8 @@ struct BekernArgs {
     /// end-of-system anchored lyrics & text spans).
     #[arg(long, default_value_t = false, conflicts_with = "v2")]
     full: bool,
-    /// Emit `bekern_v4` (opt-in Phase-6 closed-set musical notation additions).
-    #[arg(long = "full-v4", default_value_t = false, conflicts_with = "v2")]
+    /// Emit `bekern_v4` (opt-in Phase-6..8 closed-set musical notation additions).
+    #[arg(long = "v4", alias = "full-v4", default_value_t = false, conflicts_with = "v2")]
     full_v4: bool,
 }
 
@@ -1190,5 +1190,63 @@ mod cli_tests {
         let xml = fs::read_to_string(out.join("noisy.musicxml")).expect("read musicxml");
         assert!(xml.contains("<step>C</step>"));
         assert!(!has_errors(&validate_musicxml(&xml)));
+    }
+
+    #[test]
+    fn bekern_cli_accepts_v4_and_full_v4_flags_and_emits_v4_tokens() {
+        let cli_v4 = Cli::try_parse_from([
+            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s", "--v4",
+        ])
+        .expect("parse --v4");
+        match cli_v4.cmd {
+            Cmd::Bekern(a) => assert!(a.full_v4),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+        let cli_alias = Cli::try_parse_from([
+            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s", "--full-v4",
+        ])
+        .expect("parse --full-v4 alias");
+        match cli_alias.cmd {
+            Cmd::Bekern(a) => assert!(a.full_v4),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let dir = scratch_dir("cli-v4");
+        let xml_path = dir.join("score.musicxml");
+        fs::write(
+            &xml_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="below"><direction-type><dynamics><other-dynamics>sp</other-dynamics></dynamics></direction-type></direction>
+      <note print-object="no"><rest measure="yes"/><duration>16</duration><voice>1</voice></note>
+    </measure>
+  </part>
+</score-partwise>"#,
+        )
+        .expect("write xml");
+        let out_dir = dir.join("out");
+        cmd_bekern(&BekernArgs {
+            input: xml_path,
+            out: out_dir.clone(),
+            page: Some(1),
+            measures: None,
+            stem: "v4test".to_string(),
+            v2: false,
+            full: false,
+            full_v4: true,
+        })
+        .expect("cmd_bekern --v4 succeeds");
+        let emitted = fs::read_to_string(out_dir.join("v4test-bekern.txt")).expect("read bekern");
+        assert!(emitted.contains("dyn-sp"), "missing dyn-sp: {emitted}");
+        assert!(emitted.contains("bar-rest-hidden"), "missing bar-rest-hidden: {emitted}");
     }
 }

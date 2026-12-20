@@ -1011,6 +1011,10 @@ pub struct FullBekernNoteExt {
     pub hidden_rest: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest_display: Option<(char, i32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_tuplet_starts: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_tuplet_stops: Vec<u32>,
     pub tab_string: Option<u32>,
     pub tab_fret: Option<u32>,
     pub tab_bend: bool,
@@ -4489,6 +4493,8 @@ fn parse_note(s: &str) -> NoteEv {
         _ => None,
     };
     let (mut tuplet_start, mut tuplet_stop) = (None, None);
+    let mut extra_tuplet_starts: Vec<u32> = Vec::new();
+    let mut extra_tuplet_stops: Vec<u32> = Vec::new();
     let mut tpos = 0;
     while let Some(p) = s[tpos..].find("<tuplet") {
         let t = &s[tpos + p..];
@@ -4503,10 +4509,18 @@ fn parse_note(s: &str) -> NoteEv {
             .unwrap_or(1)
             .max(1);
         if tag.contains("type=\"start\"") {
-            tuplet_start = Some(num);
+            if tuplet_start.is_none() {
+                tuplet_start = Some(num);
+            } else {
+                extra_tuplet_starts.push(num);
+            }
         }
         if tag.contains("type=\"stop\"") {
-            tuplet_stop = Some(num);
+            if tuplet_stop.is_none() {
+                tuplet_stop = Some(num);
+            } else {
+                extra_tuplet_stops.push(num);
+            }
         }
         tpos += p + e;
     }
@@ -4557,6 +4571,8 @@ fn parse_note(s: &str) -> NoteEv {
         || notehead_filled.is_some()
         || rest_hidden
         || rest_display.is_some()
+        || !extra_tuplet_starts.is_empty()
+        || !extra_tuplet_stops.is_empty()
         || tab_string.is_some()
         || tab_fret.is_some()
         || tab_bend
@@ -4581,6 +4597,8 @@ fn parse_note(s: &str) -> NoteEv {
             notehead_filled,
             hidden_rest: rest_hidden,
             rest_display,
+            extra_tuplet_starts,
+            extra_tuplet_stops,
             tab_string,
             tab_fret,
             tab_bend,
@@ -5134,7 +5152,8 @@ fn notation_dyn_token_name(tag: &str) -> Option<String> {
     }
     match tag {
         "pppppp" | "ppppp" | "pppp" | "ppp" | "fff" | "ffff" | "fffff" | "ffffff" | "fp"
-        | "ffp" | "sf" | "sfp" | "sfpp" | "sfzp" | "sffz" | "fz" | "rf" | "rfz" | "pf" | "n" => {
+        | "ffp" | "sf" | "sp" | "spp" | "sff" | "sfp" | "sfpp" | "sfzp" | "sffz" | "fz" | "rf"
+        | "rfz" | "pf" | "n" => {
             Some(format!("dyn-{tag}"))
         }
         _ => None,
@@ -5176,6 +5195,9 @@ fn parse_direction(s: &str) -> DirEv {
                 | "dyn-fffff"
                 | "dyn-ffffff"
                 | "dyn-ffp"
+                | "dyn-sp"
+                | "dyn-spp"
+                | "dyn-sff"
                 | "dyn-rf"
                 | "dyn-sfpp"
                 | "dyn-sfzp"

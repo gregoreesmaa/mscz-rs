@@ -31,8 +31,68 @@
 use super::musicxml_import::{BekernNote, StaffHeader};
 
 /// Open tuplet spans keyed by `(staff, voice)`: a stack of
-/// `((actual, normal), number)` so nested tuplets stay balanced.
-type TupletSpans = std::collections::HashMap<(u32, u32), Vec<((u32, u32), u32)>>;
+/// `((actual, normal), number, is_implicit)` so nested tuplets stay balanced
+/// and unmarked implicit spans can close before an abutting explicit bracket.
+type TupletSpans = std::collections::HashMap<(u32, u32), Vec<((u32, u32), u32, bool)>>;
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn reduce_ratio((a, n): (u32, u32)) -> (u32, u32) {
+    let g = gcd_u32(a.max(1), n.max(1));
+    (a.max(1) / g, n.max(1) / g)
+}
+
+fn span_scale_rat(stack: &[((u32, u32), u32, bool)]) -> (u32, u32) {
+    let mut num = 1u64;
+    let mut den = 1u64;
+    for &((a, n), _, _) in stack {
+        num = num.saturating_mul(a.max(1) as u64);
+        den = den.saturating_mul(n.max(1) as u64);
+    }
+    let g = {
+        let mut x = num;
+        let mut y = den;
+        while y != 0 {
+            let r = x % y;
+            x = y;
+            y = r;
+        }
+        x.max(1)
+    };
+    (
+        (num / g).min(u32::MAX as u64) as u32,
+        (den / g).min(u32::MAX as u64) as u32,
+    )
+}
+
+fn tuplet_starts_of(e: &BekernNote) -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Some(n) = e.tuplet_start {
+        out.push(n);
+    }
+    if let Some(f) = e.full.as_deref() {
+        out.extend_from_slice(&f.extra_tuplet_starts);
+    }
+    out
+}
+
+fn tuplet_stops_of(e: &BekernNote) -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Some(n) = e.tuplet_stop {
+        out.push(n);
+    }
+    if let Some(f) = e.full.as_deref() {
+        out.extend_from_slice(&f.extra_tuplet_stops);
+    }
+    out
+}
 
 /// Tick-quantum tolerance (beats) for snapping an engraved duration to
 /// the duration table. MuseScore distributes triplet rounding across
@@ -254,6 +314,18 @@ fn is_v3_time_sig(beats: u32, beat_type: u32) -> bool {
     )
 }
 
+fn push_v4_uint_str(out: &mut Vec<String>, s: &str) {
+    if s.parse::<u32>().is_ok_and(|v| v <= 24) {
+        out.push(s.to_string());
+    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        for ch in s.chars() {
+            out.push(ch.to_string());
+        }
+    } else {
+        out.push(s.to_string());
+    }
+}
+
 fn emit_time_tokens(
     out: &mut Vec<String>,
     beats: u32,
@@ -306,11 +378,11 @@ fn emit_time_tokens(
                     out.push("time-plus".to_string());
                 }
                 if let Some((num_s, den_s)) = grp.split_once('/') {
-                    out.push(num_s.trim().to_string());
+                    push_v4_uint_str(out, num_s.trim());
                     out.push("time-slash".to_string());
-                    out.push(den_s.trim().to_string());
+                    push_v4_uint_str(out, den_s.trim());
                 } else {
-                    out.push(grp.to_string());
+                    push_v4_uint_str(out, grp);
                 }
             }
             out.push("time-close".to_string());
@@ -320,17 +392,17 @@ fn emit_time_tokens(
                 if idx > 0 {
                     out.push("time-plus".to_string());
                 }
-                out.push(term.to_string());
+                push_v4_uint_str(out, term);
             }
             out.push("time-slash".to_string());
-            out.push(beat_type.to_string());
+            push_v4_uint_str(out, &beat_type.to_string());
             out.push("time-close".to_string());
         }
     } else if !is_v3_time_sig(beats, beat_type) {
         out.push("time-open".to_string());
-        out.push(beats.to_string());
+        push_v4_uint_str(out, &beats.to_string());
         out.push("time-slash".to_string());
-        out.push(beat_type.to_string());
+        push_v4_uint_str(out, &beat_type.to_string());
         out.push("time-close".to_string());
     } else {
         out.push(format!("time-{beats}-{beat_type}"));
@@ -1795,7 +1867,7 @@ fn emit_rest_with_v4(
 /// gap times this.
 fn span_scale_an(open: &TupletSpans, key: (u32, u32)) -> f64 {
     open.get(&key).map_or(1.0, |s| {
-        s.iter().map(|((a, n), _)| *a as f64 / *n as f64).product()
+        s.iter().map(|((a, n), _, _)| *a as f64 / *n as f64).product()
     })
 }
 
@@ -1854,7 +1926,7 @@ fn flush_stop(
     dialect: BekernDialect,
 ) -> Result<(), String> {
     match open.get_mut(&key).and_then(|s| s.pop()) {
-        Some((_, open_num)) if open_num == num => {
+        Some((_, open_num, _)) if open_num == num => {
             emit_tuplet_stop(out, dialect);
             Ok(())
         }
@@ -2488,7 +2560,8 @@ fn to_bekern_inner(
     // (bookkeeping), the token is emitted at the next non-chord event,
     // at the barline, or at end of stream — never mid-chord. Without
     // this, chord tones after a stop would open phantom implicit spans.
-    let mut deferred_stop: Option<((u32, u32), u32)> = None;
+    let mut deferred_stops: Vec<((u32, u32), u32)> = Vec::new();
+    let mut last_ratio_stops: Option<((u32, u32), Vec<u32>)> = None;
     // Visual-only bracket balance per (staff, voice): numbers of
     // `<tuplet type="start">` markers seen with NO time-modification
     // (no timing span opened for them). A later no-ratio stop consumes
@@ -2671,10 +2744,11 @@ fn to_bekern_inner(
         // must not pop a level behind it (nested brackets).
         let mut flushed_key: Option<(u32, u32)> = None;
         if !continues_chord {
-            if let Some((dkey, dnum)) = deferred_stop.take() {
+            for (dkey, dnum) in deferred_stops.drain(..) {
                 flush_stop(&mut out, &mut open, dkey, dnum, e.measure, dialect)?;
                 flushed_key = Some(dkey);
             }
+            last_ratio_stops = None;
             // A new chord-run root ends visual-marker idempotence for the
             // previous run (same rule as the deferred-stop single slot).
             last_visual_start = None;
@@ -3403,11 +3477,18 @@ fn to_bekern_inner(
             if !is_beat_zero_start {
                 emit_cursor_state!();
             }
-            out.push("bar-rest".to_string());
+            let br_tok = if v4 && e.full.as_deref().is_some_and(|f| f.hidden_rest) {
+                "bar-rest-hidden"
+            } else {
+                "bar-rest"
+            };
+            out.push(br_tok.to_string());
             prev = Some((e.measure, e.onset, e.staff, e.voice, false, false, 0));
             live.insert(key, measure);
             continue;
         }
+        let starts = tuplet_starts_of(e);
+        let stops = tuplet_stops_of(e);
         // Per-event span-restore bookkeeping: whether this event
         // reattached a barline-split span (barline reads nest by
         // default), and whether the voice cursor abuts this onset
@@ -3426,7 +3507,7 @@ fn to_bekern_inner(
         // brackets (voice active last bar) restore normally. Skipped
         // while a deferred stop is pending: the stack settles at the
         // next non-chord event first.
-        if deferred_stop.is_none() && live.get(&key).is_some_and(|&m| measure > m + 1) {
+        if deferred_stops.is_empty() && live.get(&key).is_some_and(|&m| measure > m + 1) {
             reopen.remove(&key);
         }
         // Reopen spans split at the previous barline: identical stacks,
@@ -3461,13 +3542,16 @@ fn to_bekern_inner(
         if e.tuplet_ratio.is_some() {
             if let Some(stack) = reopen.remove(&key) {
                 let stale = match (e.tuplet_ratio, e.tuplet_start, e.tuplet_stop) {
-                    (Some(r), _, _) => stack.last().is_some_and(|(sr, _)| *sr != r),
+                    (Some(r), _, _) => {
+                        stack.last().is_some_and(|(sr, _, _)| *sr != r)
+                            && reduce_ratio(span_scale_rat(&stack)) != reduce_ratio(r)
+                    }
                     _ => false,
                 };
                 if !stale {
-                    for (ratio, num) in &stack {
-                        open.entry(key).or_default().push((*ratio, *num));
-                        emit_tuplet_start(&mut out, *ratio, dialect);
+                    for &(ratio, num, is_implicit) in &stack {
+                        open.entry(key).or_default().push((ratio, num, is_implicit));
+                        emit_tuplet_start(&mut out, ratio, dialect);
                     }
                     restored_this_event = true;
                 }
@@ -3543,8 +3627,8 @@ fn to_bekern_inner(
                                 emit_ctx()
                             ));
                         }
-                        let (r, n) = match (e.tuplet_start, e.tuplet_ratio) {
-                            (_, Some(t)) => (t, e.tuplet_start.unwrap_or(1)),
+                        let (r, n) = match (starts.first().copied(), e.tuplet_ratio) {
+                            (_, Some(t)) => (t, starts.first().copied().unwrap_or(1)),
                             // A bare visual start (no time-modification)
                             // carries no ratio, so it cannot anchor a
                             // timing wrapper — inventing (3,2) here would
@@ -3558,7 +3642,7 @@ fn to_bekern_inner(
                             }
                         };
                         emit_tuplet_start(&mut out, r, dialect);
-                        open.entry(key).or_default().push((r, n));
+                        open.entry(key).or_default().push((r, n, false));
                         // Round from the unrounded gap (0.667 x 3/2 is
                         // exactly a quarter; rounding `written` first
                         // would bake the quantum in as 1.0005).
@@ -3596,12 +3680,13 @@ fn to_bekern_inner(
             // above already switched `seg` to this key.
             if flushed_key != Some(key)
                 && e.tuplet_ratio.is_none()
-                && e.tuplet_start.is_none()
-                && e.tuplet_stop.is_none()
+                && starts.is_empty()
+                && stops.is_empty()
                 && open.get(&key).is_some_and(|s| !s.is_empty())
             {
-                open.get_mut(&key).and_then(|s| s.pop());
-                emit_tuplet_stop(&mut out, dialect);
+                while open.get_mut(&key).and_then(|s| s.pop()).is_some() {
+                    emit_tuplet_stop(&mut out, dialect);
+                }
             }
         }
         // Inline cursor-anchored notation state (clef/key/time changes,
@@ -3610,58 +3695,79 @@ fn to_bekern_inner(
         if !is_beat_zero_start {
             emit_cursor_state!();
         }
-        if let Some(num) = e.tuplet_start {
+        if !starts.is_empty() {
             if let Some(ratio) = e.tuplet_ratio {
-                // Same bracket as a reopened cross-bar span (identical ratio
-                // AND number): the reopen above already restored + emitted
-                // it — pushing again would double-scale every member note
-                // (e.g. 16th x2/3 twice = 53 ticks instead of 80).
                 // Sequential, not nested: an explicitly starting bracket of
                 // a different ratio arriving where the voice cursor abuts
-                // means the previous run ended exactly here (an unmarked
-                // duplet run giving way to triplets mid-measure, ds0226) —
-                // nesting it would double-scale below. Only the unnumbered
-                // top closes (implicit runs always carry number 1; a
-                // numbered top is surely an explicit bracket genuinely
-                // containing the new one). Skipped for just-restored spans:
-                // the barline reads nest by default (the pre-bar content
-                // ends there by construction, so abutment carries no
-                // information).
-                // `cursor_abuts` is false mid-chord by construction (the
-                // gap block is skipped for chord tones), so this never
-                // fires mid-chord-run: the root decides for the chord.
+                // means an unmarked implicit run ended exactly here (e.g.
+                // ds0226). Explicit brackets (waiting for their own stop)
+                // are never closed here so nested tuplets stay intact.
                 if !restored_this_event
                     && cursor_abuts
                     && matches!(open.get(&key).and_then(|s| s.last().copied()),
-                        Some(((a, n), 1)) if (a, n) != ratio)
+                        Some(((a, n), _, true)) if (a, n) != ratio)
                 {
                     open.get_mut(&key).and_then(|s| s.pop());
                     emit_tuplet_stop(&mut out, dialect);
                 }
-                let top = open.get(&key).and_then(|s| s.last().copied());
-                if top != Some((ratio, num)) {
-                    open.entry(key).or_default().push((ratio, num));
-                    emit_tuplet_start(&mut out, ratio, dialect);
+                for (s_idx, &num) in starts.iter().enumerate() {
+                    let top = open.get(&key).and_then(|s| s.last().copied());
+                    let already_matches = top.is_some_and(|(tr, tn, _)| {
+                        tn == num
+                            && (tr == ratio
+                                || open
+                                    .get(&key)
+                                    .is_some_and(|s| reduce_ratio(span_scale_rat(s)) == reduce_ratio(ratio)))
+                    });
+                    if already_matches {
+                        continue;
+                    }
+                    let push_ratio = if s_idx == 0 && starts.len() == 1 {
+                        if let Some(stack) = open.get(&key).filter(|s| !s.is_empty()) {
+                            let top_num = stack.last().unwrap().1;
+                            if top_num != num {
+                                let (p_open, q_open) = span_scale_rat(stack);
+                                let rel = reduce_ratio((
+                                    ratio.0.saturating_mul(q_open),
+                                    ratio.1.saturating_mul(p_open),
+                                ));
+                                if rel.0 > 0 && rel.1 > 0 && rel.0 != rel.1 {
+                                    rel
+                                } else {
+                                    ratio
+                                }
+                            } else {
+                                ratio
+                            }
+                        } else {
+                            ratio
+                        }
+                    } else {
+                        ratio
+                    };
+                    open.entry(key).or_default().push((push_ratio, num, false));
+                    emit_tuplet_start(&mut out, push_ratio, dialect);
                 }
             } else {
-                // Visual-only bracket start (no time-modification): the
-                // engraved ticks are straight, so no scaling span opens —
-                // opening one would phantom-shift every member onset
-                // (ds0091 m37: 0.167-beat lies). The number is recorded so
-                // the bracket's own stop balances explicitly below; chord
-                // tones repeating the root's marker are idempotent.
-                if !(continues_chord && last_visual_start == Some((key, num))) {
-                    pending_visual.entry(key).or_default().push(num);
-                    last_visual_start = Some((key, num));
+                // Visual-only bracket start (no time-modification).
+                for &num in &starts {
+                    if !(continues_chord && last_visual_start == Some((key, num))) {
+                        pending_visual.entry(key).or_default().push(num);
+                        last_visual_start = Some((key, num));
+                    }
                 }
             }
         } else if let Some(ratio) = e.tuplet_ratio {
             // Marker-less member (page-cut continuation or unmarked
-            // inner note): open implicitly unless this exact ratio is
-            // already on top.
-            let top = open.get(&key).and_then(|s| s.last().map(|t| t.0));
-            if top != Some(ratio) {
-                open.entry(key).or_default().push((ratio, 1));
+            // inner note): open implicitly unless this exact ratio (or
+            // the cumulative product of the open stack) already matches.
+            let already_active = open.get(&key).is_some_and(|s| {
+                !s.is_empty()
+                    && (s.last().unwrap().0 == ratio
+                        || reduce_ratio(span_scale_rat(s)) == reduce_ratio(ratio))
+            });
+            if !already_active {
+                open.entry(key).or_default().push((ratio, 1, true));
                 emit_tuplet_start(&mut out, ratio, dialect);
             }
         }
@@ -4035,44 +4141,33 @@ fn to_bekern_inner(
         // (the only events that skip the flush) are forced same-key by
         // `continues_chord`. So the take-then-set never silently
         // discards another key's pending stop.
-        if let Some(num) = e.tuplet_stop {
-            // Validate now (loud on mismatch), but emit the token later:
-            // the stopped note's same-onset chord tones still belong to
-            // this bracket, so the span stays open (and scaled) through
-            // them. The pop + token happen at the loop-top flush, at the
-            // barline, or at end of stream — never mid-chord. Emitting
-            // here would let a chord tone re-open a phantom implicit
-            // span with the wrong number and displace every later note.
-            match open.get(&key).and_then(|s| s.last()) {
-                // No open span on this key. Two honest sub-cases, never
-                // a dangling stop and never a silent skip:
-                // * the stopped note carries its ratio (time-modification):
-                //   a page-truncated bracket whose opener lives off-page.
-                //   The note's own timing is exact, so the span opens
-                //   implicitly here (explicit start token, like the
-                //   implicit-member rule) and closes through the normal
-                //   deferred path — balanced by construction.
-                // * no ratio (visual-only bracket): the stop balances
-                //   against a pending visual start of the same number on
-                //   this key (ds0324-p4 split-m8) and emits nothing — the
-                //   note stays straight, exactly as engraved. With nothing
-                //   pending it is a stray and fails closed.
-                None => {
-                    if let Some(ratio) = e.tuplet_ratio {
-                        if deferred_stop != Some((key, num)) {
-                            if let Some((dkey, dnum)) = deferred_stop.take() {
+        if !stops.is_empty() {
+            let stack_len = open.get(&key).map_or(0, Vec::len);
+            if stack_len == 0 {
+                if let Some(ratio) = e.tuplet_ratio {
+                    if stops.len() == 1 {
+                        let num = stops[0];
+                        if last_ratio_stops.as_ref() != Some(&(key, stops.clone())) {
+                            for (dkey, dnum) in deferred_stops.drain(..) {
                                 flush_stop(&mut out, &mut open, dkey, dnum, e.measure, dialect)?;
                             }
-                            debug_assert!(deferred_stop.is_none());
-                            open.entry(key).or_default().push((ratio, num));
+                            open.entry(key).or_default().push((ratio, num, false));
                             emit_tuplet_start(&mut out, ratio, dialect);
-                            deferred_stop = Some((key, num));
+                            deferred_stops.push((key, num));
+                            last_ratio_stops = Some((key, stops));
                         }
                     } else {
+                        return Err(format!(
+                            "unmatched tuplet-stop (number {}) at measure {}",
+                            stops[0], e.measure
+                        ));
+                    }
+                } else {
+                    for &num in &stops {
                         if continues_chord && last_visual_stop == Some((key, num)) {
-                            // Chord-tone duplicate of the root's visual
-                            // stop: idempotent, like the ratio path.
-                        } else if let Some(pending) = pending_visual.get_mut(&key) {
+                            continue;
+                        }
+                        if let Some(pending) = pending_visual.get_mut(&key) {
                             if let Some(i) = pending.iter().rposition(|&n| n == num) {
                                 pending.remove(i);
                                 last_visual_stop = Some((key, num));
@@ -4090,29 +4185,48 @@ fn to_bekern_inner(
                         }
                     }
                 }
-                Some(&(_, open_num)) if open_num == num => {
-                    // A repeated stop marker on a later tone of the same
-                    // chord run is idempotent (mirrors the explicit-start
-                    // dedup): the first marker already deferred this
-                    // stop, so skip instead of flushing mid-chord.
-                    if deferred_stop != Some((key, num)) {
-                        if let Some((dkey, dnum)) = deferred_stop.take() {
-                            flush_stop(&mut out, &mut open, dkey, dnum, e.measure, dialect)?;
-                        }
-                        // Single-slot invariant: the take above cleared
-                        // any pending stop, so two keys never have stops
-                        // pending at once (loop-top flush runs before any
-                        // new event is processed).
-                        debug_assert!(deferred_stop.is_none());
-                        deferred_stop = Some((key, num));
+            } else if continues_chord && last_ratio_stops.as_ref() == Some(&(key, stops.clone())) {
+                // Repeated stop marker on a later tone of the same chord run: idempotent.
+            } else if stack_len >= stops.len() {
+                let stack_top_nums: Vec<u32> = open[&key]
+                    .iter()
+                    .rev()
+                    .take(stops.len())
+                    .map(|t| t.1)
+                    .collect();
+                let exact_match = stack_top_nums == stops;
+                let perm_match = !exact_match && stops.len() > 1 && {
+                    let mut a = stack_top_nums.clone();
+                    let mut b = stops.clone();
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    a == b
+                };
+                if exact_match || perm_match {
+                    for (dkey, dnum) in deferred_stops.drain(..) {
+                        flush_stop(&mut out, &mut open, dkey, dnum, e.measure, dialect)?;
                     }
-                }
-                _ => {
+                    for dnum in stack_top_nums {
+                        deferred_stops.push((key, dnum));
+                    }
+                    last_ratio_stops = Some((key, stops));
+                } else {
+                    let bad_num = stops
+                        .iter()
+                        .copied()
+                        .find(|n| !stack_top_nums.contains(n))
+                        .unwrap_or(stops[0]);
                     return Err(format!(
                         "unmatched tuplet-stop (number {}) at measure {}",
-                        num, e.measure
+                        bad_num, e.measure
                     ));
                 }
+            } else {
+                let bad_num = stops.get(stack_len).copied().unwrap_or(stops[0]);
+                return Err(format!(
+                    "unmatched tuplet-stop (number {}) at measure {}",
+                    bad_num, e.measure
+                ));
             }
         }
         prev = Some((
@@ -4126,7 +4240,7 @@ fn to_bekern_inner(
         ));
     }
     // A stop deferred past the final event's chord run flushes here.
-    if let Some((dkey, dnum)) = deferred_stop.take() {
+    for (dkey, dnum) in deferred_stops.drain(..) {
         flush_stop(&mut out, &mut open, dkey, dnum, measure, dialect)?;
     }
     // Page-cut leftovers stay open: no stops are emitted here. A stop
@@ -6733,5 +6847,191 @@ mod tests {
             p3_out.contains("clef-G-2 key+1 time-4-4 clef-F-4 key+1"),
             "page 3 lost active_clefs[0] after cutaway page 2: {p3_out}"
         );
+    }
+
+    #[test]
+    fn v4_256th_longa_maxima_and_32_4_meter_roundtrip() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>64</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>32</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2048</duration><voice>1</voice><type>maxima</type></note>
+    </measure>
+    <measure number="2">
+      <attributes><time><beats>16</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>1024</duration><voice>1</voice><type>long</type></note>
+    </measure>
+    <measure number="3">
+      <attributes><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>256th</type></note>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>256th</type></note>
+      <note><rest/><duration>2</duration><voice>1</voice><type>128th</type></note>
+      <note><rest/><duration>4</duration><voice>1</voice><type>64th</type></note>
+      <note><rest/><duration>8</duration><voice>1</voice><type>32nd</type></note>
+      <note><rest/><duration>16</duration><voice>1</voice><type>16th</type></note>
+      <note><rest/><duration>32</duration><voice>1</voice><type>eighth</type></note>
+      <note><rest/><duration>64</duration><voice>1</voice><type>quarter</type></note>
+      <note><rest/><duration>128</duration><voice>1</voice><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let evs = super::super::musicxml_import::bekern_events(xml).unwrap();
+        let hds = super::super::musicxml_import::staff_headers(xml).unwrap();
+        let (toks, _) = super::to_bekern_v4(&evs, &hds).unwrap();
+        let joined = toks.join(" ");
+        assert!(
+            joined.contains("time-open 3 2 time-slash 4 time-close"),
+            "missing decomposed 32/4 meter: {joined}"
+        );
+        assert!(toks.iter().any(|t| t == "maxima"), "missing maxima: {joined}");
+        assert!(toks.iter().any(|t| t == "longa"), "missing longa: {joined}");
+        assert_eq!(
+            toks.iter().filter(|t| t.as_str() == "256th").count(),
+            2,
+            "missing 256th pair: {joined}"
+        );
+
+        let dec = super::super::decode::decode_bekern(&joined).expect("decode v4 durations");
+        let ts = dec.time.expect("decoded time sig");
+        assert_eq!(ts.beats, 32);
+        assert_eq!(ts.beat_type, 4);
+        let pitched: Vec<_> = dec.parts[0].notes.iter().filter(|n| !n.rest).collect();
+        assert_eq!(pitched.len(), 4);
+        assert!((pitched[0].dur - 32.0).abs() < 1e-6);
+        assert!((pitched[1].dur - 16.0).abs() < 1e-6);
+        assert!((pitched[2].dur - 0.015625).abs() < 1e-6);
+        assert!((pitched[3].dur - 0.015625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nested_tuplet_cumulative_time_mod_and_dual_stop_roundtrip() {
+        // Outer 3:2 eighths (2x) + inner 5:4 32nds (5x, cumulative XML time-mod 15:8)
+        // ending with dual <tuplet type="stop" number="2"/><tuplet type="stop" number="1"/>,
+        // followed by a straight dotted half note filling beats 1..4 with zero phantom rests.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>6720</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2240</duration><voice>1</voice><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><notations><tuplet type="start" number="1" bracket="yes"/></notations></note>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>2240</duration><voice>1</voice><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification></note>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>448</duration><voice>1</voice><type>32nd</type><time-modification><actual-notes>15</actual-notes><normal-notes>8</normal-notes></time-modification><notations><tuplet type="start" number="2" bracket="yes"/></notations></note>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>448</duration><voice>1</voice><type>32nd</type><time-modification><actual-notes>15</actual-notes><normal-notes>8</normal-notes></time-modification></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>448</duration><voice>1</voice><type>32nd</type><time-modification><actual-notes>15</actual-notes><normal-notes>8</normal-notes></time-modification></note>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>448</duration><voice>1</voice><type>32nd</type><time-modification><actual-notes>15</actual-notes><normal-notes>8</normal-notes></time-modification></note>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>448</duration><voice>1</voice><type>32nd</type><time-modification><actual-notes>15</actual-notes><normal-notes>8</normal-notes></time-modification><notations><tuplet type="stop" number="2"/><tuplet type="stop" number="1"/></notations></note>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>20160</duration><voice>1</voice><type>half</type><dot/></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let evs = super::super::musicxml_import::bekern_events(xml).unwrap();
+        let hds = super::super::musicxml_import::staff_headers(xml).unwrap();
+        let (toks, _) = super::to_bekern_v4(&evs, &hds).unwrap();
+        let joined = toks.join(" ");
+        assert!(joined.contains("tup-open-3:2"), "missing outer 3:2: {joined}");
+        assert!(joined.contains("tup-open-5:4"), "missing relative inner 5:4: {joined}");
+        assert!(!joined.contains("tup-open-15:8"), "should decompose nested 15:8 under 3:2 to 5:4: {joined}");
+        assert_eq!(
+            toks.iter().filter(|t| t.as_str() == "tup-close").count(),
+            2,
+            "expected 2 tup-close tokens: {joined}"
+        );
+        assert!(
+            !toks.iter().any(|t| t == "rest" || t == "rest-hidden"),
+            "unexpected phantom gap rest in nested tuplet bar: {joined}"
+        );
+
+        let dec = super::super::decode::decode_bekern(&joined).expect("decode nested tuplet");
+        let notes: Vec<_> = dec.parts[0].notes.iter().filter(|n| !n.rest).collect();
+        assert_eq!(notes.len(), 8);
+        assert!((notes[0].dur - 1.0 / 3.0).abs() < 1e-6);
+        assert!((notes[2].dur - 1.0 / 15.0).abs() < 1e-6);
+        assert!((notes[7].onset - 1.0).abs() < 1e-6);
+        assert!((notes[7].dur - 3.0).abs() < 1e-6);
+
+        // Also verify v1/v3 compile cleanly on the same nested-tuplet score.
+        let (v1_toks, _) = super::to_bekern(&evs, &hds).unwrap();
+        assert!(v1_toks.iter().any(|t| t == "tuplet-start-3-2"));
+        assert!(v1_toks.iter().any(|t| t == "tuplet-start-5-4"));
+        assert_eq!(v1_toks.iter().filter(|t| t.as_str() == "tuplet-stop").count(), 2);
+    }
+
+    #[test]
+    fn v4_bar_rest_hidden_and_other_dynamics_sp_spp_sff_roundtrip() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="below"><direction-type><dynamics><other-dynamics>sp</other-dynamics></dynamics></direction-type></direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <direction placement="below"><direction-type><dynamics><other-dynamics>spp</other-dynamics></dynamics></direction-type></direction>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <direction placement="below"><direction-type><dynamics><other-dynamics>sff</other-dynamics></dynamics></direction-type></direction>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="2">
+      <note print-object="no"><rest measure="yes"/><duration>16</duration><voice>1</voice></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let evs = super::super::musicxml_import::bekern_events(xml).unwrap();
+        let hds = super::super::musicxml_import::staff_headers(xml).unwrap();
+        let (toks_v4, _) = super::to_bekern_v4(&evs, &hds).unwrap();
+        let joined = toks_v4.join(" ");
+        assert!(toks_v4.iter().any(|t| t == "dyn-sp"), "missing dyn-sp: {joined}");
+        assert!(toks_v4.iter().any(|t| t == "dyn-spp"), "missing dyn-spp: {joined}");
+        assert!(toks_v4.iter().any(|t| t == "dyn-sff"), "missing dyn-sff: {joined}");
+        assert!(
+            toks_v4.iter().any(|t| t == "bar-rest-hidden"),
+            "missing bar-rest-hidden in v4: {joined}"
+        );
+        assert!(
+            !toks_v4.iter().any(|t| t == "bar-rest"),
+            "hidden bar rest leaked plain bar-rest in v4: {joined}"
+        );
+
+        // In v3 (`to_bekern_full`), hidden bar rest collapses to `bar-rest`.
+        let (toks_v3, _) = super::to_bekern_full(&evs, &hds).unwrap();
+        assert!(toks_v3.iter().any(|t| t == "bar-rest"));
+        assert!(!toks_v3.iter().any(|t| t == "bar-rest-hidden"));
+
+        // Full roundtrip: v4 bekern -> decode -> MusicXML -> re-import -> v4 bekern.
+        let dec = super::super::decode::decode_bekern(&joined).expect("decode v4 sp/spp/sff/bar-rest-hidden");
+        let (sc, mut losses) = super::super::parse_score(&dec).expect("parse score");
+        let out_xml = super::super::to_musicxml(&sc, &mut losses);
+        assert!(out_xml.contains("<other-dynamics>sp</other-dynamics>"), "XML:\n{out_xml}");
+        assert!(out_xml.contains("<other-dynamics>spp</other-dynamics>"), "XML:\n{out_xml}");
+        assert!(out_xml.contains("<other-dynamics>sff</other-dynamics>"), "XML:\n{out_xml}");
+        assert!(
+            out_xml.contains("<rest measure=\"yes\" print-object=\"no\"/>"),
+            "roundtrip XML lost hidden bar-rest:\n{out_xml}"
+        );
+        let evs2 = super::super::musicxml_import::bekern_events(&out_xml).unwrap();
+        let hds2 = super::super::musicxml_import::staff_headers(&out_xml).unwrap();
+        let (toks_v4_rt, _) = super::to_bekern_v4(&evs2, &hds2).unwrap();
+        assert!(toks_v4_rt.iter().any(|t| t == "bar-rest-hidden"));
+        assert!(toks_v4_rt.iter().any(|t| t == "dyn-sp"));
+        assert!(toks_v4_rt.iter().any(|t| t == "dyn-spp"));
+        assert!(toks_v4_rt.iter().any(|t| t == "dyn-sff"));
     }
 }

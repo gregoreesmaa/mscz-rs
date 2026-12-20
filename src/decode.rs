@@ -106,29 +106,44 @@ fn parse_time_v4_at(
             let mut j = i + 1;
             let mut groups: Vec<(Vec<u32>, Option<u32>)> = vec![(Vec::new(), None)];
             let mut in_den = false;
+            let mut cur_digits = String::new();
+            let flush_digits = |cur_digits: &mut String,
+                                in_den: bool,
+                                groups: &mut Vec<(Vec<u32>, Option<u32>)>| {
+                if !cur_digits.is_empty() {
+                    if let Ok(v) = cur_digits.parse::<u32>() {
+                        if v > 0 {
+                            if in_den {
+                                if let Some(last) = groups.last_mut() {
+                                    last.1 = Some(v);
+                                }
+                            } else if let Some(last) = groups.last_mut() {
+                                last.0.push(v);
+                            }
+                        }
+                    }
+                    cur_digits.clear();
+                }
+            };
             while let Some(&tk) = toks.get(j) {
                 j += 1;
                 if tk == "time-close" {
+                    flush_digits(&mut cur_digits, in_den, &mut groups);
                     break;
                 } else if tk == "time-plus" {
+                    flush_digits(&mut cur_digits, in_den, &mut groups);
                     if in_den {
                         groups.push((Vec::new(), None));
                         in_den = false;
                     }
                 } else if tk == "time-slash" {
+                    flush_digits(&mut cur_digits, in_den, &mut groups);
                     in_den = true;
-                } else if let Ok(v) = tk.parse::<u32>() {
-                    if v > 0 {
-                        if in_den {
-                            if let Some(last) = groups.last_mut() {
-                                last.1 = Some(v);
-                            }
-                        } else if let Some(last) = groups.last_mut() {
-                            last.0.push(v);
-                        }
-                    }
+                } else if !tk.is_empty() && tk.bytes().all(|b| b.is_ascii_digit()) {
+                    cur_digits.push_str(tk);
                 }
             }
+            flush_digits(&mut cur_digits, in_den, &mut groups);
             groups.retain(|(nums, _)| !nums.is_empty());
             if groups.is_empty() {
                 return Some((
