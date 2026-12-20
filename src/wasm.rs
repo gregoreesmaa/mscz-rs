@@ -98,7 +98,11 @@ fn last_non_l3_token<'a>(toks: &[&'a str]) -> (Option<&'a str>, Option<&'a str>)
 }
 
 fn is_bar_token(tok: &str) -> bool {
-    tok == "bar" || (tok.starts_with("bar-") && tok != "bar-rest" && tok != "bar-repeat-left")
+    tok == "bar"
+        || (tok.starts_with("bar-")
+            && tok != "bar-rest"
+            && tok != "bar-rest-hidden"
+            && tok != "bar-repeat-left")
 }
 
 fn is_text_span_start(tok: &str) -> bool {
@@ -1211,7 +1215,73 @@ pub fn compile_musicxml_to_mscz(xml: &str, title: Option<&str>) -> Result<Vec<u8
     if xml.trim().is_empty() {
         return Err("empty MusicXML input".to_string());
     }
-    let mut input = crate::musicxml_import::score_input_from_musicxml(xml)?;
+    let v4_input = (|| -> Result<crate::ScoreInput, String> {
+        let events = crate::musicxml_import::bekern_events(xml)?;
+        let headers = crate::musicxml_import::staff_headers(xml)?;
+        let (tokens, _) = crate::bekern::to_bekern_v4(&events, &headers)?;
+        let joined = tokens.join(" ");
+        let (mut input, _) = decode::decode_bekern_unmerged_lenient(&joined)?;
+        if let Ok(meta) = crate::musicxml_import::score_input_from_musicxml(xml) {
+            if input.title.is_none() {
+                input.title = meta.title;
+            }
+            if input.subtitle.is_none() {
+                input.subtitle = meta.subtitle;
+            }
+            if input.composer.is_none() {
+                input.composer = meta.composer;
+            }
+            if input.lyricist.is_none() {
+                input.lyricist = meta.lyricist;
+            }
+            if input.arranger.is_none() {
+                input.arranger = meta.arranger;
+            }
+            if input.copyright.is_none() {
+                input.copyright = meta.copyright;
+            }
+            if input.page_number.is_none() {
+                input.page_number = meta.page_number;
+            }
+            for (idx, dst) in input.parts.iter_mut().enumerate() {
+                let p_idx = dst
+                    .full
+                    .as_deref()
+                    .and_then(|f| f.part_index)
+                    .unwrap_or(idx as u32) as usize;
+                if let Some(src) = meta.parts.get(p_idx) {
+                    if dst.name.starts_with("Staff ") && !src.name.is_empty() {
+                        dst.name = src.name.clone();
+                    }
+                    if let Some(src_full) = src.full.as_deref() {
+                        let dst_full = dst
+                            .full
+                            .get_or_insert_with(|| Box::new(crate::FullPartExt::default()));
+                        if dst_full.short_name.is_none() {
+                            dst_full.short_name = src_full.short_name.clone();
+                        }
+                        if dst_full.instrument_sound.is_none() {
+                            dst_full.instrument_sound = src_full.instrument_sound.clone();
+                        }
+                        if dst_full.midi_program.is_none() {
+                            dst_full.midi_program = src_full.midi_program;
+                        }
+                        if dst_full.transpose.is_none() {
+                            dst_full.transpose = src_full.transpose;
+                        }
+                        if dst_full.transpose_octave.is_none() {
+                            dst_full.transpose_octave = src_full.transpose_octave;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(input)
+    })();
+    let mut input = match v4_input {
+        Ok(inp) => inp,
+        Err(_) => crate::musicxml_import::score_input_from_musicxml(xml)?,
+    };
     if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
         input.title = Some(t.to_string());
     }

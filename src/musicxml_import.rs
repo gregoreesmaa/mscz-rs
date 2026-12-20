@@ -495,7 +495,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                     Item::NewSystem => {}
                     Item::Direction(_)
                     | Item::Barline(_)
-                    | Item::Harmony(_)
+                    | Item::Harmony { .. }
                     | Item::FretGrid(_)
                     | Item::FiguredBass(_) => {}
                     Item::Backup(d) => {
@@ -610,7 +610,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                     && actual > 1e-6
                     && actual < barlen_beats - 1e-6);
             if eff_pickup {
-                if is_pickup && actual > 1e-6 && actual < barlen_beats - 1e-6 {
+                if actual > 1e-6 && actual < barlen_beats - 1e-6 {
                     let f = measure_attrs_map
                         .entry(logical_m)
                         .or_insert_with(|| MeasureAttr {
@@ -801,6 +801,8 @@ struct DirEv {
     /// `pedal-line-start`, `pedal-line-change`, `pedal-line-stop`, `perc-damp`, `perc-damp-all`,
     /// `nav-dc-al-fine`, `nav-dc-al-coda`, `nav-ds-al-fine`, `nav-ds-al-coda`, `nav-to-coda`).
     v4_directions: Vec<String>,
+    /// Musical-tick `<offset>` relative to current cursor (`0` when absent).
+    offset: i64,
 }
 
 /// A `<barline>` element: `left` is the `location="left"` attribute,
@@ -1628,11 +1630,6 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
             let items = measure_items(meas);
             for it in &items {
                 if let Item::Attributes(a) = it {
-                    if let Some(d) = a.divisions {
-                        if d > 0 {
-                            divisions = d;
-                        }
-                    }
                     if let Some(s) = a.staves {
                         part_staves = part_staves.max(s.max(1));
                     }
@@ -1801,7 +1798,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                 pend_v4_dirs.clear();
                 pend_text_spans.clear();
             }
-            let div = divisions as f64;
+            let mut div = divisions as f64;
             let meas_start_len = out.len();
             if let Some(mrep) = active_mrep {
                 pend_mrep = Some(mrep);
@@ -1810,9 +1807,183 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
             let mut last_onset = 0i64;
             let mut last_staff = 1u32;
             let mut grace_seq = 0u32;
+            let mut deferred_harmonies: Vec<(i64, String)> = Vec::new();
+            let mut deferred_dirs: Vec<(i64, DirEv)> = Vec::new();
+            let find_target_note_idx = |out: &[BekernNote], start_len: usize, target_beats: f64| -> Option<usize> {
+                if start_len >= out.len() {
+                    return None;
+                }
+                let mut best_idx: Option<usize> = None;
+                let mut best_dist = f64::INFINITY;
+                for (k, ev) in out[start_len..].iter().enumerate() {
+                    let idx = start_len + k;
+                    let dist = (ev.onset - target_beats).abs();
+                    if dist + 1e-6 < best_dist || (dist - best_dist).abs() <= 1e-6 && ev.onset <= target_beats + 1e-3 {
+                        best_dist = dist;
+                        best_idx = Some(idx);
+                    }
+                }
+                best_idx
+            };
+            let push_dir_to_pend = |d: DirEv,
+                                    pend_dyn: &mut Option<String>,
+                                    pend_v2_dyn: &mut Option<String>,
+                                    pend_extra_dyns: &mut Vec<String>,
+                                    pend_v4_dyns: &mut Vec<String>,
+                                    pend_hair: &mut Option<String>,
+                                    pend_extra_hairpins: &mut Vec<String>,
+                                    pend_ottava: &mut Option<String>,
+                                    pend_num_hairpins: &mut Vec<String>,
+                                    pend_ottava_15: &mut Vec<String>,
+                                    active_15_dir: &mut Option<&'static str>,
+                                    pend_pedals: &mut Vec<String>,
+                                    pend_v4_dirs: &mut Vec<String>,
+                                    pend_nav: &mut Vec<String>,
+                                    pend_inst_change: &mut Option<String>,
+                                    pend_text_spans: &mut Vec<(String, String)>| {
+                if let Some(tok) = d.dynamic {
+                    *pend_dyn = Some(tok);
+                }
+                if let Some(tok) = d.v2_dynamic {
+                    if let Some(prev_tok) = pend_v2_dyn.replace(tok) {
+                        pend_extra_dyns.push(prev_tok);
+                    }
+                }
+                if let Some(tok) = d.v4_dynamic {
+                    pend_v4_dyns.push(tok);
+                }
+                if let Some(tok) = d.wedge {
+                    if let Some(prev_tok) = pend_hair.replace(tok) {
+                        pend_extra_hairpins.push(prev_tok);
+                    }
+                }
+                if let Some(tok) = d.ottava {
+                    *pend_ottava = Some(tok);
+                }
+                if let Some(tok) = d.full_hairpin {
+                    pend_num_hairpins.push(tok);
+                }
+                if let Some(tok) = d.ottava_15 {
+                    match tok.as_str() {
+                        "15ma-open" => {
+                            *active_15_dir = Some("15ma");
+                            pend_ottava_15.push(tok);
+                        }
+                        "15mb-open" => {
+                            *active_15_dir = Some("15mb");
+                            pend_ottava_15.push(tok);
+                        }
+                        "15-stop" => {
+                            let close_tok = match active_15_dir.take() {
+                                Some("15mb") => "15mb-close",
+                                _ => "15ma-close",
+                            };
+                            pend_ottava_15.push(close_tok.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(tok) = d.pedal {
+                    pend_pedals.push(tok);
+                }
+                if !d.v4_directions.is_empty() {
+                    pend_v4_dirs.extend(d.v4_directions);
+                }
+                if !d.navigation.is_empty() {
+                    pend_nav.extend(d.navigation);
+                }
+                if let Some(ic) = d.inst_change {
+                    *pend_inst_change = Some(ic);
+                }
+                if !d.text_spans.is_empty() {
+                    pend_text_spans.extend(d.text_spans);
+                }
+            };
+            let attach_dir_to_event = |d: DirEv,
+                                       ev: &mut BekernNote,
+                                       active_15_dir: &mut Option<&'static str>| {
+                if let Some(tok) = d.dynamic {
+                    if ev.dynamic.is_none() {
+                        ev.dynamic = Some(tok);
+                    } else {
+                        ev.extra_dynamics.push(tok);
+                    }
+                }
+                if let Some(tok) = d.v2_dynamic {
+                    if ev.v2_dynamic.is_none() {
+                        ev.v2_dynamic = Some(tok);
+                    } else {
+                        ev.extra_dynamics.push(tok);
+                    }
+                }
+                if let Some(tok) = d.wedge {
+                    if ev.hairpin.is_none() {
+                        ev.hairpin = Some(tok);
+                    } else {
+                        ev.extra_hairpins.push(tok);
+                    }
+                }
+                if let Some(tok) = d.ottava {
+                    ev.ottava = Some(tok);
+                }
+                if d.v4_dynamic.is_some()
+                    || d.full_hairpin.is_some()
+                    || d.ottava_15.is_some()
+                    || d.pedal.is_some()
+                    || !d.v4_directions.is_empty()
+                    || !d.navigation.is_empty()
+                    || d.inst_change.is_some()
+                    || !d.text_spans.is_empty()
+                {
+                    let f = ev
+                        .full
+                        .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()));
+                    if let Some(tok) = d.v4_dynamic {
+                        f.v4_dynamics.push(tok);
+                    }
+                    if let Some(tok) = d.full_hairpin {
+                        f.numbered_hairpins.push(tok);
+                    }
+                    if let Some(tok) = d.ottava_15 {
+                        match tok.as_str() {
+                            "15ma-open" => {
+                                *active_15_dir = Some("15ma");
+                                f.ottava_15.push(tok);
+                            }
+                            "15mb-open" => {
+                                *active_15_dir = Some("15mb");
+                                f.ottava_15.push(tok);
+                            }
+                            "15-stop" => {
+                                let close_tok = match active_15_dir.take() {
+                                    Some("15mb") => "15mb-close",
+                                    _ => "15ma-close",
+                                };
+                                f.ottava_15.push(close_tok.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(tok) = d.pedal {
+                        f.pedals.push(tok);
+                    }
+                    f.v4_directions.extend(d.v4_directions);
+                    f.navigation.extend(d.navigation);
+                    if let Some(ic) = d.inst_change {
+                        f.inst_change = Some(ic);
+                    }
+                    f.text_spans.extend(d.text_spans);
+                }
+            };
             for it in measure_items(meas) {
                 match it {
                     Item::Attributes(a) => {
+                        if let Some(d) = a.divisions {
+                            if d > 0 {
+                                divisions = d;
+                                div = divisions as f64;
+                            }
+                        }
                         for (n, sign, line, oct) in a.clefs {
                             if cur_clefs.get(&n).copied() != Some((sign, line, oct)) {
                                 if cur_clefs.contains_key(&n) {
@@ -1874,8 +2045,23 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         }
                     }
                     Item::NewPage(_) | Item::NewSystem => {}
-                    Item::Harmony(h) => {
-                        pend_text_spans.push(("<harm>".to_string(), h));
+                    Item::Harmony { text: h, offset } => {
+                        if offset == 0 {
+                            pend_text_spans.push(("<harm>".to_string(), h));
+                        } else if offset < 0 {
+                            let target_beats = round3((cursor + offset).max(0) as f64 / div);
+                            if let Some(idx) = find_target_note_idx(&out, meas_start_len, target_beats) {
+                                out[idx]
+                                    .full
+                                    .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()))
+                                    .text_spans
+                                    .push(("<harm>".to_string(), h));
+                            } else {
+                                pend_text_spans.push(("<harm>".to_string(), h));
+                            }
+                        } else {
+                            deferred_harmonies.push((cursor + offset, h));
+                        }
                     }
                     Item::FretGrid(fg) => {
                         pend_text_spans.push(("<fret-grid>".to_string(), fg));
@@ -1884,62 +2070,52 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         pend_text_spans.push(("<fb>".to_string(), fb));
                     }
                     Item::Direction(d) => {
-                        if let Some(tok) = d.dynamic {
-                            pend_dyn = Some(tok);
-                        }
-                        if let Some(tok) = d.v2_dynamic {
-                            if let Some(prev_tok) = pend_v2_dyn.replace(tok) {
-                                pend_extra_dyns.push(prev_tok);
+                        let offset = d.offset;
+                        if offset == 0 {
+                            push_dir_to_pend(
+                                d,
+                                &mut pend_dyn,
+                                &mut pend_v2_dyn,
+                                &mut pend_extra_dyns,
+                                &mut pend_v4_dyns,
+                                &mut pend_hair,
+                                &mut pend_extra_hairpins,
+                                &mut pend_ottava,
+                                &mut pend_num_hairpins,
+                                &mut pend_ottava_15,
+                                &mut active_15_dir,
+                                &mut pend_pedals,
+                                &mut pend_v4_dirs,
+                                &mut pend_nav,
+                                &mut pend_inst_change,
+                                &mut pend_text_spans,
+                            );
+                        } else if offset < 0 {
+                            let target_beats = round3((cursor + offset).max(0) as f64 / div);
+                            if let Some(idx) = find_target_note_idx(&out, meas_start_len, target_beats) {
+                                attach_dir_to_event(d, &mut out[idx], &mut active_15_dir);
+                            } else {
+                                push_dir_to_pend(
+                                    d,
+                                    &mut pend_dyn,
+                                    &mut pend_v2_dyn,
+                                    &mut pend_extra_dyns,
+                                    &mut pend_v4_dyns,
+                                    &mut pend_hair,
+                                    &mut pend_extra_hairpins,
+                                    &mut pend_ottava,
+                                    &mut pend_num_hairpins,
+                                    &mut pend_ottava_15,
+                                    &mut active_15_dir,
+                                    &mut pend_pedals,
+                                    &mut pend_v4_dirs,
+                                    &mut pend_nav,
+                                    &mut pend_inst_change,
+                                    &mut pend_text_spans,
+                                );
                             }
-                        }
-                        if let Some(tok) = d.v4_dynamic {
-                            pend_v4_dyns.push(tok);
-                        }
-                        if let Some(tok) = d.wedge {
-                            if let Some(prev_tok) = pend_hair.replace(tok) {
-                                pend_extra_hairpins.push(prev_tok);
-                            }
-                        }
-                        if let Some(tok) = d.ottava {
-                            pend_ottava = Some(tok);
-                        }
-                        if let Some(tok) = d.full_hairpin {
-                            pend_num_hairpins.push(tok);
-                        }
-                        if let Some(tok) = d.ottava_15 {
-                            match tok.as_str() {
-                                "15ma-open" => {
-                                    active_15_dir = Some("15ma");
-                                    pend_ottava_15.push(tok);
-                                }
-                                "15mb-open" => {
-                                    active_15_dir = Some("15mb");
-                                    pend_ottava_15.push(tok);
-                                }
-                                "15-stop" => {
-                                    let close_tok = match active_15_dir.take() {
-                                        Some("15mb") => "15mb-close",
-                                        _ => "15ma-close",
-                                    };
-                                    pend_ottava_15.push(close_tok.to_string());
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let Some(tok) = d.pedal {
-                            pend_pedals.push(tok);
-                        }
-                        if !d.v4_directions.is_empty() {
-                            pend_v4_dirs.extend(d.v4_directions);
-                        }
-                        if !d.navigation.is_empty() {
-                            pend_nav.extend(d.navigation);
-                        }
-                        if let Some(ic) = d.inst_change {
-                            pend_inst_change = Some(ic);
-                        }
-                        if !d.text_spans.is_empty() {
-                            pend_text_spans.extend(d.text_spans);
+                        } else {
+                            deferred_dirs.push((cursor + offset, d));
                         }
                     }
                     Item::Barline(b) => {
@@ -2028,6 +2204,47 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             None => dur as f64 / div,
                         };
                         let onset = if n.chord { last_onset } else { cursor };
+                        if !n.chord {
+                            if !deferred_harmonies.is_empty() {
+                                let mut rem = Vec::new();
+                                for (t_ticks, h) in deferred_harmonies.drain(..) {
+                                    if t_ticks <= onset {
+                                        pend_text_spans.push(("<harm>".to_string(), h));
+                                    } else {
+                                        rem.push((t_ticks, h));
+                                    }
+                                }
+                                deferred_harmonies = rem;
+                            }
+                            if !deferred_dirs.is_empty() {
+                                let mut rem = Vec::new();
+                                for (t_ticks, d) in deferred_dirs.drain(..) {
+                                    if t_ticks <= onset {
+                                        push_dir_to_pend(
+                                            d,
+                                            &mut pend_dyn,
+                                            &mut pend_v2_dyn,
+                                            &mut pend_extra_dyns,
+                                            &mut pend_v4_dyns,
+                                            &mut pend_hair,
+                                            &mut pend_extra_hairpins,
+                                            &mut pend_ottava,
+                                            &mut pend_num_hairpins,
+                                            &mut pend_ottava_15,
+                                            &mut active_15_dir,
+                                            &mut pend_pedals,
+                                            &mut pend_v4_dirs,
+                                            &mut pend_nav,
+                                            &mut pend_inst_change,
+                                            &mut pend_text_spans,
+                                        );
+                                    } else {
+                                        rem.push((t_ticks, d));
+                                    }
+                                }
+                                deferred_dirs = rem;
+                            }
+                        }
                         let local = n.staff.unwrap_or(last_staff).max(1);
                         last_staff = local;
                         part_staves = part_staves.max(local);
@@ -2038,6 +2255,11 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             None
                         };
                         let xstaff_abs = if local != home_staff { Some(local) } else { None };
+                        let emit_staff_local = if n.chord && local != home_staff {
+                            home_staff
+                        } else {
+                            local
+                        };
                         let is_unpitched = n.full.as_deref().is_some_and(|f| f.unpitched);
                         let is_perc_clef = cur_clefs
                             .get(&local)
@@ -2091,7 +2313,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             pitch: n.pitch.map(|(s, a, o)| (s, o, a)),
                             dur_beats: written_beats,
                             voice: n.voice,
-                            staff: staff_base + local - 1,
+                            staff: staff_base + emit_staff_local - 1,
                             tie_start: n.tie_start,
                             tie_stop: n.tie_stop,
                             grace: n.grace,
@@ -2244,6 +2466,43 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             }
                         }
                     }
+                }
+            }
+            for (t_ticks, h) in deferred_harmonies.drain(..) {
+                let target_beats = round3(t_ticks.max(0) as f64 / div);
+                if let Some(idx) = find_target_note_idx(&out, meas_start_len, target_beats) {
+                    out[idx]
+                        .full
+                        .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()))
+                        .text_spans
+                        .push(("<harm>".to_string(), h));
+                } else {
+                    pend_text_spans.push(("<harm>".to_string(), h));
+                }
+            }
+            for (t_ticks, d) in deferred_dirs.drain(..) {
+                let target_beats = round3(t_ticks.max(0) as f64 / div);
+                if let Some(idx) = find_target_note_idx(&out, meas_start_len, target_beats) {
+                    attach_dir_to_event(d, &mut out[idx], &mut active_15_dir);
+                } else {
+                    push_dir_to_pend(
+                        d,
+                        &mut pend_dyn,
+                        &mut pend_v2_dyn,
+                        &mut pend_extra_dyns,
+                        &mut pend_v4_dyns,
+                        &mut pend_hair,
+                        &mut pend_extra_hairpins,
+                        &mut pend_ottava,
+                        &mut pend_num_hairpins,
+                        &mut pend_ottava_15,
+                        &mut active_15_dir,
+                        &mut pend_pedals,
+                        &mut pend_v4_dirs,
+                        &mut pend_nav,
+                        &mut pend_inst_change,
+                        &mut pend_text_spans,
+                    );
                 }
             }
             // Synthesize beat-level `quarter B 4 nh-slash` (unpitched=true) when
@@ -2616,7 +2875,7 @@ pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
                     | Item::NewSystem
                     | Item::Direction(_)
                     | Item::Barline(_)
-                    | Item::Harmony(_)
+                    | Item::Harmony { .. }
                     | Item::FretGrid(_)
                     | Item::FiguredBass(_) => {}
                     // No lower clamp: the reference lets the cursor go
@@ -2739,7 +2998,7 @@ pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
                     | Item::NewPage(_)
                     | Item::NewSystem
                     | Item::Barline(_)
-                    | Item::Harmony(_)
+                    | Item::Harmony { .. }
                     | Item::FretGrid(_)
                     | Item::FiguredBass(_) => {}
                     Item::Direction(d) => {
@@ -2848,7 +3107,7 @@ enum Item {
     Note(NoteEv),
     Direction(DirEv),
     Barline(BarEv),
-    Harmony(String),
+    Harmony { text: String, offset: i64 },
     FretGrid(String),
     FiguredBass(String),
 }
@@ -3018,7 +3277,10 @@ fn measure_items(meas: &str) -> Vec<Item> {
                     let e = q + "</harmony>".len();
                     let blk = &rest[..e];
                     if let Some(h) = parse_harmony(blk) {
-                        out.push(Item::Harmony(h));
+                        let offset = tag_text(blk, "offset")
+                            .and_then(|v| v.trim().parse::<i64>().ok())
+                            .unwrap_or(0);
+                        out.push(Item::Harmony { text: h, offset });
                     }
                     if let Some(fg) = parse_harmony_frame(blk) {
                         out.push(Item::FretGrid(fg));
@@ -3449,6 +3711,13 @@ fn parse_attributes(s: &str) -> AttrEv {
                             ('E', 0, 4),
                             ('A', 0, 4),
                         ];
+                        let banjo_5 = [
+                            ('G', 0, 4),
+                            ('D', 0, 3),
+                            ('G', 0, 3),
+                            ('B', 0, 3),
+                            ('D', 0, 4),
+                        ];
                         if seq.as_slice() == guitar_std {
                             staff_tuning = Some("tuning-guitar-std".to_string());
                         } else if seq.as_slice() == lute_ren {
@@ -3461,6 +3730,8 @@ fn parse_attributes(s: &str) -> AttrEv {
                             staff_tuning = Some("tuning-bass-4".to_string());
                         } else if seq.as_slice() == ukulele {
                             staff_tuning = Some("tuning-ukulele".to_string());
+                        } else if seq.as_slice() == banjo_5 {
+                            staff_tuning = Some("tuning-banjo-5".to_string());
                         }
                     }
                 }
@@ -3682,18 +3953,20 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
             attr_value(&kb[..open_end], "text")
         })
         .map(|t| unescape_xml(t.trim()));
-    if tag_text(s, "kind").as_deref().map(str::trim) == Some("none")
-        && kind_text_attr
+    let kind_val = tag_text(s, "kind");
+    if kind_val.as_deref().map(str::trim) == Some("none") {
+        if kind_text_attr
             .as_deref()
             .is_some_and(|t| t.eq_ignore_ascii_case("N.C.") || t.eq_ignore_ascii_case("NC"))
-    {
-        return Some("N.C.".to_string());
-    }
-    if s.contains("<frame")
-        && tag_text(s, "kind").as_deref().map(str::trim) == Some("none")
-        && kind_text_attr.as_deref().is_some_and(|t| t.is_empty())
-    {
-        return None;
+        {
+            return Some("N.C.".to_string());
+        }
+        if s.contains("<frame") && kind_text_attr.as_deref().is_none_or(|t| t.is_empty()) {
+            return None;
+        }
+        if kind_text_attr.as_deref().is_none_or(|t| t.is_empty()) {
+            return Some("N.C.".to_string());
+        }
     }
     let root = tag_text(s, "root-step")?;
     let root = root.trim();
@@ -4407,7 +4680,7 @@ fn parse_notations(
         let num = attr_value(t, "number")
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(1)
-            .clamp(1, 4);
+            .clamp(1, 6);
         match attr_value(t, "type").as_deref() {
             Some("start") => {
                 start = true;
@@ -5519,6 +5792,9 @@ fn parse_direction(s: &str) -> DirEv {
             text_spans.push((tag.to_string(), wt.to_string()));
         }
     }
+    let offset = tag_text(s, "offset")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
     DirEv {
         dynamic,
         v2_dynamic,
@@ -5533,6 +5809,7 @@ fn parse_direction(s: &str) -> DirEv {
         text_spans,
         v4_dynamic,
         v4_directions,
+        offset,
     }
 }
 

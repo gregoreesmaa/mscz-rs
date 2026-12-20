@@ -185,6 +185,7 @@ fn is_tab_tuning_tok(tok: &str) -> bool {
             | "tuning-lute-ren"
             | "tuning-bass-4"
             | "tuning-bass-5"
+            | "tuning-banjo-5"
             | "tuning-dropd"
             | "tuning-ukulele"
     )
@@ -362,7 +363,11 @@ fn is_header_tok(tok: &str) -> bool {
 }
 
 fn is_barline_tok(tok: &str) -> bool {
-    tok == "bar" || (tok.starts_with("bar-") && tok != "bar-rest" && tok != "bar-repeat-left")
+    tok == "bar"
+        || (tok.starts_with("bar-")
+            && tok != "bar-rest"
+            && tok != "bar-rest-hidden"
+            && tok != "bar-repeat-left")
 }
 
 fn is_text_span_start(tok: &str) -> bool {
@@ -483,7 +488,7 @@ fn count_noteheads_in_slice(toks: &[String]) -> usize {
             i += 1;
             continue;
         }
-        if t == "rest" || t == "rest-hidden" || t == "bar-rest" {
+        if t == "rest" || t == "rest-hidden" || t == "bar-rest" || t == "bar-rest-hidden" {
             i += 1;
             if t == "rest" || t == "rest-hidden" {
                 if i + 2 < toks.len()
@@ -655,12 +660,11 @@ fn header_end_of_sys(toks: &[String]) -> usize {
             }) {
                 idx += 1;
             }
-            if toks
-                .get(idx)
-                .is_some_and(|s| matches!(s.as_str(), "tuning-guitar-std" | "tuning-lute-ren"))
-            {
+            if toks.get(idx).is_some_and(|s| is_tab_tuning_tok(s.as_str())) {
                 idx += 1;
             }
+        } else if t == "<group-stop>" || is_tab_tuning_tok(t) {
+            idx += 1;
         } else if t == "<transpose>" {
             if idx + 2 < toks.len()
                 && toks[idx + 1].parse::<i32>().is_ok()
@@ -875,8 +879,27 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
     let mut seen_score_meta = false;
     let mut stitched_pages: Vec<Vec<String>> = Vec::with_capacity(pages.len());
 
+    fn is_numeric_time_tok(tok: &str) -> bool {
+        let Some(rest) = tok.strip_prefix("time-") else {
+            return false;
+        };
+        let mut parts = rest.split('-');
+        matches!(
+            (
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next()
+            ),
+            (Some(b), Some(bt), None) if b > 0 && bt > 0
+        )
+    }
+
     fn emit_carried_time<'a>(out: &mut Vec<&'a str>, active_time: &[&'a str], parity: usize) {
-        if active_time.len() == 2 && parity % 2 == 1 {
+        if active_time.len() == 2
+            && parity % 2 == 1
+            && is_numeric_time_tok(active_time[0])
+            && is_numeric_time_tok(active_time[1])
+        {
             out.push(active_time[1]);
             out.push(active_time[0]);
         } else {
@@ -1148,12 +1171,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                     }
                     if st == 0 && !*time_done {
-                        if active_time.len() == 2 && parity % 2 == 1 {
-                            out.push(active_time[1]);
-                            out.push(active_time[0]);
-                        } else {
-                            out.extend_from_slice(active_time);
-                        }
+                        emit_carried_time(out, active_time, parity);
                         *time_done = true;
                     }
                     if !has_tr && !is_cutaway {

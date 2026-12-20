@@ -727,7 +727,14 @@ impl Score {
             if count > limit {
                 return Err(count);
             }
-            if let Some(t) = measure_attr(self, m).and_then(|a| a.time) {
+            if let Some(t) = measure_attr(self, m)
+                .and_then(|a| a.time)
+                .or_else(|| {
+                    self.parts
+                        .iter()
+                        .find_map(|p| part_measure_attr(p, m).and_then(|a| a.time))
+                })
+            {
                 beats = t.beats;
                 beat_type = t.beat_type;
             }
@@ -778,7 +785,14 @@ impl Score {
         let mut beat_type = self.beat_type;
         let mut m = 1u32;
         while cur < end && windows.len() < Self::MAX_MEASURES {
-            if let Some(t) = measure_attr(self, m).and_then(|a| a.time) {
+            if let Some(t) = measure_attr(self, m)
+                .and_then(|a| a.time)
+                .or_else(|| {
+                    self.parts
+                        .iter()
+                        .find_map(|p| part_measure_attr(p, m).and_then(|a| a.time))
+                })
+            {
                 beats = t.beats;
                 beat_type = t.beat_type;
             }
@@ -1646,7 +1660,10 @@ fn layout_part(
     let mut cur_beats = score.beats;
     let mut cur_beat_type = score.beat_type;
     for (m, &(m0, m1)) in windows.iter().enumerate() {
-        if let Some(t) = measure_attr(score, m as u32 + 1).and_then(|a| a.time) {
+        if let Some(t) = measure_attr(score, m as u32 + 1)
+            .and_then(|a| a.time)
+            .or_else(|| part_measure_attr(part, m as u32 + 1).and_then(|a| a.time))
+        {
             cur_beats = t.beats;
             cur_beat_type = t.beat_type;
         }
@@ -1839,11 +1856,10 @@ fn layout_part(
 /// split link already carries its own ties; doubling them would fake
 /// extra segments to the scorer).
 fn tie_elements(seg: &Segment) -> (bool, bool) {
-    if seg.tie_in || seg.tie_out {
-        (seg.tie_out, seg.tie_in)
-    } else {
-        (seg.note.tie_start, seg.note.tie_stop)
-    }
+    (
+        seg.tie_out || seg.note.tie_start,
+        seg.tie_in || seg.note.tie_stop,
+    )
 }
 
 /// Write `<notations>` block for one segment directly into `out`: tied +
@@ -2372,6 +2388,7 @@ fn push_forward_xml(out: &mut String, dur_ticks: i64, voice_num: u32, staff_num:
 struct MeasureAccState {
     key_fifths: i32,
     active: BTreeMap<(char, i32), i32>,
+    tied_alters: BTreeMap<(char, i32), i32>,
 }
 
 impl MeasureAccState {
@@ -2379,17 +2396,20 @@ impl MeasureAccState {
         Self {
             key_fifths,
             active: BTreeMap::new(),
+            tied_alters: BTreeMap::new(),
         }
     }
 
     fn reset_for_measure(&mut self, key_fifths: i32) {
         self.key_fifths = key_fifths;
         self.active.clear();
+        self.tied_alters.clear();
     }
 
     fn set_key(&mut self, key_fifths: i32) {
         self.key_fifths = key_fifths;
         self.active.clear();
+        self.tied_alters.clear();
     }
 
     fn key_default_alter(key_fifths: i32, step: char) -> i32 {
@@ -2412,8 +2432,17 @@ impl MeasureAccState {
             .unwrap_or_else(|| Self::key_default_alter(self.key_fifths, step))
     }
 
+    fn tied_alter(&self, step: char, octave: i32) -> Option<i32> {
+        self.tied_alters.get(&(step, octave)).copied()
+    }
+
     fn record(&mut self, step: char, octave: i32, alter: i32) {
         self.active.insert((step, octave), alter);
+        self.tied_alters.remove(&(step, octave));
+    }
+
+    fn record_tied(&mut self, step: char, octave: i32, alter: i32) {
+        self.tied_alters.insert((step, octave), alter);
     }
 }
 
@@ -2451,9 +2480,10 @@ fn write_note_accidental_xml(out: &mut String, seg: &Segment, acc_state: &mut Me
         .any(|a| a == "acc-edit" || a == "acc-ficta");
     let exp_nat = full.is_some_and(|f| f.explicit_natural);
     let is_tied_cont = seg.tie_in || seg.note.tie_stop;
-    let has_explicit_acc =
-        caut || paren || bracket || editorial || exp_nat || compound_acc.is_some() || micro_acc.is_some();
     let expected = acc_state.current_alter(seg.note.step, seg.note.octave);
+    let tied_prev = acc_state.tied_alter(seg.note.step, seg.note.octave);
+    let needs_courtesy_after_tie =
+        !is_tied_cont && tied_prev.is_some_and(|ta| ta != seg.note.alter);
     let acc_name = compound_acc.or(micro_acc).or_else(|| {
         if exp_nat && seg.note.alter == 0 {
             Some("natural")
@@ -2461,6 +2491,7 @@ fn write_note_accidental_xml(out: &mut String, seg: &Segment, acc_state: &mut Me
             || paren
             || bracket
             || editorial
+            || needs_courtesy_after_tie
             || (seg.note.alter != expected && !is_tied_cont)
         {
             if seg.note.alter == 0 {
@@ -2472,8 +2503,10 @@ fn write_note_accidental_xml(out: &mut String, seg: &Segment, acc_state: &mut Me
             None
         }
     });
-    if !is_tied_cont || has_explicit_acc {
+    if !is_tied_cont || acc_name.is_some() {
         acc_state.record(seg.note.step, seg.note.octave, seg.note.alter);
+    } else {
+        acc_state.record_tied(seg.note.step, seg.note.octave, seg.note.alter);
     }
     if let Some(acc) = acc_name {
         out.push_str("        <accidental");
@@ -3187,14 +3220,16 @@ fn write_ottava_direction_xml(
     staff_num: Option<u32>,
     offset_ticks: Option<i64>,
 ) {
-    let (otype, placement) = match ottava {
-        "8va" => ("down", "above"),
-        "8vb" => ("up", "below"),
-        _ => ("stop", "above"),
+    let (otype, placement, size) = match ottava {
+        "8va" => ("down", "above", "8"),
+        "8vb" => ("up", "below", "8"),
+        "15ma" => ("down", "above", "15"),
+        "15mb" => ("up", "below", "15"),
+        _ => ("stop", "above", "8"),
     };
     let _ = write!(
         out,
-        "      <direction placement=\"{placement}\"><direction-type><octave-shift type=\"{otype}\" size=\"8\"/></direction-type>"
+        "      <direction placement=\"{placement}\"><direction-type><octave-shift type=\"{otype}\" size=\"{size}\"/></direction-type>"
     );
     if let Some(off) = offset_ticks {
         if off != 0 {
@@ -3447,17 +3482,40 @@ fn parse_exact_pitch_class(s: &str) -> Option<(char, i32)> {
 }
 
 fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
-    match suffix {
-        "" | "maj" | "M" | "Maj" | "(maj)" => "major",
+    let norm: std::borrow::Cow<'_, str> = if suffix.contains("Maj") || suffix.contains('^') {
+        let mut s = suffix.replace("Maj", "maj");
+        if s.contains('^') {
+            let mut out = String::with_capacity(s.len() + 4);
+            let bytes = s.as_bytes();
+            for (idx, ch) in s.char_indices() {
+                if ch == '^' {
+                    let next = bytes.get(idx + 1).copied();
+                    if next.is_some_and(|b| b.is_ascii_digit()) {
+                        out.push_str("maj");
+                    } else {
+                        out.push_str("maj7");
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            s = out;
+        }
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(suffix)
+    };
+    match norm.as_ref() {
+        "" | "maj" | "M" | "(maj)" => "major",
         "m" | "min" | "-" => "minor",
         "7" => "dominant",
         "maj7" | "M7" | "Δ7" | "Δ" | "\u{2206}7" | "\u{2206}" => "major-seventh",
         "m7" | "min7" | "-7" => "minor-seventh",
-        "dim" | "°" | "o" => "diminished",
-        "dim7" | "°7" | "o7" => "diminished-seventh",
+        "dim" | "°" | "º" | "o" => "diminished",
+        "dim7" | "°7" | "º7" | "o7" => "diminished-seventh",
         "m7b5" | "m7(b5)" | "m7♭5" | "m7(♭5)" | "ø" | "ø7" | "Ø" | "Ø7" | "-7b5" | "-7(b5)" | "-(b5)" | "-ø7" => "half-diminished",
         "aug" | "+" => "augmented",
-        "aug7" | "+7" | "7#5" => "augmented-seventh",
+        "aug7" | "+7" | "7+" | "7#5" => "augmented-seventh",
         "6" | "6/9" | "69" => "major-sixth",
         "m6" | "min6" | "-6" | "m6/9" | "min6/9" | "-6/9" | "-69" => "minor-sixth",
         "9" => "dominant-ninth",
@@ -3469,18 +3527,24 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
         "13" => "dominant-13th",
         "maj13" | "M13" => "major-13th",
         "m13" | "min13" | "-13" => "minor-13th",
-        "sus2" => "suspended-second",
-        "sus4" | "sus" | "7sus4" | "7sus" | "9sus4" => "suspended-fourth",
+        "sus2" | "7sus2" | "9sus2" | "13sus2" | "maj7sus2" => "suspended-second",
+        "sus4" | "sus" | "7sus4" | "7sus" | "9sus4" | "9sus" | "13sus4" | "13sus" | "maj7sus4" => "suspended-fourth",
         "5" => "power",
         "m(maj7)" | "mmaj7" | "mM7" | "m(Δ7)" | "m(\u{2206}7)" | "mΔ7" | "m\u{2206}7"
         | "-(maj7)" | "-maj7" | "-M7" | "-(Δ7)" | "-(\u{2206}7)" | "-Δ7" | "-\u{2206}7" => "major-minor",
         "ped" => "pedal",
         s => {
-            // Map base quality prefixes before degree alterations (e.g. `7b9`, `maj7#11`, `add9`, `m(add9)`).
-            if s.starts_with("7sus4") || s.starts_with("7sus") || s.starts_with("9sus4") || s.starts_with("sus4") {
-                "suspended-fourth"
-            } else if s.starts_with("sus2") {
+            // Check sus2/sus4 before 7/9/13/maj7 so e.g. `13sus4`, `7sus2`, `maj7sus4` map cleanly.
+            if s.contains("sus2") {
                 "suspended-second"
+            } else if s.contains("sus4")
+                || s.starts_with("sus")
+                || s.ends_with("sus")
+                || s.contains("7sus")
+                || s.contains("9sus")
+                || s.contains("13sus")
+            {
+                "suspended-fourth"
             } else if s.starts_with("m7b5")
                 || s.starts_with("m7(b5)")
                 || s.starts_with("ø")
@@ -3538,11 +3602,23 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
                 "minor-seventh"
             } else if s.starts_with("m6") || s.starts_with("min6") || s.starts_with("-6") {
                 "minor-sixth"
-            } else if s.starts_with("dim7") || s.starts_with("°7") {
+            } else if s.starts_with("dim7")
+                || s.starts_with("°7")
+                || s.starts_with("º7")
+                || s.starts_with("o7")
+            {
                 "diminished-seventh"
-            } else if s.starts_with("dim") || s.starts_with('°') {
+            } else if s.starts_with("dim")
+                || s.starts_with('°')
+                || s.starts_with('º')
+                || s.starts_with('o')
+            {
                 "diminished"
-            } else if s.starts_with("aug7") || s.starts_with("+7") {
+            } else if s.starts_with("aug7")
+                || s.starts_with("+7")
+                || s.starts_with("7+")
+                || s.starts_with("7#5")
+            {
                 "augmented-seventh"
             } else if s.starts_with("aug") || s.starts_with('+') {
                 "augmented"
@@ -3648,35 +3724,7 @@ fn write_mscx_harmony_xml(out: &mut String, raw: &str) {
     out.push_str("            </Harmony>\n");
 }
 
-fn parse_metronome_tempo(val: &str) -> Option<(&str, usize, &str, f64, Option<&str>)> {
-    let (lhs, rhs) = val.split_once('=')?;
-    let lhs = lhs.trim();
-    let rhs = rhs.trim();
-    let unit = lhs.trim_end_matches('.');
-    let dots = lhs.len() - unit.len();
-    if dots > 2 {
-        return None;
-    }
-    let unit_mult = match unit {
-        "long" => 16.0,
-        "breve" => 8.0,
-        "whole" => 4.0,
-        "half" => 2.0,
-        "quarter" => 1.0,
-        "eighth" => 0.5,
-        "16th" => 0.25,
-        "32nd" => 0.125,
-        "64th" => 0.0625,
-        "128th" => 0.03125,
-        _ => return None,
-    };
-    let (pm_part, trailing) = match rhs.find(char::is_whitespace) {
-        Some(pos) => {
-            let rest = rhs[pos..].trim();
-            (&rhs[..pos], (!rest.is_empty()).then_some(rest))
-        }
-        None => (rhs, None),
-    };
+fn parse_metronome_bpm_str(pm_part: &str) -> Option<f64> {
     if pm_part.is_empty()
         || !pm_part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         || pm_part.bytes().filter(|&b| b == b'.').count() > 1
@@ -3684,11 +3732,65 @@ fn parse_metronome_tempo(val: &str) -> Option<(&str, usize, &str, f64, Option<&s
         return None;
     }
     let pm: f64 = pm_part.parse().ok()?;
-    if !pm.is_finite() || !(10.0..=400.0).contains(&pm) {
-        return None;
+    (pm.is_finite() && (10.0..=400.0).contains(&pm)).then_some(pm)
+}
+
+fn parse_metronome_tempo(val: &str) -> Option<(&'static str, usize, &str, f64, Option<&str>)> {
+    let trimmed = val.trim();
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        let raw_unit = lhs.trim_end_matches('.');
+        let dots = lhs.len() - raw_unit.len();
+        if dots > 2 {
+            return None;
+        }
+        let (unit, unit_mult): (&'static str, f64) = match raw_unit {
+            "long" => ("long", 16.0),
+            "breve" => ("breve", 8.0),
+            "whole" | "w" | "1" => ("whole", 4.0),
+            "half" | "h" | "2" => ("half", 2.0),
+            "quarter" | "q" | "4" => ("quarter", 1.0),
+            "eighth" | "e" | "8" => ("eighth", 0.5),
+            "16th" | "s" | "16" => ("16th", 0.25),
+            "32nd" | "32" => ("32nd", 0.125),
+            "64th" | "64" => ("64th", 0.0625),
+            "128th" | "128" => ("128th", 0.03125),
+            _ => return None,
+        };
+        let (pm_part, trailing) = match rhs.find(char::is_whitespace) {
+            Some(pos) => {
+                let rest = rhs[pos..].trim();
+                (&rhs[..pos], (!rest.is_empty()).then_some(rest))
+            }
+            None => (rhs, None),
+        };
+        let pm = parse_metronome_bpm_str(pm_part)?;
+        let dot_mult = 2.0 - 0.5_f64.powi(dots as i32);
+        return Some((unit, dots, pm_part, pm * unit_mult * dot_mult, trailing));
     }
-    let dot_mult = 2.0 - 0.5_f64.powi(dots as i32);
-    Some((unit, dots, pm_part, pm * unit_mult * dot_mult, trailing))
+    // Support `"Allegro (120)"`, `"Andante (q=72)"`, `"Moderato (quarter.=60)"`.
+    if let Some(stripped) = trimmed.strip_suffix(')') {
+        if let Some(open_idx) = stripped.rfind('(') {
+            let before = stripped[..open_idx].trim();
+            let inside = stripped[open_idx + 1..].trim();
+            if inside.contains('=') {
+                if let Some((unit, dots, pm_part, q_bpm, inner_tr)) = parse_metronome_tempo(inside) {
+                    let tr = inner_tr.or((!before.is_empty()).then_some(before));
+                    return Some((unit, dots, pm_part, q_bpm, tr));
+                }
+            } else if let Some(pm) = parse_metronome_bpm_str(inside) {
+                return Some((
+                    "quarter",
+                    0,
+                    inside,
+                    pm,
+                    (!before.is_empty()).then_some(before),
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn format_tempo_bpm(bpm: f64) -> String {
@@ -3846,7 +3948,7 @@ fn write_timed_event_xml(
                 "start" | "open" => {
                     out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"start\" sign=\"yes\"/></direction-type>");
                 }
-                "change" => {
+                "change" | "half" => {
                     out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"change\" sign=\"yes\"/></direction-type>");
                 }
                 "uc-open" => {
@@ -3864,7 +3966,7 @@ fn write_timed_event_xml(
                 "line-start" => {
                     out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"start\" line=\"yes\" sign=\"no\"/></direction-type>");
                 }
-                "line-change" => {
+                "line-change" | "line-half" | "bounce" => {
                     out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"change\" line=\"yes\" sign=\"no\"/></direction-type>");
                 }
                 "line-stop" => {
@@ -4106,6 +4208,7 @@ fn write_timed_event_xml(
                     }
                     "eq-equals" => items.push(EqItem::Rel("equals")),
                     "eq-approx" => items.push(EqItem::Rel("approximately")),
+                    "eq-range" => items.push(EqItem::Rel("range")),
                     "dot" => {
                         if let Some(EqItem::Note { dots, .. }) = items.last_mut() {
                             *dots += 1;
@@ -4226,7 +4329,7 @@ fn write_timed_event_xml(
             out.push_str("</words></direction-type>");
             write_dir_tail_xml(out, offset_ticks, staff_num);
         }
-        "caut" | "clef-mod" | "time-attr" | "time-rel" | "ossia" | "rep-count" | "kicks"
+        "caut" | "clef-mod" | "time-attr" | "time-rel" | "ossia" | "kicks"
         | "cadenza" | "textline" | "tempo-span" | "fb-ext" | "palm-mute" | "let-ring"
         | "custos" | "mensur" | "bar-fermata" | "slash-except-voice" | "brep-except-voice" => {
             out.push_str("      <direction><direction-type><other-direction print-object=\"no\">");
@@ -4695,6 +4798,19 @@ fn write_musicxml_credit(out: &mut String, page: u32, credit_type: &str, text: &
     out.push_str("  </credit>\n");
 }
 
+fn write_measure_open_xml(out: &mut String, m: usize, is_pickup: bool, display_num: &mut usize) {
+    if is_pickup {
+        if m == 0 {
+            out.push_str("    <measure number=\"0\" implicit=\"yes\">\n");
+        } else {
+            let _ = writeln!(out, "    <measure number=\"{}a\" implicit=\"yes\">", *display_num);
+        }
+    } else {
+        *display_num += 1;
+        let _ = writeln!(out, "    <measure number=\"{}\">", *display_num);
+    }
+}
+
 /// Render the score as MusicXML partwise at the requested [`MusicXmlVersion`]
 /// (`3.1` or `4.0`).
 pub fn to_musicxml_version(
@@ -4864,12 +4980,7 @@ pub fn to_musicxml_version(
                 .and_then(|a| a.full.as_deref())
                 .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
             let is_pickup = m_full.is_some_and(|f| f.pickup);
-            if is_pickup {
-                let _ = writeln!(out, "    <measure number=\"0\" implicit=\"yes\">");
-            } else {
-                display_num += 1;
-                let _ = writeln!(out, "    <measure number=\"{display_num}\">");
-            }
+            write_measure_open_xml(&mut out, m, is_pickup, &mut display_num);
             if m > 0 {
                 let is_new_page =
                     s_attrs.is_some_and(|a| a.new_page) || p_attrs.is_some_and(|a| a.new_page);
@@ -5223,7 +5334,11 @@ pub fn to_musicxml_version(
             let s_attrs = measure_attr(score, m1);
             let p1_attrs = part_measure_attr(part_hi, m1);
             let p2_attrs = part_measure_attr(part_lo, m1);
-            if let Some(t) = s_attrs.and_then(|a| a.time) {
+            if let Some(t) = p1_attrs
+                .and_then(|a| a.time)
+                .or_else(|| p2_attrs.and_then(|a| a.time))
+                .or_else(|| s_attrs.and_then(|a| a.time))
+            {
                 active_beats = t.beats;
                 active_beat_type = t.beat_type;
             }
@@ -5250,12 +5365,7 @@ pub fn to_musicxml_version(
                 .or_else(|| p2_attrs.and_then(|a| a.full.as_deref()))
                 .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
             let is_pickup = m_full.is_some_and(|f| f.pickup);
-            if is_pickup {
-                let _ = writeln!(out, "    <measure number=\"0\" implicit=\"yes\">");
-            } else {
-                display_num += 1;
-                let _ = writeln!(out, "    <measure number=\"{display_num}\">");
-            }
+            write_measure_open_xml(&mut out, m, is_pickup, &mut display_num);
             if m > 0 {
                 let is_new_page = s_attrs.is_some_and(|a| a.new_page)
                     || p1_attrs.is_some_and(|a| a.new_page)
@@ -5276,7 +5386,11 @@ pub fn to_musicxml_version(
                     .or(part_lo.key_fifths)
                     .or_else(|| s_attrs.and_then(|a| a.key_fifths))
                     .unwrap_or(score.key_fifths);
-                let (beats, beat_type) = match s_attrs.and_then(|a| a.time) {
+                let (beats, beat_type) = match p1_attrs
+                    .and_then(|a| a.time)
+                    .or_else(|| p2_attrs.and_then(|a| a.time))
+                    .or_else(|| s_attrs.and_then(|a| a.time))
+                {
                     Some(t) => (t.beats, t.beat_type),
                     None => (score.beats, score.beat_type),
                 };
@@ -5346,7 +5460,10 @@ pub fn to_musicxml_version(
                     .and_then(|a| a.key_fifths)
                     .or_else(|| p2_attrs.and_then(|a| a.key_fifths))
                     .or_else(|| s_attrs.and_then(|a| a.key_fifths));
-                let time_change = s_attrs.and_then(|a| a.time);
+                let time_change = p1_attrs
+                    .and_then(|a| a.time)
+                    .or_else(|| p2_attrs.and_then(|a| a.time))
+                    .or_else(|| s_attrs.and_then(|a| a.time));
                 let cur_mrep = m_full.and_then(|f| f.measure_repeat);
                 let stop_mrep = measure_repeat_open && cur_mrep.is_none();
                 let mid_transpose = m_full.and_then(|f| f.transpose).map(|t| {
@@ -5697,6 +5814,7 @@ pub fn to_musicxml_version(
                 .iter()
                 .map(|&k| MeasureAccState::new(k))
                 .collect();
+            let mut measure_repeat_open = false;
             let mut open_volta: Option<String> = None;
             let mut display_num = 0usize;
             for m in 0..n_measures {
@@ -5707,7 +5825,11 @@ pub fn to_musicxml_version(
                     .unwrap_or_else(|| score.measure_ticks());
                 let m1 = m as u32 + 1;
                 let s_attrs = measure_attr(score, m1);
-                if let Some(t) = s_attrs.and_then(|a| a.time) {
+                if let Some(t) = group_parts
+                    .iter()
+                    .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.time))
+                    .or_else(|| s_attrs.and_then(|a| a.time))
+                {
                     active_beats = t.beats;
                     active_beat_type = t.beat_type;
                 }
@@ -5720,12 +5842,7 @@ pub fn to_musicxml_version(
                     .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.full.as_deref()))
                     .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
                 let is_pickup = m_full.is_some_and(|f| f.pickup);
-                if is_pickup {
-                    let _ = writeln!(out, "    <measure number=\"0\" implicit=\"yes\">");
-                } else {
-                    display_num += 1;
-                    let _ = writeln!(out, "    <measure number=\"{display_num}\">");
-                }
+                write_measure_open_xml(&mut out, m, is_pickup, &mut display_num);
                 if m > 0 {
                     let is_new_page = s_attrs.is_some_and(|a| a.new_page)
                         || group_parts
@@ -5745,8 +5862,10 @@ pub fn to_musicxml_version(
                     out.push_str("      <attributes>\n");
                     let _ = writeln!(out, "        <divisions>{}</divisions>", score.divisions);
                     let _ = writeln!(out, "        <key><fifths>{}</fifths></key>", active_keys[0]);
-                    let (beats, beat_type) = s_attrs
-                        .and_then(|a| a.time)
+                    let (beats, beat_type) = group_parts
+                        .iter()
+                        .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.time))
+                        .or_else(|| s_attrs.and_then(|a| a.time))
                         .map(|t| (t.beats, t.beat_type))
                         .unwrap_or((score.beats, score.beat_type));
                     write_time_xml(
@@ -5781,9 +5900,14 @@ pub fn to_musicxml_version(
                             );
                         }
                     }
+                    if let Some((dia, chr, oct, _, _)) = group_parts
+                        .iter()
+                        .find_map(|sp| sp.full.as_deref().and_then(effective_part_transpose))
+                    {
+                        write_transpose_xml(&mut out, dia, chr, oct, None);
+                    }
                     if let Some(mf) = m_full {
-                        let mut dummy_mrep = false;
-                        write_measure_style_xml(&mut out, mf, &mut dummy_mrep);
+                        write_measure_style_xml(&mut out, mf, &mut measure_repeat_open);
                     }
                     out.push_str("      </attributes>\n");
                 } else {
@@ -5791,7 +5915,10 @@ pub fn to_musicxml_version(
                         .iter()
                         .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.key_fifths))
                         .or_else(|| s_attrs.and_then(|a| a.key_fifths));
-                    let time_change = s_attrs.and_then(|a| a.time);
+                    let time_change = group_parts
+                        .iter()
+                        .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.time))
+                        .or_else(|| s_attrs.and_then(|a| a.time));
                     let clef_changes: Vec<(usize, &MeasureAttr)> = group_parts
                         .iter()
                         .enumerate()
@@ -5815,12 +5942,19 @@ pub fn to_musicxml_version(
                                 .map(|_| si)
                         })
                         .collect();
+                    let cur_mrep = m_full.and_then(|f| f.measure_repeat);
+                    let stop_mrep = measure_repeat_open && cur_mrep.is_none();
+                    let mid_transpose = m_full.and_then(|f| f.transpose).map(|t| {
+                        resolve_transpose_components(Some(t), None).unwrap_or((0, 0, None, 0, 0))
+                    });
                     let cur_slash = m_full.and_then(|f| f.slash_style);
                     let cur_brep = m_full.and_then(|f| f.beat_repeat);
                     let has_time_v4 = m_full.is_some_and(|f| {
                         f.time_symbol.is_some() || f.time_beats_expr.is_some()
                     });
-                    let has_mr = m_full.is_some_and(|f| f.multirest.is_some() || f.measure_repeat.is_some())
+                    let has_mr = m_full.is_some_and(|f| f.multirest.is_some())
+                        || cur_mrep.is_some()
+                        || stop_mrep
                         || cur_slash.is_some()
                         || cur_brep.is_some();
                     if key_change.is_some()
@@ -5828,6 +5962,7 @@ pub fn to_musicxml_version(
                         || has_time_v4
                         || !clef_changes.is_empty()
                         || !hidden_staves.is_empty()
+                        || mid_transpose.is_some()
                         || has_mr
                     {
                         out.push_str("      <attributes>\n");
@@ -5859,14 +5994,23 @@ pub fn to_musicxml_version(
                                 si + 1
                             );
                         }
+                        if let Some((dia, chr, oct, _, _)) = mid_transpose {
+                            write_transpose_xml(&mut out, dia, chr, oct, None);
+                        }
+                        if stop_mrep {
+                            out.push_str("        <measure-style><measure-repeat type=\"stop\"/></measure-style>\n");
+                            measure_repeat_open = false;
+                        }
                         if let Some(mf) = m_full {
-                            let mut dummy_mrep = false;
-                            write_measure_style_xml(&mut out, mf, &mut dummy_mrep);
+                            write_measure_style_xml(&mut out, mf, &mut measure_repeat_open);
                         }
                         out.push_str("      </attributes>\n");
                     }
                 }
                 if let Some(mf) = m_full {
+                    if mf.inst_change {
+                        out.push_str("      <direction placement=\"above\"><direction-type><other-direction print-object=\"no\">inst-change</other-direction></direction-type></direction>\n");
+                    }
                     for nav in &mf.navigation {
                         write_navigation_xml(&mut out, nav);
                     }
@@ -5898,9 +6042,18 @@ pub fn to_musicxml_version(
                     }
                     acc_states[si].reset_for_measure(active_keys[si]);
                     let mut timed_si: Vec<(i64, &TimedEvent)> = Vec::new();
+                    let mut s_has_timed_dyn = false;
+                    let mut s_has_timed_hp = false;
+                    let mut p_has_timed_dyn = false;
+                    let mut p_has_timed_hp = false;
                     if si == 0 {
                         if let Some(a) = s_attrs {
                             for te in &a.timed_events {
+                                if te.kind == "dynamic" {
+                                    s_has_timed_dyn = true;
+                                } else if matches!(te.kind.as_str(), "hairpin" | "hairpin-num") {
+                                    s_has_timed_hp = true;
+                                }
                                 let tick = (te.onset_beats * score.divisions as f64).round() as i64;
                                 timed_si.push((tick.max(0), te));
                             }
@@ -5908,6 +6061,11 @@ pub fn to_musicxml_version(
                     }
                     if let Some(a) = p_attrs {
                         for te in &a.timed_events {
+                            if te.kind == "dynamic" {
+                                p_has_timed_dyn = true;
+                            } else if matches!(te.kind.as_str(), "hairpin" | "hairpin-num") {
+                                p_has_timed_hp = true;
+                            }
                             let tick = (te.onset_beats * score.divisions as f64).round() as i64;
                             timed_si.push((tick.max(0), te));
                         }
@@ -5915,14 +6073,40 @@ pub fn to_musicxml_version(
                     timed_si.sort_by_key(|(tick, _)| *tick);
                     dedup_timed_events(&mut timed_si);
                     let voices = layouts[si].get(m).map(Vec::as_slice).unwrap_or(&[]);
+                    if emitted_any_staff && !voices.is_empty() {
+                        let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
+                    }
+                    if si == 0 {
+                        if let Some(a) = s_attrs {
+                            if !s_has_timed_dyn {
+                                for d in a.all_dynamics() {
+                                    write_dyn_direction_xml(&mut out, d, Some(st_num));
+                                }
+                            }
+                            if !s_has_timed_hp {
+                                for h in a.all_hairpins() {
+                                    write_hairpin_direction_xml(&mut out, h, Some(st_num));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(a) = p_attrs {
+                        if !p_has_timed_dyn {
+                            for d in a.all_dynamics() {
+                                write_dyn_direction_xml(&mut out, d, Some(st_num));
+                            }
+                        }
+                        if !p_has_timed_hp {
+                            for h in a.all_hairpins() {
+                                write_hairpin_direction_xml(&mut out, h, Some(st_num));
+                            }
+                        }
+                    }
                     if voices.is_empty() {
                         for &(_, te) in &timed_si {
                             write_timed_event_xml(&mut out, te, Some(st_num), None);
                         }
                         continue;
-                    }
-                    if emitted_any_staff {
-                        let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
                     }
                     emitted_any_staff = true;
                     let measure_start_clef_si = active_clefs[si];
@@ -6168,6 +6352,8 @@ impl PartialOrd for MscxFrac {
 /// Exact whole-note fraction of a MuseScore `<durationType>` + `<dots>`.
 fn mscx_type_frac(name: &str, dots: u8) -> MscxFrac {
     let (bnum, bden): (i128, i128) = match name {
+        "maxima" => (8, 1),
+        "long" => (4, 1),
         "breve" => (2, 1),
         "whole" => (1, 1),
         "half" => (1, 2),
@@ -6204,6 +6390,8 @@ fn mscx_clamp_dots_grid(name: &'static str, mut dots: u8) -> (&'static str, u8, 
 /// Exact undotted MuseScore `<baseNote>` name for a whole-note fraction, if any.
 fn mscx_undotted_base_from_frac(f: MscxFrac) -> Option<&'static str> {
     match (f.num, f.den) {
+        (8, 1) => Some("maxima"),
+        (4, 1) => Some("long"),
         (2, 1) => Some("breve"),
         (1, 1) => Some("whole"),
         (1, 2) => Some("half"),
@@ -6230,12 +6418,13 @@ fn mscx_snap_dyadic_128(f: MscxFrac) -> MscxFrac {
 /// Largest standard MuseScore `(durationType, dots, frac)` with `frac <= max_frac`
 /// on the `1/128` grid (for clamping overflowing trailing events inside a measure).
 fn mscx_largest_fit_duration(max_frac: MscxFrac) -> Option<(&'static str, u8, MscxFrac)> {
-    const NAMES: [&str; 9] = [
-        "breve", "whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th",
+    const NAMES: [&str; 11] = [
+        "maxima", "long", "breve", "whole", "half", "quarter", "eighth", "16th", "32nd", "64th",
+        "128th",
     ];
     let mut best: Option<(&'static str, u8, MscxFrac)> = None;
     for name in NAMES {
-        for dots in 0u8..=2 {
+        for dots in 0u8..=3 {
             let f = mscx_type_frac(name, dots);
             if !f.is_dyadic_le_128() || f > max_frac {
                 continue;
@@ -6411,6 +6600,8 @@ fn mscx_clef_type(sign: char, line: u32, octave_change: Option<i32>) -> &'static
         ('G', _, _) => "G",
         ('F', 4, -1) => "F8vb",
         ('F', 4, 1) => "F8va",
+        ('F', 4, -2) => "F15mb",
+        ('F', 4, 2) => "F15ma",
         ('F', 3, _) => "F3",
         ('F', 5, _) => "F5",
         ('F', _, _) => "F",
@@ -6421,6 +6612,7 @@ fn mscx_clef_type(sign: char, line: u32, octave_change: Option<i32>) -> &'static
         ('C', 5, _) => "C5",
         ('C', _, _) => "C3",
         ('p' | 'P' | 'X', _, _) => "PERC",
+        ('T', _, _) => "TAB",
         _ => "G",
     }
 }
@@ -6585,6 +6777,504 @@ fn write_mscx_vbox_text(out: &mut String, style: &str, value: &str) {
     out.push_str("          </Text>\n");
 }
 
+fn write_mscx_timesig_xml(out: &mut String, sig: (u32, u32), m_full: Option<&FullMeasureExt>) {
+    out.push_str("          <TimeSig>\n");
+    if let Some(mf) = m_full {
+        match mf.time_symbol.as_deref() {
+            Some("common") => out.push_str("            <subtype>1</subtype>\n"),
+            Some("cut") => out.push_str("            <subtype>2</subtype>\n"),
+            Some("hidden") => out.push_str("            <visible>0</visible>\n"),
+            _ => {}
+        }
+        if let Some(expr) = mf.time_beats_expr.as_deref().filter(|s| !s.is_empty()) {
+            out.push_str("            <textN>");
+            write_escaped_xml(out, expr);
+            out.push_str("</textN>\n");
+        }
+    }
+    let _ = writeln!(out, "            <sigN>{}</sigN>", sig.0);
+    let _ = writeln!(out, "            <sigD>{}</sigD>", sig.1);
+    out.push_str("            </TimeSig>\n");
+}
+
+fn write_mscx_navigation_xml(out: &mut String, nav: &str) {
+    enum Nav<'a> {
+        Marker {
+            subtype: &'a str,
+            style: &'a str,
+            text: &'a str,
+            label: &'a str,
+        },
+        Jump {
+            subtype: &'a str,
+            text: &'a str,
+            jump_to: &'a str,
+            play_until: &'a str,
+            continue_at: Option<&'a str>,
+        },
+    }
+    let item = match nav {
+        "Segno" => Nav::Marker {
+            subtype: "segno",
+            style: "Repeat Text Left",
+            text: "<sym>segno</sym>",
+            label: "segno",
+        },
+        "segno-double" => Nav::Marker {
+            subtype: "varsegno",
+            style: "Repeat Text Left",
+            text: "<sym>segnoSerpent2</sym>",
+            label: "varsegno",
+        },
+        "Coda" => Nav::Marker {
+            subtype: "coda",
+            style: "Repeat Text Left",
+            text: "<sym>coda</sym>",
+            label: "coda",
+        },
+        "coda-double" => Nav::Marker {
+            subtype: "varcoda",
+            style: "Repeat Text Left",
+            text: "<sym>codaSquare</sym>",
+            label: "varcoda",
+        },
+        "Fine" => Nav::Marker {
+            subtype: "fine",
+            style: "Repeat Text Right",
+            text: "Fine",
+            label: "fine",
+        },
+        "nav-to-coda" => Nav::Marker {
+            subtype: "codab",
+            style: "Repeat Text Right",
+            text: "To Coda",
+            label: "codab",
+        },
+        "nav-to-double-coda" => Nav::Marker {
+            subtype: "varcoda",
+            style: "Repeat Text Right",
+            text: "To Double Coda",
+            label: "varcoda",
+        },
+        "D.C." => Nav::Jump {
+            subtype: "dc",
+            text: "D.C.",
+            jump_to: "start",
+            play_until: "end",
+            continue_at: None,
+        },
+        "D.S." => Nav::Jump {
+            subtype: "ds",
+            text: "D.S.",
+            jump_to: "segno",
+            play_until: "end",
+            continue_at: None,
+        },
+        "nav-dc-al-fine" => Nav::Jump {
+            subtype: "dcAlFine",
+            text: "D.C. al Fine",
+            jump_to: "start",
+            play_until: "fine",
+            continue_at: None,
+        },
+        "nav-dc-al-coda" => Nav::Jump {
+            subtype: "dcAlCoda",
+            text: "D.C. al Coda",
+            jump_to: "start",
+            play_until: "coda",
+            continue_at: Some("codab"),
+        },
+        "nav-ds-al-fine" => Nav::Jump {
+            subtype: "dsAlFine",
+            text: "D.S. al Fine",
+            jump_to: "segno",
+            play_until: "fine",
+            continue_at: None,
+        },
+        "nav-ds-al-coda" => Nav::Jump {
+            subtype: "dsAlCoda",
+            text: "D.S. al Coda",
+            jump_to: "segno",
+            play_until: "coda",
+            continue_at: Some("codab"),
+        },
+        "nav-dss-al-fine" => Nav::Jump {
+            subtype: "dsAlFine",
+            text: "D.S.S. al Fine",
+            jump_to: "varsegno",
+            play_until: "fine",
+            continue_at: None,
+        },
+        "nav-dss-al-coda" => Nav::Jump {
+            subtype: "dsAlCoda",
+            text: "D.S.S. al Coda",
+            jump_to: "varsegno",
+            play_until: "coda",
+            continue_at: Some("codab"),
+        },
+        "nav-ds-al-double-coda" => Nav::Jump {
+            subtype: "dsAlCoda",
+            text: "D.S. al Double Coda",
+            jump_to: "segno",
+            play_until: "varcoda",
+            continue_at: Some("varcoda"),
+        },
+        _ => return,
+    };
+    match item {
+        Nav::Marker {
+            subtype,
+            style,
+            text,
+            label,
+        } => {
+            out.push_str("        <Marker>\n");
+            let _ = writeln!(out, "          <subtype>{subtype}</subtype>");
+            let _ = writeln!(out, "          <style>{style}</style>");
+            let _ = writeln!(out, "          <text>{text}</text>");
+            let _ = writeln!(out, "          <label>{label}</label>");
+            out.push_str("          </Marker>\n");
+        }
+        Nav::Jump {
+            subtype,
+            text,
+            jump_to,
+            play_until,
+            continue_at,
+        } => {
+            out.push_str("        <Jump>\n");
+            let _ = writeln!(out, "          <subtype>{subtype}</subtype>");
+            out.push_str("          <style>Repeat Text Right</style>\n");
+            out.push_str("          <text>");
+            write_escaped_xml(out, text);
+            out.push_str("</text>\n");
+            let _ = writeln!(out, "          <jumpTo>{jump_to}</jumpTo>");
+            let _ = writeln!(out, "          <playUntil>{play_until}</playUntil>");
+            if let Some(ca) = continue_at {
+                let _ = writeln!(out, "          <continueAt>{ca}</continueAt>");
+            }
+            out.push_str("          </Jump>\n");
+        }
+    }
+}
+
+fn mscx_notehead_group(raw: &str) -> Option<&str> {
+    let s = raw.strip_prefix("nh-").unwrap_or(raw);
+    match s {
+        "" | "normal" => None,
+        "none" => Some("__none__"),
+        "x" | "cross" => Some("cross"),
+        "slash" => Some("slash"),
+        "diamond" => Some("diamond"),
+        "triangle" => Some("triangle-up"),
+        "inverted triangle" | "inv-triangle" => Some("triangle-down"),
+        "circle-x" => Some("xcircle"),
+        "slashed" => Some("slashed1"),
+        "circled" => Some("circled"),
+        "square" => Some("do"),
+        "plus" | "mi" | "fa" | "la" | "ti" | "do" | "re" | "sol" => Some(s),
+        other => Some(other),
+    }
+}
+
+fn mscx_tremolo_subtype(art: &str) -> Option<&'static str> {
+    match art {
+        "tremolo-1" => Some("r8"),
+        "tremolo-2" => Some("r16"),
+        "tremolo-3" | "art-tremolo" => Some("r32"),
+        "tremolo-4" => Some("r64"),
+        "tremolo-unmeasured" | "tremolo-buzz" => Some("buzzroll"),
+        "tremolo-2n-1" => Some("c8"),
+        "tremolo-2n-2" => Some("c16"),
+        "tremolo-2n" | "tremolo-2n-3" => Some("c32"),
+        "tremolo-2n-4" => Some("c64"),
+        "tremolo-2n-unmeasured" => Some("buzzroll"),
+        _ => None,
+    }
+}
+
+fn mscx_arpeggio_subtype(art: &str) -> Option<u8> {
+    match art {
+        "art-arpeggiate" | "arp-xstaff" => Some(0),
+        "arp-up" => Some(1),
+        "arp-down" => Some(2),
+        "arp-non" | "arp-non-top" | "arp-non-bot" => Some(3),
+        _ => None,
+    }
+}
+
+fn mscx_fermata_subtype(art: &str) -> Option<&'static str> {
+    match art {
+        "fermata" => Some("fermataAbove"),
+        "fermata-inv" => Some("fermataBelow"),
+        "fermata-angled" => Some("fermataShortAbove"),
+        "fermata-angled-inv" => Some("fermataShortBelow"),
+        "fermata-square" => Some("fermataLongAbove"),
+        "fermata-square-inv" => Some("fermataLongBelow"),
+        _ => None,
+    }
+}
+
+fn write_mscx_note_accidental_xml(
+    out: &mut String,
+    seg: &Segment,
+    acc_state: &mut MeasureAccState,
+    staff_unpitched: bool,
+) {
+    let full = seg.note.full.as_deref();
+    let micro_acc = full.and_then(|f| match f.microtone.as_deref() {
+        Some("q#") => Some("accidentalQuarterToneSharpStein"),
+        Some("qb") => Some("accidentalQuarterToneFlatStein"),
+        Some("3q#") => Some("accidentalThreeQuarterTonesSharpStein"),
+        Some("3qb") => Some("accidentalThreeQuarterTonesFlatZimmermann"),
+        Some("a1-up") => Some("accidentalSharpOneArrowUp"),
+        Some("a1-dn") => Some("accidentalSharpOneArrowDown"),
+        Some("a-1-up") => Some("accidentalFlatOneArrowUp"),
+        Some("a-1-dn") => Some("accidentalFlatOneArrowDown"),
+        Some("a0-up") => Some("accidentalNaturalOneArrowUp"),
+        Some("a0-dn") => Some("accidentalNaturalOneArrowDown"),
+        Some("a2-up") => Some("accidentalDoubleSharpOneArrowUp"),
+        Some("a2-dn") => Some("accidentalDoubleSharpOneArrowDown"),
+        Some("a-2-up") => Some("accidentalDoubleFlatOneArrowUp"),
+        Some("a-2-dn") => Some("accidentalDoubleFlatOneArrowDown"),
+        _ => None,
+    });
+    let compound_acc = full.and_then(|f| match f.acc_compound.as_deref() {
+        Some("natural-sharp" | "a0#") => Some("accidentalNaturalSharp"),
+        Some("natural-flat" | "a0b") => Some("accidentalNaturalFlat"),
+        _ => None,
+    });
+    let caut = full.is_some_and(|f| f.acc_cautionary);
+    let paren = full.is_some_and(|f| f.acc_parentheses);
+    let bracket = full.is_some_and(|f| f.acc_bracket);
+    let editorial = seg
+        .note
+        .articulations
+        .iter()
+        .any(|a| a == "acc-edit" || a == "acc-ficta");
+    let exp_nat = full.is_some_and(|f| f.explicit_natural);
+    let is_tied_cont = seg.tie_in || seg.note.tie_stop;
+    let has_explicit = caut || paren || bracket || editorial || exp_nat || compound_acc.is_some() || micro_acc.is_some();
+    let expected = acc_state.current_alter(seg.note.step, seg.note.octave);
+    let acc_sub = if staff_unpitched && !has_explicit {
+        None
+    } else {
+        compound_acc.or(micro_acc).or_else(|| {
+            if exp_nat && seg.note.alter == 0 {
+                Some("accidentalNatural")
+            } else if caut
+                || paren
+                || bracket
+                || editorial
+                || (seg.note.alter != expected && !is_tied_cont)
+            {
+                match seg.note.alter {
+                    0 => Some("accidentalNatural"),
+                    1 => Some("accidentalSharp"),
+                    -1 => Some("accidentalFlat"),
+                    2 => Some("accidentalDoubleSharp"),
+                    -2 => Some("accidentalDoubleFlat"),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    };
+    acc_state.record(seg.note.step, seg.note.octave, seg.note.alter);
+    if let Some(sub) = acc_sub {
+        out.push_str("              <Accidental>\n");
+        if bracket {
+            out.push_str("                <bracket>1</bracket>\n");
+        } else if paren {
+            out.push_str("                <bracket>2</bracket>\n");
+        }
+        if caut {
+            out.push_str("                <role>1</role>\n");
+        }
+        let _ = writeln!(out, "                <subtype>{sub}</subtype>");
+        out.push_str("                </Accidental>\n");
+    }
+}
+
+#[derive(Clone)]
+enum MscxSpannerKind {
+    HairPinStart {
+        subtype: u8,
+        niente: bool,
+        line_type: Option<&'static str>,
+    },
+    HairPinStop,
+    OttavaStart {
+        subtype: String,
+    },
+    OttavaStop,
+    PedalStart {
+        is_line: bool,
+        is_half: bool,
+    },
+    PedalStop,
+}
+
+fn write_mscx_spanner_event(
+    out: &mut String,
+    kind: &MscxSpannerKind,
+    dm: i64,
+    df: i64,
+    divisions: u32,
+) {
+    match kind {
+        MscxSpannerKind::HairPinStart {
+            subtype,
+            niente,
+            line_type,
+        } => {
+            out.push_str("          <Spanner type=\"HairPin\">\n");
+            out.push_str("            <HairPin>\n");
+            let _ = writeln!(out, "              <subtype>{subtype}</subtype>");
+            if *niente {
+                out.push_str("              <niente>1</niente>\n");
+            }
+            if let Some(lt) = line_type {
+                let _ = writeln!(out, "              <lineStyle>{lt}</lineStyle>");
+            }
+            out.push_str("              </HairPin>\n");
+            out.push_str("            <next>\n");
+            write_mscx_location_xml(out, "              ", dm, df, divisions);
+            out.push_str("              </next>\n");
+            out.push_str("            </Spanner>\n");
+        }
+        MscxSpannerKind::HairPinStop => {
+            out.push_str("          <Spanner type=\"HairPin\">\n");
+            out.push_str("            <prev>\n");
+            write_mscx_location_xml(out, "              ", dm, df, divisions);
+            out.push_str("              </prev>\n");
+            out.push_str("            </Spanner>\n");
+        }
+        MscxSpannerKind::OttavaStart { subtype } => {
+            out.push_str("          <Spanner type=\"Ottava\">\n");
+            out.push_str("            <Ottava>\n");
+            out.push_str("              <subtype>");
+            write_escaped_xml(out, subtype);
+            out.push_str("</subtype>\n");
+            out.push_str("              </Ottava>\n");
+            out.push_str("            <next>\n");
+            write_mscx_location_xml(out, "              ", dm, df, divisions);
+            out.push_str("              </next>\n");
+            out.push_str("            </Spanner>\n");
+        }
+        MscxSpannerKind::OttavaStop => {
+            out.push_str("          <Spanner type=\"Ottava\">\n");
+            out.push_str("            <prev>\n");
+            write_mscx_location_xml(out, "              ", dm, df, divisions);
+            out.push_str("              </prev>\n");
+            out.push_str("            </Spanner>\n");
+        }
+        MscxSpannerKind::PedalStart { is_line, is_half } => {
+            out.push_str("          <Spanner type=\"Pedal\">\n");
+            out.push_str("            <Pedal>\n");
+            out.push_str("              <endHookType>1</endHookType>\n");
+            if *is_line {
+                out.push_str("              <beginHookType>1</beginHookType>\n");
+                out.push_str("              <lineVisible>1</lineVisible>\n");
+            } else {
+                if *is_half {
+                    out.push_str("              <beginText>½&lt;sym&gt;keyboardPedalPed&lt;/sym&gt;</beginText>\n");
+                } else {
+                    out.push_str("              <beginText>&lt;sym&gt;keyboardPedalPed&lt;/sym&gt;</beginText>\n");
+                }
+                out.push_str("              <continueText>(&lt;sym&gt;keyboardPedalPed&lt;/sym&gt;)</continueText>\n");
+                out.push_str("              <endText>&lt;sym&gt;keyboardPedalUp&lt;/sym&gt;</endText>\n");
+            }
+            out.push_str("              </Pedal>\n");
+            out.push_str("            <next>\n");
+            write_mscx_location_xml(out, "              ", dm, df, divisions);
+            out.push_str("              </next>\n");
+            out.push_str("            </Spanner>\n");
+        }
+        MscxSpannerKind::PedalStop => {
+            out.push_str("          <Spanner type=\"Pedal\">\n");
+            out.push_str("            <prev>\n");
+            write_mscx_location_xml(out, "              ", dm, df, divisions);
+            out.push_str("              </prev>\n");
+            out.push_str("            </Spanner>\n");
+        }
+    }
+}
+
+fn write_mscx_extra_event(out: &mut String, kind: &str, val: &str) {
+    match kind {
+        "tempo" => {
+            if let Some((unit, dots, pm_str, q_bpm, trailing)) = parse_metronome_tempo(val) {
+                let bps = q_bpm / 60.0;
+                let bps_raw = format!("{bps:.5}");
+                let bps_str = bps_raw.trim_end_matches('0').trim_end_matches('.');
+                let met_sym = match unit {
+                    "long" | "breve" => "metNoteDoubleWhole",
+                    "whole" => "metNoteWhole",
+                    "half" => "metNoteHalfUp",
+                    "quarter" => "metNoteQuarterUp",
+                    "eighth" => "metNote8thUp",
+                    "16th" => "metNote16thUp",
+                    "32nd" => "metNote32ndUp",
+                    "64th" => "metNote64thUp",
+                    "128th" => "metNote128thUp",
+                    _ => "metNoteQuarterUp",
+                };
+                out.push_str("          <Tempo>\n");
+                let _ = writeln!(out, "            <tempo>{bps_str}</tempo>");
+                out.push_str("            <followText>1</followText>\n");
+                out.push_str("            <text>");
+                if let Some(tr) = trailing {
+                    write_escaped_xml(out, tr);
+                    out.push(' ');
+                }
+                let _ = write!(out, "<sym>{met_sym}</sym>");
+                for _ in 0..dots {
+                    out.push_str("<sym>metAugmentationDot</sym>");
+                }
+                out.push_str(" = ");
+                write_escaped_xml(out, pm_str);
+                out.push_str("</text>\n            </Tempo>\n");
+            } else {
+                out.push_str("          <Tempo>\n            <text>");
+                write_escaped_xml(out, val);
+                out.push_str("</text>\n            </Tempo>\n");
+            }
+        }
+        "reh" => {
+            let (frame_type, text) = if let Some(t) = val.strip_prefix("box:") {
+                (Some(1), t)
+            } else if let Some(t) = val.strip_prefix("circle:") {
+                (Some(2), t)
+            } else if let Some(t) = val.strip_prefix("bracket:") {
+                (Some(1), t)
+            } else {
+                (None, val)
+            };
+            out.push_str("          <RehearsalMark>\n");
+            if let Some(ft) = frame_type {
+                let _ = writeln!(out, "            <frameType>{ft}</frameType>");
+            }
+            out.push_str("            <text>");
+            write_escaped_xml(out, text);
+            out.push_str("</text>\n            </RehearsalMark>\n");
+        }
+        "dynamic" => {
+            let sub = val.strip_prefix("dyn-").unwrap_or(val);
+            out.push_str("          <Dynamic>\n            <subtype>");
+            write_escaped_xml(out, sub);
+            out.push_str("</subtype>\n            </Dynamic>\n");
+        }
+        "dir" => {
+            out.push_str("          <StaffText>\n            <text>");
+            write_escaped_xml(out, val);
+            out.push_str("</text>\n            </StaffText>\n");
+        }
+        _ => {}
+    }
+}
+
 pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     let note_count: usize = score
         .parts
@@ -6646,45 +7336,141 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     if let Some(pn) = page_number {
         write_mscx_meta_tag(&mut out, "pageNumber", pn);
     }
-    for (i, part) in score.parts.iter().enumerate() {
-        let is_perc = part
-            .clef_sign
-            .or_else(|| part_measure_attr(part, 1).and_then(|a| a.clef_sign))
-            .or_else(|| measure_attr(score, 1).and_then(|a| a.clef_sign))
-            .is_some_and(is_percussion_clef);
-        let _ = writeln!(out, "    <Part id=\"{}\">", i + 1);
-        let _ = writeln!(out, "      <Staff id=\"{}\">", i + 1);
-        let staff_lines = part.full.as_deref().and_then(|f| f.staff_lines);
-        if is_perc {
-            let (st_name, emit_lines) = match staff_lines {
-                Some(1) => ("perc1Line", Some(1)),
-                Some(3) => ("perc3Line", Some(3)),
-                Some(n) if n != 5 => ("perc5Line", Some(n)),
-                _ => ("perc5Line", None),
-            };
-            out.push_str("        <StaffType group=\"percussion\">\n");
-            let _ = writeln!(out, "          <name>{st_name}</name>");
-            if let Some(n) = emit_lines {
-                let _ = writeln!(out, "          <lines>{n}</lines>");
+    let part_groups = group_musicxml_parts(&score.parts);
+    let mut staff_group_start = vec![0usize; score.parts.len()];
+    for (g_idx, &(start, len)) in part_groups.iter().enumerate() {
+        for off in 0..len {
+            if start + off < staff_group_start.len() {
+                staff_group_start[start + off] = start;
             }
-            out.push_str("          </StaffType>\n");
-        } else {
-            out.push_str("        <StaffType group=\"pitched\">\n");
-            out.push_str("          <name>stdNormal</name>\n");
-            if let Some(n) = staff_lines.filter(|&n| n != 5) {
-                let _ = writeln!(out, "          <lines>{n}</lines>");
-            }
-            out.push_str("          </StaffType>\n");
         }
-        out.push_str("        </Staff>\n");
+        let lead_part = &score.parts[start];
+        let pname = if len == 2 && lead_part.name.starts_with("Staff ") {
+            "Piano"
+        } else if len == 3 && lead_part.name.starts_with("Staff ") {
+            "Organ"
+        } else {
+            lead_part.name.as_str()
+        };
+        let _ = writeln!(out, "    <Part id=\"{}\">", g_idx + 1);
+        let group_span_multi_part = if len == 1
+            && lead_part
+                .full
+                .as_deref()
+                .and_then(|f| f.group_symbol.as_deref())
+                .is_some()
+        {
+            let mut span = 0usize;
+            for &(gs, gl) in &part_groups[g_idx..] {
+                if gs > start
+                    && score.parts[gs]
+                        .full
+                        .as_deref()
+                        .and_then(|f| f.group_symbol.as_deref())
+                        .is_some()
+                {
+                    break;
+                }
+                span += gl;
+                if score.parts[gs..gs + gl]
+                    .iter()
+                    .any(|p| p.full.as_deref().is_some_and(|f| f.group_stop))
+                {
+                    break;
+                }
+            }
+            span
+        } else {
+            1
+        };
+        for si in 0..len {
+            let part_idx = start + si;
+            let part = &score.parts[part_idx];
+            let init_clef = part
+                .clef_sign
+                .or_else(|| part_measure_attr(part, 1).and_then(|a| a.clef_sign))
+                .or_else(|| measure_attr(score, 1).and_then(|a| a.clef_sign));
+            let staff_tuning = part.full.as_deref().and_then(|f| f.staff_tuning.as_deref());
+            let is_tab = init_clef == Some('T') || staff_tuning.is_some();
+            let is_perc = !is_tab && init_clef.is_some_and(is_percussion_clef);
+            let _ = writeln!(out, "      <Staff id=\"{}\">", part_idx + 1);
+            let staff_lines = part.full.as_deref().and_then(|f| f.staff_lines);
+            if is_tab {
+                let tab_lines = staff_lines.unwrap_or_else(|| match staff_tuning {
+                    Some("tuning-bass-4" | "tuning-ukulele") => 4,
+                    Some("tuning-bass-5") => 5,
+                    _ => 6,
+                });
+                let st_name = match tab_lines {
+                    4 => "tab4StrCommon",
+                    5 => "tab5StrCommon",
+                    _ => "tab6StrCommon",
+                };
+                out.push_str("        <StaffType group=\"tablature\">\n");
+                let _ = writeln!(out, "          <name>{st_name}</name>");
+                let _ = writeln!(out, "          <lines>{tab_lines}</lines>");
+                out.push_str("          </StaffType>\n");
+            } else if is_perc {
+                let (st_name, emit_lines) = match staff_lines {
+                    Some(1) => ("perc1Line", Some(1)),
+                    Some(3) => ("perc3Line", Some(3)),
+                    Some(n) if n != 5 => ("perc5Line", Some(n)),
+                    _ => ("perc5Line", None),
+                };
+                out.push_str("        <StaffType group=\"percussion\">\n");
+                let _ = writeln!(out, "          <name>{st_name}</name>");
+                if let Some(n) = emit_lines {
+                    let _ = writeln!(out, "          <lines>{n}</lines>");
+                }
+                out.push_str("          </StaffType>\n");
+            } else {
+                out.push_str("        <StaffType group=\"pitched\">\n");
+                out.push_str("          <name>stdNormal</name>\n");
+                if let Some(n) = staff_lines.filter(|&n| n != 5) {
+                    let _ = writeln!(out, "          <lines>{n}</lines>");
+                }
+                out.push_str("          </StaffType>\n");
+            }
+            if si == 0 && len > 1 {
+                let btype = match lead_part.full.as_deref().and_then(|f| f.group_symbol.as_deref()) {
+                    Some("bracket") => Some(0),
+                    Some("square") => Some(2),
+                    Some("line") => Some(3),
+                    Some("group-none") => None,
+                    _ => Some(1),
+                };
+                if let Some(bt) = btype {
+                    let _ = writeln!(out, "        <Bracket type=\"{bt}\" span=\"{len}\" col=\"0\"/>");
+                }
+                out.push_str("        <barLineSpan>1</barLineSpan>\n");
+            } else if si + 1 < len {
+                out.push_str("        <barLineSpan>1</barLineSpan>\n");
+            } else if si == 0 && group_span_multi_part > 1 {
+                let btype = match lead_part.full.as_deref().and_then(|f| f.group_symbol.as_deref()) {
+                    Some("brace") => Some(1),
+                    Some("square") => Some(2),
+                    Some("line") => Some(3),
+                    Some("group-none") => None,
+                    _ => Some(0),
+                };
+                if let Some(bt) = btype {
+                    let _ = writeln!(
+                        out,
+                        "        <Bracket type=\"{bt}\" span=\"{group_span_multi_part}\" col=\"0\"/>"
+                    );
+                }
+                out.push_str("        <barLineSpan>1</barLineSpan>\n");
+            }
+            out.push_str("        </Staff>\n");
+        }
         out.push_str("      <trackName>");
-        write_escaped_xml(&mut out, &part.name);
+        write_escaped_xml(&mut out, pname);
         out.push_str("</trackName>\n");
         out.push_str("      <Instrument>\n");
         out.push_str("        <longName>");
-        write_escaped_xml(&mut out, &part.name);
+        write_escaped_xml(&mut out, pname);
         out.push_str("</longName>\n");
-        if let Some(short) = part
+        if let Some(short) = lead_part
             .full
             .as_deref()
             .and_then(|f| f.short_name.as_deref())
@@ -6695,9 +7481,9 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
             out.push_str("</shortName>\n");
         }
         out.push_str("        <trackName>");
-        write_escaped_xml(&mut out, &part.name);
+        write_escaped_xml(&mut out, pname);
         out.push_str("</trackName>\n");
-        if let Some(sound) = part
+        if let Some(sound) = lead_part
             .full
             .as_deref()
             .and_then(|f| f.instrument_sound.as_deref())
@@ -6707,13 +7493,14 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
             write_escaped_xml(&mut out, sound);
             out.push_str("</instrumentId>\n");
         }
-        if let Some((_, _, _, total_dia, total_chr)) =
-            part.full.as_deref().and_then(effective_part_transpose)
+        if let Some((_, _, _, total_dia, total_chr)) = score.parts[start..start + len]
+            .iter()
+            .find_map(|p| p.full.as_deref().and_then(effective_part_transpose))
         {
             let _ = writeln!(out, "        <transposeDiatonic>{total_dia}</transposeDiatonic>");
             let _ = writeln!(out, "        <transposeChromatic>{total_chr}</transposeChromatic>");
         }
-        let midi_prog_0 = part
+        let midi_prog_0 = lead_part
             .full
             .as_deref()
             .and_then(|f| f.midi_program)
@@ -6730,21 +7517,30 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     let windows = score.measure_windows();
 
     for (i, part) in score.parts.iter().enumerate() {
+        let local_staff_num = (i - staff_group_start[i] + 1) as i32;
         let _ = writeln!(out, "    <Staff id=\"{}\">", i + 1);
         if i == 0 {
-            out.push_str("      <VBox>\n");
-            out.push_str("        <height>10</height>\n");
-            write_mscx_vbox_text(&mut out, "title", &score.title);
-            if let Some(sub) = non_empty_meta(&score.subtitle) {
-                write_mscx_vbox_text(&mut out, "subtitle", sub);
+            let has_explicit_title = !score.title.trim().is_empty() && score.title != "Untitled";
+            let sub = non_empty_meta(&score.subtitle);
+            let comp = non_empty_meta(&score.composer);
+            let lyr = non_empty_meta(&score.lyricist);
+            if has_explicit_title || sub.is_some() || comp.is_some() || lyr.is_some() {
+                out.push_str("      <VBox>\n");
+                out.push_str("        <height>10</height>\n");
+                if has_explicit_title {
+                    write_mscx_vbox_text(&mut out, "title", &score.title);
+                }
+                if let Some(sub) = sub {
+                    write_mscx_vbox_text(&mut out, "subtitle", sub);
+                }
+                if let Some(c) = comp {
+                    write_mscx_vbox_text(&mut out, "composer", c);
+                }
+                if let Some(l) = lyr {
+                    write_mscx_vbox_text(&mut out, "lyricist", l);
+                }
+                out.push_str("        </VBox>\n");
             }
-            if let Some(c) = non_empty_meta(&score.composer) {
-                write_mscx_vbox_text(&mut out, "composer", c);
-            }
-            if let Some(l) = non_empty_meta(&score.lyricist) {
-                write_mscx_vbox_text(&mut out, "lyricist", l);
-            }
-            out.push_str("        </VBox>\n");
         }
 
         let layout = layout_part(score, part, &windows, losses);
@@ -6761,37 +7557,57 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
             })
             .collect();
 
-        // Pair ties per (voice_id, step, alter, octave) and slurs per voice_id across measures.
+        // Pair ties per (voice_id, step, alter, octave) and slurs per (voice_id, slur_num) across measures.
         // Keying ties by `(step, alter, octave)` instead of raw MIDI avoids enharmonic collisions
         // (e.g. C#4 and Db4 tied independently in the same voice).
         // Keys: (measure_idx, voice_id, item_idx, note_idx) -> (dm, df_ticks)
         let mut tie_next: BTreeMap<(usize, u32, usize, usize), (i64, i64)> = BTreeMap::new();
         let mut tie_prev: BTreeMap<(usize, u32, usize, usize), (i64, i64)> = BTreeMap::new();
-        // Keys: (measure_idx, voice_id, item_idx) -> (dm, df_ticks)
-        let mut slur_next: BTreeMap<(usize, u32, usize), (i64, i64)> = BTreeMap::new();
-        let mut slur_prev: BTreeMap<(usize, u32, usize), (i64, i64)> = BTreeMap::new();
+        // Keys: (measure_idx, voice_id, item_idx) -> Vec<(dm, df_ticks)>
+        let mut slur_next: BTreeMap<(usize, u32, usize), Vec<(i64, i64)>> = BTreeMap::new();
+        let mut slur_prev: BTreeMap<(usize, u32, usize), Vec<(i64, i64)>> = BTreeMap::new();
 
         let mut open_ties: BTreeMap<(u32, char, i32, i32), (usize, usize, usize, i64)> =
             BTreeMap::new();
-        let mut open_slurs: BTreeMap<u32, (usize, usize, i64)> = BTreeMap::new();
+        let mut open_slurs: BTreeMap<(u32, u8), (usize, usize, i64)> = BTreeMap::new();
         for (m, voices) in grouped.iter().enumerate() {
             for &(voice_id, ref items) in voices {
                 for (ii, item) in items.iter().enumerate() {
                     if item.is_rest {
                         continue;
                     }
-                    let has_slur_stop = item.members.iter().any(|s| s.note.slur_stop);
-                    let has_slur_start = item.members.iter().any(|s| s.note.slur_start);
-                    if has_slur_stop {
-                        if let Some((sm, si, soff)) = open_slurs.remove(&voice_id) {
-                            let dm = m as i64 - sm as i64;
-                            let df = item.off_ticks - soff;
-                            slur_next.insert((sm, voice_id, si), (dm, df));
-                            slur_prev.insert((m, voice_id, ii), (-dm, -df));
+                    let mut stop_nums: Vec<u8> = Vec::new();
+                    let mut start_nums: Vec<u8> = Vec::new();
+                    for s in &item.members {
+                        if let Some(f) = s.note.full.as_deref() {
+                            for &n in &f.slur_stops {
+                                if !stop_nums.contains(&n) {
+                                    stop_nums.push(n);
+                                }
+                            }
+                            for &n in &f.slur_starts {
+                                if !start_nums.contains(&n) {
+                                    start_nums.push(n);
+                                }
+                            }
                         }
                     }
-                    if has_slur_start {
-                        open_slurs.insert(voice_id, (m, ii, item.off_ticks));
+                    if stop_nums.is_empty() && item.members.iter().any(|s| s.note.slur_stop) {
+                        stop_nums.push(0);
+                    }
+                    if start_nums.is_empty() && item.members.iter().any(|s| s.note.slur_start) {
+                        start_nums.push(0);
+                    }
+                    for snum in stop_nums {
+                        if let Some((sm, si, soff)) = open_slurs.remove(&(voice_id, snum)) {
+                            let dm = m as i64 - sm as i64;
+                            let df = item.off_ticks - soff;
+                            slur_next.entry((sm, voice_id, si)).or_default().push((dm, df));
+                            slur_prev.entry((m, voice_id, ii)).or_default().push((-dm, -df));
+                        }
+                    }
+                    for snum in start_nums {
+                        open_slurs.insert((voice_id, snum), (m, ii, item.off_ticks));
                     }
                     for (ni, seg) in item.members.iter().enumerate() {
                         let (t_start, t_stop) = tie_elements(seg);
@@ -6812,184 +7628,387 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
             }
         }
 
-        // Pair measure-scoped hairpins across measures (on voice 0).
-        // hp_start: measure_idx -> Vec<(subtype: 0=cresc|1=dim, dm, df_ticks)>
-        // hp_stop_start: measure_idx -> Vec<(dm, df_ticks)> (closed at start of measure)
-        // hp_stop_end: measure_idx -> Vec<(dm, df_ticks)> (closed at end of measure)
-        let mut hp_start: BTreeMap<usize, Vec<(u8, i64, i64)>> = BTreeMap::new();
-        let mut hp_stop_start: BTreeMap<usize, Vec<(i64, i64)>> = BTreeMap::new();
-        let mut hp_stop_end: BTreeMap<usize, Vec<(i64, i64)>> = BTreeMap::new();
-        let mut open_hp: Option<(usize, u8)> = None;
-        for m in 0..n_measures {
-            let m1 = m as u32 + 1;
-            let mut m_hps: Vec<&str> = Vec::new();
-            if let Some(a) = measure_attr(score, m1) {
-                m_hps.extend(a.all_hairpins());
-            }
-            if let Some(a) = part_measure_attr(part, m1) {
-                m_hps.extend(a.all_hairpins());
-            }
-            for h in m_hps {
-                match h {
-                    "cresc" | "dim" => {
-                        if let Some((sm, sub)) = open_hp.take() {
-                            if m > sm {
-                                let dm = m as i64 - sm as i64;
-                                hp_start.entry(sm).or_default().push((sub, dm, 0));
-                                hp_stop_start.entry(m).or_default().push((-dm, 0));
-                            }
-                        }
-                        let sub = if h == "cresc" { 0 } else { 1 };
-                        open_hp = Some((m, sub));
-                    }
-                    _ => {
-                        if let Some((sm, sub)) = open_hp.take() {
-                            if m > sm {
-                                let dm = m as i64 - sm as i64;
-                                hp_start.entry(sm).or_default().push((sub, dm, 0));
-                                hp_stop_start.entry(m).or_default().push((-dm, 0));
-                            } else {
-                                let mlen = windows
-                                    .get(m)
-                                    .map(|&(a, b)| b - a)
-                                    .unwrap_or_else(|| score.measure_ticks());
-                                hp_start.entry(sm).or_default().push((sub, 0, mlen));
-                                hp_stop_end.entry(m).or_default().push((0, -mlen));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((sm, sub)) = open_hp.take() {
-            if n_measures > 0 {
-                let last = n_measures - 1;
-                let mlen = windows
-                    .get(last)
-                    .map(|&(a, b)| b - a)
-                    .unwrap_or_else(|| score.measure_ticks());
-                let dm = last as i64 - sm as i64;
-                hp_start.entry(sm).or_default().push((sub, dm, mlen));
-                hp_stop_end.entry(last).or_default().push((-dm, -mlen));
-            }
-        }
+        // Pair HairPin, Ottava, and Pedal spanners across measures (on voice 0) with exact tick anchors.
+        // Key: measure_idx -> Vec<(tick, is_stop, kind, dm, df)>
+        let mut spanner_events: BTreeMap<usize, Vec<(i64, bool, MscxSpannerKind, i64, i64)>> =
+            BTreeMap::new();
+        let mut push_spanner_pair =
+            |sm: usize,
+             stick: i64,
+             em: usize,
+             etick: i64,
+             start_kind: MscxSpannerKind,
+             stop_kind: MscxSpannerKind| {
+                let dm = em as i64 - sm as i64;
+                let df = etick - stick;
+                spanner_events
+                    .entry(sm)
+                    .or_default()
+                    .push((stick, false, start_kind, dm, df));
+                spanner_events
+                    .entry(em)
+                    .or_default()
+                    .push((etick, true, stop_kind, -dm, -df));
+            };
 
-        // Pair ottava spanners across measures (on voice 0), preserving `8va`/`8vb`/`stop`.
-        let mut ott_start: BTreeMap<usize, Vec<(String, i64, i64)>> = BTreeMap::new();
-        let mut ott_stop_start: BTreeMap<usize, Vec<(i64, i64)>> = BTreeMap::new();
-        let mut ott_stop_end: BTreeMap<usize, Vec<(i64, i64)>> = BTreeMap::new();
-        let mut open_ott: Option<(usize, String)> = None;
+        let mut open_hps: BTreeMap<u32, (usize, i64, u8, bool, Option<&'static str>)> =
+            BTreeMap::new();
+        let mut open_ott: Option<(usize, i64, String)> = None;
+        let mut open_ped: Option<(usize, i64, bool, bool)> = None;
+
         for m in 0..n_measures {
             let m1 = m as u32 + 1;
-            let mut m_otts: Vec<&str> = Vec::new();
-            if let Some(a) = measure_attr(score, m1) {
+            let mlen = windows
+                .get(m)
+                .map(|&(a, b)| b - a)
+                .unwrap_or_else(|| score.measure_ticks());
+            let s_attrs = measure_attr(score, m1);
+            let p_attrs = part_measure_attr(part, m1);
+
+            let s_has_timed_hp = s_attrs.is_some_and(|a| {
+                a.timed_events
+                    .iter()
+                    .any(|te| matches!(te.kind.as_str(), "hairpin" | "hairpin-num"))
+            });
+            let p_has_timed_hp = p_attrs.is_some_and(|a| {
+                a.timed_events
+                    .iter()
+                    .any(|te| matches!(te.kind.as_str(), "hairpin" | "hairpin-num"))
+            });
+            let mut m_hps: Vec<(i64, u32, &str)> = Vec::new();
+            let mut m_otts: Vec<(i64, &str)> = Vec::new();
+            let mut m_peds: Vec<(i64, &str)> = Vec::new();
+            if let Some(a) = s_attrs {
+                if !s_has_timed_hp {
+                    for h in a.all_hairpins() {
+                        m_hps.push((0, 0, h));
+                    }
+                }
                 for te in &a.timed_events {
-                    if te.kind == "ottava" {
-                        m_otts.push(te.value.as_str());
+                    let tick = ((te.onset_beats * score.divisions as f64).round() as i64).max(0);
+                    match te.kind.as_str() {
+                        "hairpin" => m_hps.push((tick, 0, te.value.as_str())),
+                        "hairpin-num" => {
+                            if let Some((num_s, spec)) = te.value.split_once(':') {
+                                let n = num_s.trim().parse::<u32>().unwrap_or(0);
+                                m_hps.push((tick, n, spec));
+                            }
+                        }
+                        "ottava" | "ottava-15" => m_otts.push((tick, te.value.as_str())),
+                        "pedal" => m_peds.push((tick, te.value.as_str())),
+                        _ => {}
                     }
                 }
             }
-            if let Some(a) = part_measure_attr(part, m1) {
+            if let Some(a) = p_attrs {
+                if !p_has_timed_hp {
+                    for h in a.all_hairpins() {
+                        m_hps.push((0, 0, h));
+                    }
+                }
                 for te in &a.timed_events {
-                    if te.kind == "ottava" {
-                        m_otts.push(te.value.as_str());
+                    let tick = ((te.onset_beats * score.divisions as f64).round() as i64).max(0);
+                    match te.kind.as_str() {
+                        "hairpin" => m_hps.push((tick, 0, te.value.as_str())),
+                        "hairpin-num" => {
+                            if let Some((num_s, spec)) = te.value.split_once(':') {
+                                let n = num_s.trim().parse::<u32>().unwrap_or(0);
+                                m_hps.push((tick, n, spec));
+                            }
+                        }
+                        "ottava" | "ottava-15" => m_otts.push((tick, te.value.as_str())),
+                        "pedal" => m_peds.push((tick, te.value.as_str())),
+                        _ => {}
                     }
                 }
             }
-            for o in m_otts {
+            m_hps.sort_by_key(|&(t, _, _)| t);
+            {
+                let mut seen = std::collections::HashSet::new();
+                m_hps.retain(|&x| seen.insert(x));
+            }
+            for (tick, num, spec) in m_hps {
+                let (wedge, niente, line_type) = parse_hairpin_spec(spec);
+                if wedge == "stop" {
+                    if let Some((sm, stick, sub, ni, lt)) = open_hps.remove(&num) {
+                        let etick = if m == sm && tick <= stick { mlen } else { tick };
+                        push_spanner_pair(
+                            sm,
+                            stick,
+                            m,
+                            etick,
+                            MscxSpannerKind::HairPinStart {
+                                subtype: sub,
+                                niente: ni,
+                                line_type: lt,
+                            },
+                            MscxSpannerKind::HairPinStop,
+                        );
+                    }
+                } else {
+                    if let Some((sm, stick, sub, ni, lt)) = open_hps.remove(&num) {
+                        let etick = if m == sm && tick <= stick { mlen } else { tick };
+                        push_spanner_pair(
+                            sm,
+                            stick,
+                            m,
+                            etick,
+                            MscxSpannerKind::HairPinStart {
+                                subtype: sub,
+                                niente: ni,
+                                line_type: lt,
+                            },
+                            MscxSpannerKind::HairPinStop,
+                        );
+                    }
+                    let sub = if wedge == "crescendo" { 0 } else { 1 };
+                    open_hps.insert(num, (m, tick, sub, niente, line_type));
+                }
+            }
+
+            m_otts.sort_by_key(|&(t, _)| t);
+            {
+                let mut seen = std::collections::HashSet::new();
+                m_otts.retain(|&x| seen.insert(x));
+            }
+            for (tick, o) in m_otts {
                 match o {
-                    "8va" | "8vb" => {
-                        if let Some((sm, sub)) = open_ott.take() {
-                            if m > sm {
-                                let dm = m as i64 - sm as i64;
-                                ott_start.entry(sm).or_default().push((sub, dm, 0));
-                                ott_stop_start.entry(m).or_default().push((-dm, 0));
-                            }
+                    "8va" | "8vb" | "15ma" | "15mb" => {
+                        if let Some((sm, stick, sub)) = open_ott.take() {
+                            let etick = if m == sm && tick <= stick { mlen } else { tick };
+                            push_spanner_pair(
+                                sm,
+                                stick,
+                                m,
+                                etick,
+                                MscxSpannerKind::OttavaStart { subtype: sub },
+                                MscxSpannerKind::OttavaStop,
+                            );
                         }
-                        open_ott = Some((m, o.to_string()));
+                        open_ott = Some((m, tick, o.to_string()));
                     }
                     _ => {
-                        if let Some((sm, sub)) = open_ott.take() {
-                            if m > sm {
-                                let dm = m as i64 - sm as i64;
-                                ott_start.entry(sm).or_default().push((sub, dm, 0));
-                                ott_stop_start.entry(m).or_default().push((-dm, 0));
-                            } else {
-                                let mlen = windows
-                                    .get(m)
-                                    .map(|&(a, b)| b - a)
-                                    .unwrap_or_else(|| score.measure_ticks());
-                                ott_start.entry(sm).or_default().push((sub, 0, mlen));
-                                ott_stop_end.entry(m).or_default().push((0, -mlen));
-                            }
+                        if let Some((sm, stick, sub)) = open_ott.take() {
+                            let etick = if m == sm && tick <= stick { mlen } else { tick };
+                            push_spanner_pair(
+                                sm,
+                                stick,
+                                m,
+                                etick,
+                                MscxSpannerKind::OttavaStart { subtype: sub },
+                                MscxSpannerKind::OttavaStop,
+                            );
+                        }
+                    }
+                }
+            }
+
+            m_peds.sort_by_key(|&(t, _)| t);
+            {
+                let mut seen = std::collections::HashSet::new();
+                m_peds.retain(|&x| seen.insert(x));
+            }
+            for (tick, ped) in m_peds {
+                match ped {
+                    "start" | "open" | "line-start" | "sost-open" => {
+                        if let Some((sm, stick, is_line, is_half)) = open_ped.take() {
+                            let etick = if m == sm && tick <= stick { mlen } else { tick };
+                            push_spanner_pair(
+                                sm,
+                                stick,
+                                m,
+                                etick,
+                                MscxSpannerKind::PedalStart { is_line, is_half },
+                                MscxSpannerKind::PedalStop,
+                            );
+                        }
+                        open_ped = Some((m, tick, ped == "line-start", false));
+                    }
+                    "half" | "line-half" => {
+                        if let Some((sm, stick, is_line, is_half)) = open_ped.take() {
+                            let etick = if m == sm && tick <= stick { mlen } else { tick };
+                            push_spanner_pair(
+                                sm,
+                                stick,
+                                m,
+                                etick,
+                                MscxSpannerKind::PedalStart { is_line, is_half },
+                                MscxSpannerKind::PedalStop,
+                            );
+                        }
+                        open_ped = Some((m, tick, ped == "line-half", true));
+                    }
+                    "change" | "line-change" | "bounce" => {
+                        if let Some((sm, stick, is_line, is_half)) = open_ped.take() {
+                            let etick = if m == sm && tick <= stick { mlen } else { tick };
+                            push_spanner_pair(
+                                sm,
+                                stick,
+                                m,
+                                etick,
+                                MscxSpannerKind::PedalStart { is_line, is_half },
+                                MscxSpannerKind::PedalStop,
+                            );
+                        }
+                        open_ped = Some((m, tick, ped == "line-change", false));
+                    }
+                    "uc-open" | "uc-close" => {}
+                    _ => {
+                        if let Some((sm, stick, is_line, is_half)) = open_ped.take() {
+                            let etick = if m == sm && tick <= stick { mlen } else { tick };
+                            push_spanner_pair(
+                                sm,
+                                stick,
+                                m,
+                                etick,
+                                MscxSpannerKind::PedalStart { is_line, is_half },
+                                MscxSpannerKind::PedalStop,
+                            );
                         }
                     }
                 }
             }
         }
-        if let Some((sm, sub)) = open_ott.take() {
-            if n_measures > 0 {
-                let last = n_measures - 1;
-                let mlen = windows
-                    .get(last)
-                    .map(|&(a, b)| b - a)
-                    .unwrap_or_else(|| score.measure_ticks());
-                let dm = last as i64 - sm as i64;
-                ott_start.entry(sm).or_default().push((sub, dm, mlen));
-                ott_stop_end.entry(last).or_default().push((-dm, -mlen));
+        if n_measures > 0 {
+            let last = n_measures - 1;
+            let last_mlen = windows
+                .get(last)
+                .map(|&(a, b)| b - a)
+                .unwrap_or_else(|| score.measure_ticks());
+            for (_, (sm, stick, sub, ni, lt)) in open_hps {
+                push_spanner_pair(
+                    sm,
+                    stick,
+                    last,
+                    last_mlen,
+                    MscxSpannerKind::HairPinStart {
+                        subtype: sub,
+                        niente: ni,
+                        line_type: lt,
+                    },
+                    MscxSpannerKind::HairPinStop,
+                );
+            }
+            if let Some((sm, stick, sub)) = open_ott.take() {
+                push_spanner_pair(
+                    sm,
+                    stick,
+                    last,
+                    last_mlen,
+                    MscxSpannerKind::OttavaStart { subtype: sub },
+                    MscxSpannerKind::OttavaStop,
+                );
+            }
+            if let Some((sm, stick, is_line, is_half)) = open_ped.take() {
+                push_spanner_pair(
+                    sm,
+                    stick,
+                    last,
+                    last_mlen,
+                    MscxSpannerKind::PedalStart { is_line, is_half },
+                    MscxSpannerKind::PedalStop,
+                );
             }
         }
+        for evs in spanner_events.values_mut() {
+            // Sort by (tick, !is_stop) so closing <prev> precedes opening <next> at the same tick.
+            evs.sort_by_key(|&(tick, is_stop, _, _, _)| (tick, !is_stop));
+        }
 
-        // Pair volta / ending brackets across measures (on voice 0).
-        let mut volta_start: BTreeMap<usize, Vec<(String, i64, i64)>> = BTreeMap::new();
+        // Pair volta / ending brackets across measures (on i == 0, voice 0 only),
+        // tracking multi-measure spans and explicit volta_stop / repeat-barline hooks.
+        let mut volta_start: BTreeMap<usize, Vec<(String, u8, i64, i64)>> = BTreeMap::new();
         let mut volta_stop_start: BTreeMap<usize, Vec<(i64, i64)>> = BTreeMap::new();
         let mut volta_stop_end: BTreeMap<usize, Vec<(i64, i64)>> = BTreeMap::new();
-        for m in 0..n_measures {
-            let m1 = m as u32 + 1;
-            let v_opt = part_measure_attr(part, m1)
-                .and_then(|a| a.volta.as_deref())
-                .or_else(|| measure_attr(score, m1).and_then(|a| a.volta.as_deref()));
-            if let Some(v) = v_opt {
-                if m + 1 < n_measures {
-                    volta_start
-                        .entry(m)
-                        .or_default()
-                        .push((v.to_string(), 1, 0));
-                    volta_stop_start.entry(m + 1).or_default().push((-1, 0));
-                } else {
-                    let mlen = windows
-                        .get(m)
-                        .map(|&(a, b)| b - a)
-                        .unwrap_or_else(|| score.measure_ticks());
-                    volta_start
-                        .entry(m)
-                        .or_default()
-                        .push((v.to_string(), 0, mlen));
-                    volta_stop_end.entry(m).or_default().push((0, -mlen));
+        if i == 0 {
+            let mut open_volta: Option<(usize, String)> = None;
+            for m in 0..n_measures {
+                let m1 = m as u32 + 1;
+                let s_a = measure_attr(score, m1);
+                let p_a = part_measure_attr(part, m1);
+                let v_opt = p_a
+                    .and_then(|a| a.volta.as_deref())
+                    .or_else(|| s_a.and_then(|a| a.volta.as_deref()));
+                if let Some(v) = v_opt {
+                    if let Some((sm, sv)) = open_volta.take() {
+                        let dm = m as i64 - sm as i64;
+                        volta_start.entry(sm).or_default().push((sv, 0, dm, 0));
+                        volta_stop_start.entry(m).or_default().push((-dm, 0));
+                    }
+                    open_volta = Some((m, v.to_string()));
+                }
+                let mf = p_a
+                    .and_then(|a| a.full.as_deref())
+                    .or_else(|| s_a.and_then(|a| a.full.as_deref()));
+                let br = p_a
+                    .and_then(|a| a.barline_right.as_deref())
+                    .or_else(|| s_a.and_then(|a| a.barline_right.as_deref()));
+                let explicit_stop = mf.and_then(|f| f.volta_stop.as_deref());
+                let should_close = explicit_stop.is_some()
+                    || matches!(
+                        br,
+                        Some("repeat-right" | "repeat-both" | "light-heavy" | "double")
+                    )
+                    || m + 1 == n_measures;
+                if should_close {
+                    if let Some((sm, sv)) = open_volta.take() {
+                        let hook: u8 = if explicit_stop == Some("stop")
+                            || matches!(br, Some("repeat-right" | "repeat-both"))
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        if m + 1 < n_measures {
+                            let dm = (m + 1) as i64 - sm as i64;
+                            volta_start.entry(sm).or_default().push((sv, hook, dm, 0));
+                            volta_stop_start.entry(m + 1).or_default().push((-dm, 0));
+                        } else {
+                            let mlen = windows
+                                .get(m)
+                                .map(|&(a, b)| b - a)
+                                .unwrap_or_else(|| score.measure_ticks());
+                            let dm = m as i64 - sm as i64;
+                            volta_start.entry(sm).or_default().push((sv, hook, dm, mlen));
+                            volta_stop_end.entry(m).or_default().push((-dm, -mlen));
+                        }
+                    }
                 }
             }
         }
 
         let mut cur_sig = (score.beats, score.beat_type);
         let mut cur_key = part.key_fifths.unwrap_or(score.key_fifths);
+        let mut cur_clef_sign = part.clef_sign.unwrap_or('G');
+        let mut acc_state = MeasureAccState::new(cur_key);
+        let mut active_slash_use_stems = false;
 
         for (m, voices) in grouped.iter().enumerate() {
             let m1 = m as u32 + 1;
             let attrs = measure_attr(score, m1);
             let p_attrs = part_measure_attr(part, m1);
-            if let Some(a) = attrs {
-                if let Some(t) = a.time {
-                    cur_sig = (t.beats, t.beat_type);
-                }
-                if let Some(k) = a.key_fifths {
-                    cur_key = k;
-                }
+            if let Some(t) = p_attrs
+                .and_then(|a| a.time)
+                .or_else(|| attrs.and_then(|a| a.time))
+            {
+                cur_sig = (t.beats, t.beat_type);
             }
-            if let Some(a) = p_attrs {
-                if let Some(k) = a.key_fifths {
-                    cur_key = k;
-                }
+            if let Some(k) = p_attrs
+                .and_then(|a| a.key_fifths)
+                .or_else(|| attrs.and_then(|a| a.key_fifths))
+            {
+                cur_key = k;
             }
+            acc_state.reset_for_measure(cur_key);
+            let m_full = p_attrs
+                .and_then(|a| a.full.as_deref())
+                .or_else(|| attrs.and_then(|a| a.full.as_deref()));
+            if let Some(sl) = m_full.and_then(|f| f.slash_style) {
+                active_slash_use_stems = sl && m_full.is_some_and(|f| f.slash_use_stems);
+            }
+            let cur_slash_use_stems =
+                active_slash_use_stems || m_full.is_some_and(|f| f.slash_use_stems);
+
             let part_transpose = part
                 .full
                 .as_deref()
@@ -7014,12 +8033,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
             let mlen_num = measure_len_frac.num;
             let mlen_den = measure_len_frac.den;
 
-            let is_pickup = attrs
-                .and_then(|a| a.full.as_deref())
-                .is_some_and(|f| f.pickup)
-                || p_attrs
-                    .and_then(|a| a.full.as_deref())
-                    .is_some_and(|f| f.pickup);
+            let is_pickup = m_full.is_some_and(|f| f.pickup);
             if is_irregular_measure {
                 let _ = writeln!(out, "      <Measure len=\"{mlen_num}/{mlen_den}\">");
                 if is_pickup {
@@ -7028,21 +8042,32 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
             } else {
                 out.push_str("      <Measure>\n");
             }
+            let barline_left = p_attrs
+                .and_then(|a| a.barline_left.as_deref())
+                .or_else(|| attrs.and_then(|a| a.barline_left.as_deref()));
+            let barline_right = p_attrs
+                .and_then(|a| a.barline_right.as_deref())
+                .or_else(|| attrs.and_then(|a| a.barline_right.as_deref()));
             let prev_repeat_both = m > 0
-                && measure_attr(score, m as u32)
+                && (part_measure_attr(part, m as u32)
                     .and_then(|a| a.barline_right.as_deref())
-                    == Some("repeat-both");
-            if attrs.and_then(|a| a.barline_left.as_deref()) == Some("repeat-left")
-                || prev_repeat_both
-            {
+                    == Some("repeat-both")
+                    || measure_attr(score, m as u32)
+                        .and_then(|a| a.barline_right.as_deref())
+                        == Some("repeat-both"));
+            if barline_left == Some("repeat-left") || prev_repeat_both {
                 out.push_str("        <startRepeat/>\n");
             }
-            if matches!(
-                attrs.and_then(|a| a.barline_right.as_deref()),
-                Some("repeat-right" | "repeat-both")
-            ) {
+            if matches!(barline_right, Some("repeat-right" | "repeat-both")) {
                 let times = repeat_count_for_measure(score, &[part], m1).unwrap_or(2);
                 let _ = writeln!(out, "        <endRepeat>{times}</endRepeat>");
+            }
+            if i == 0 {
+                if let Some(mf) = m_full {
+                    for nav in &mf.navigation {
+                        write_mscx_navigation_xml(&mut out, nav);
+                    }
+                }
             }
 
             // MuseScore 4 enforces a hard maximum of 4 voices per Staff;
@@ -7055,7 +8080,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         let (clef_s, clef_l, clef_oct) = if let Some(s) = part.clef_sign {
                             (s, part.clef_line.unwrap_or(2), part.clef_octave_change)
                         } else {
-                            match attrs {
+                            match p_attrs.or(attrs) {
                                 Some(a) => (
                                     a.clef_sign.unwrap_or('G'),
                                     a.clef_line.unwrap_or(2),
@@ -7064,6 +8089,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                 None => ('G', 2, None),
                             }
                         };
+                        cur_clef_sign = clef_s;
                         let ct = mscx_clef_type(clef_s, clef_l, clef_oct);
                         out.push_str("          <Clef>\n");
                         let _ =
@@ -7083,10 +8109,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             let _ = writeln!(out, "            <concertKey>{cur_key}</concertKey>");
                         }
                         out.push_str("            </KeySig>\n");
-                        out.push_str("          <TimeSig>\n");
-                        let _ = writeln!(out, "            <sigN>{}</sigN>", cur_sig.0);
-                        let _ = writeln!(out, "            <sigD>{}</sigD>", cur_sig.1);
-                        out.push_str("            </TimeSig>\n");
+                        write_mscx_timesig_xml(&mut out, cur_sig, m_full);
                     } else {
                         let clef_src = p_attrs
                             .filter(|a| {
@@ -7102,8 +8125,10 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                 })
                             });
                         if let Some(a) = clef_src {
+                            let new_s = a.clef_sign.unwrap_or(cur_clef_sign);
+                            cur_clef_sign = new_s;
                             let ct = mscx_clef_type(
-                                a.clef_sign.unwrap_or('G'),
+                                new_s,
                                 a.clef_line.unwrap_or(2),
                                 a.clef_octave_change,
                             );
@@ -7134,15 +8159,14 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             }
                             out.push_str("            </KeySig>\n");
                         }
-                        if attrs.is_some_and(|a| a.time.is_some()) {
-                            out.push_str("          <TimeSig>\n");
-                            let _ = writeln!(out, "            <sigN>{}</sigN>", cur_sig.0);
-                            let _ = writeln!(out, "            <sigD>{}</sigD>", cur_sig.1);
-                            out.push_str("            </TimeSig>\n");
+                        if p_attrs.is_some_and(|a| a.time.is_some())
+                            || attrs.is_some_and(|a| a.time.is_some())
+                            || m_full.is_some_and(|f| {
+                                f.time_symbol.is_some() || f.time_beats_expr.is_some()
+                            })
+                        {
+                            write_mscx_timesig_xml(&mut out, cur_sig, m_full);
                         }
-                        let m_full = p_attrs
-                            .and_then(|a| a.full.as_deref())
-                            .or_else(|| attrs.and_then(|a| a.full.as_deref()));
                         if let Some(mf) = m_full {
                             if mf.transpose.is_some()
                                 || (mf.inst_change && mf.inst_change_name.is_some())
@@ -7157,88 +8181,6 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         }
                     }
 
-                    if let Some(a) = attrs {
-                        for d in a.all_dynamics() {
-                            out.push_str("          <Dynamic>\n            <subtype>");
-                            write_escaped_xml(&mut out, d);
-                            out.push_str("</subtype>\n            </Dynamic>\n");
-                        }
-                    }
-                    if let Some(a) = p_attrs {
-                        for d in a.all_dynamics() {
-                            out.push_str("          <Dynamic>\n            <subtype>");
-                            write_escaped_xml(&mut out, d);
-                            out.push_str("</subtype>\n            </Dynamic>\n");
-                        }
-                    }
-                    if let Some(stops) = hp_stop_start.get(&m) {
-                        for &(dm, df) in stops {
-                            out.push_str("          <Spanner type=\"HairPin\">\n");
-                            out.push_str("            <prev>\n");
-                            write_mscx_location_xml(
-                                &mut out,
-                                "              ",
-                                dm,
-                                df,
-                                score.divisions,
-                            );
-                            out.push_str("              </prev>\n");
-                            out.push_str("            </Spanner>\n");
-                        }
-                    }
-                    if let Some(starts) = hp_start.get(&m) {
-                        for &(sub, dm, df) in starts {
-                            out.push_str("          <Spanner type=\"HairPin\">\n");
-                            out.push_str("            <HairPin>\n");
-                            let _ = writeln!(out, "              <subtype>{sub}</subtype>");
-                            out.push_str("              </HairPin>\n");
-                            out.push_str("            <next>\n");
-                            write_mscx_location_xml(
-                                &mut out,
-                                "              ",
-                                dm,
-                                df,
-                                score.divisions,
-                            );
-                            out.push_str("              </next>\n");
-                            out.push_str("            </Spanner>\n");
-                        }
-                    }
-                    if let Some(stops) = ott_stop_start.get(&m) {
-                        for &(dm, df) in stops {
-                            out.push_str("          <Spanner type=\"Ottava\">\n");
-                            out.push_str("            <prev>\n");
-                            write_mscx_location_xml(
-                                &mut out,
-                                "              ",
-                                dm,
-                                df,
-                                score.divisions,
-                            );
-                            out.push_str("              </prev>\n");
-                            out.push_str("            </Spanner>\n");
-                        }
-                    }
-                    if let Some(starts) = ott_start.get(&m) {
-                        for (sub, dm, df) in starts {
-                            out.push_str("          <Spanner type=\"Ottava\">\n");
-                            out.push_str("            <Ottava>\n");
-                            out.push_str("              <subtype>");
-                            write_escaped_xml(&mut out, sub);
-                            out.push_str("</subtype>\n");
-                            out.push_str("              </Ottava>\n");
-                            out.push_str("            <next>\n");
-                            write_mscx_location_xml(
-                                &mut out,
-                                "              ",
-                                *dm,
-                                *df,
-                                score.divisions,
-                            );
-                            out.push_str("              </next>\n");
-                            out.push_str("            </Spanner>\n");
-                        }
-                    }
                     if let Some(stops) = volta_stop_start.get(&m) {
                         for &(dm, df) in stops {
                             out.push_str("          <Spanner type=\"Volta\">\n");
@@ -7255,8 +8197,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         }
                     }
                     if let Some(starts) = volta_start.get(&m) {
-                        for (v, dm, df) in starts {
-                            let hook = if v == "1" { 1 } else { 0 };
+                        for (v, hook, dm, df) in starts {
                             out.push_str("          <Spanner type=\"Volta\">\n");
                             out.push_str("            <Volta>\n");
                             let _ = writeln!(out, "              <endHookType>{hook}</endHookType>");
@@ -7282,7 +8223,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 }
 
                 // Collect measure-scoped harmony symbols, mid-bar instrument/transpose
-                // changes, and expressive/text timed events for voice 0, sorted by tick offset.
+                // changes, deduplicated dynamics, and expressive/text timed events for voice 0.
                 let mut m_harms: Vec<(i64, &str)> = Vec::new();
                 let mut m_inst_changes: Vec<(i64, Option<&str>, Option<(i32, i32)>)> = Vec::new();
                 let mut m_extra_events: Vec<(i64, &str, &str)> = Vec::new();
@@ -7304,6 +8245,32 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             list.push((tick, name, tr));
                         }
                     }
+                    let s_has_timed_dyn = attrs.is_some_and(|a| {
+                        a.timed_events.iter().any(|te| te.kind == "dynamic")
+                    });
+                    let p_has_timed_dyn = p_attrs.is_some_and(|a| {
+                        a.timed_events.iter().any(|te| te.kind == "dynamic")
+                    });
+                    if let Some(a) = attrs {
+                        if !s_has_timed_dyn {
+                            for d in a.all_dynamics() {
+                                let norm_d = d.strip_prefix("dyn-").unwrap_or(d);
+                                if !norm_d.trim().is_empty() {
+                                    m_extra_events.push((0, "dynamic", norm_d));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(a) = p_attrs {
+                        if !p_has_timed_dyn {
+                            for d in a.all_dynamics() {
+                                let norm_d = d.strip_prefix("dyn-").unwrap_or(d);
+                                if !norm_d.trim().is_empty() {
+                                    m_extra_events.push((0, "dynamic", norm_d));
+                                }
+                            }
+                        }
+                    }
                     for a in attrs.into_iter().chain(p_attrs.into_iter()) {
                         for te in &a.timed_events {
                             let tick = (te.onset_beats * score.divisions as f64).round() as i64;
@@ -7323,7 +8290,18 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                         }
                                     }
                                 }
-                                "tempo" | "dir" | "reh" | "pedal" | "nav" | "dynamic" | "hairpin" | "ottava" => {
+                                "dynamic" => {
+                                    let sub = te.value.strip_prefix("dyn-").unwrap_or(te.value.as_str());
+                                    if !sub.trim().is_empty() {
+                                        m_extra_events.push((tick, "dynamic", sub));
+                                    }
+                                }
+                                "pedal" => match te.value.as_str() {
+                                    "uc-open" => m_extra_events.push((tick, "dir", "una corda")),
+                                    "uc-close" => m_extra_events.push((tick, "dir", "tre corde")),
+                                    _ => {}
+                                },
+                                "tempo" | "dir" | "reh" => {
                                     if !te.value.trim().is_empty() {
                                         m_extra_events.push((tick, te.kind.as_str(), te.value.as_str()));
                                     }
@@ -7352,33 +8330,8 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 let mut hi = 0usize;
                 let mut ici = 0usize;
                 let mut exi = 0usize;
-
-                fn write_mscx_extra_event(out: &mut String, kind: &str, val: &str) {
-                    match kind {
-                        "tempo" => {
-                            out.push_str("          <Tempo>\n            <text>");
-                            write_escaped_xml(out, val);
-                            out.push_str("</text>\n            </Tempo>\n");
-                        }
-                        "reh" => {
-                            out.push_str("          <RehearsalMark>\n            <text>");
-                            write_escaped_xml(out, val);
-                            out.push_str("</text>\n            </RehearsalMark>\n");
-                        }
-                        "dynamic" => {
-                            let sub = val.strip_prefix("dyn-").unwrap_or(val);
-                            out.push_str("          <Dynamic>\n            <subtype>");
-                            write_escaped_xml(out, sub);
-                            out.push_str("</subtype>\n            </Dynamic>\n");
-                        }
-                        "dir" | "pedal" | "nav" | "hairpin" | "ottava" => {
-                            out.push_str("          <StaffText>\n            <text>");
-                            write_escaped_xml(out, val);
-                            out.push_str("</text>\n            </StaffText>\n");
-                        }
-                        _ => {}
-                    }
-                }
+                let m_spanners = spanner_events.get(&m).map(Vec::as_slice).unwrap_or(&[]);
+                let mut spi = 0usize;
 
                 // Pre-plan only mathematically complete `<Tuplet>` spans so incomplete /
                 // degenerate tuplets never desync MuseScore 4's measure tick counter
@@ -7387,7 +8340,48 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 let mut active_tuplet_end: Option<usize> = None;
                 let mut emitted_frac = MscxFrac::ZERO;
 
+                let is_mrep_bar = vi == 0
+                    && m_full
+                        .and_then(|f| f.measure_repeat)
+                        .is_some_and(|n| n >= 1)
+                    && items.iter().all(|it| it.is_rest);
+                if is_mrep_bar {
+                    while hi < m_harms.len() && m_harms[hi].0 <= 0 {
+                        write_mscx_harmony_xml(&mut out, m_harms[hi].1);
+                        hi += 1;
+                    }
+                    while ici < m_inst_changes.len() && m_inst_changes[ici].0 <= 0 {
+                        let (_, nm, tr) = m_inst_changes[ici];
+                        write_mscx_instrument_change_xml(&mut out, &part.name, nm, tr);
+                        ici += 1;
+                    }
+                    while exi < m_extra_events.len() && m_extra_events[exi].0 <= 0 {
+                        let (_, ek, ev) = m_extra_events[exi];
+                        write_mscx_extra_event(&mut out, ek, ev);
+                        exi += 1;
+                    }
+                    while spi < m_spanners.len() && m_spanners[spi].0 <= 0 {
+                        let (_, _, ref sk, dm, df) = m_spanners[spi];
+                        write_mscx_spanner_event(&mut out, sk, dm, df, score.divisions);
+                        spi += 1;
+                    }
+                    let mrep = m_full.and_then(|f| f.measure_repeat).unwrap_or(1);
+                    out.push_str("          <MeasureRepeat>\n");
+                    let _ = writeln!(out, "            <subtype>{mrep}</subtype>");
+                    out.push_str("            <durationType>measure</durationType>\n");
+                    if is_irregular_measure {
+                        let _ = writeln!(out, "            <duration>{mlen_num}/{mlen_den}</duration>");
+                    } else {
+                        let _ = writeln!(out, "            <duration>{}/{}</duration>", cur_sig.0, cur_sig.1);
+                    }
+                    out.push_str("            </MeasureRepeat>\n");
+                    emitted_frac = measure_len_frac;
+                }
+
                 for (ii, item) in items.iter().enumerate() {
+                    if is_mrep_bar {
+                        break;
+                    }
                     if vi == 0 {
                         while hi < m_harms.len() && m_harms[hi].0 <= item.off_ticks {
                             write_mscx_harmony_xml(&mut out, m_harms[hi].1);
@@ -7402,6 +8396,11 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             let (_, ek, ev) = m_extra_events[exi];
                             write_mscx_extra_event(&mut out, ek, ev);
                             exi += 1;
+                        }
+                        while spi < m_spanners.len() && m_spanners[spi].0 <= item.off_ticks {
+                            let (_, _, ref sk, dm, df) = m_spanners[spi];
+                            write_mscx_spanner_event(&mut out, sk, dm, df, score.divisions);
+                            spi += 1;
                         }
                     }
 
@@ -7500,13 +8499,14 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             (dt, ds)
                         } else if item.is_rest {
                             // Split overflowing rest cleanly into exact remaining rests.
-                            let has_fermata = item
+                            if let Some(fsub) = item
                                 .members
                                 .iter()
-                                .any(|s| s.note.articulations.iter().any(|a| a == "fermata"));
-                            if has_fermata {
+                                .flat_map(|s| s.note.articulations.iter())
+                                .find_map(|a| mscx_fermata_subtype(a))
+                            {
                                 out.push_str("          <Fermata>\n");
-                                out.push_str("            <subtype>fermataAbove</subtype>\n");
+                                let _ = writeln!(out, "            <subtype>{fsub}</subtype>");
                                 out.push_str("            </Fermata>\n");
                             }
                             for (rdt, rdots) in mscx_decompose_rests(rem) {
@@ -7529,13 +8529,14 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         }
                     };
 
-                    let has_fermata = item
+                    if let Some(fsub) = item
                         .members
                         .iter()
-                        .any(|s| s.note.articulations.iter().any(|a| a == "fermata"));
-                    if has_fermata {
+                        .flat_map(|s| s.note.articulations.iter())
+                        .find_map(|a| mscx_fermata_subtype(a))
+                    {
                         out.push_str("          <Fermata>\n");
-                        out.push_str("            <subtype>fermataAbove</subtype>\n");
+                        let _ = writeln!(out, "            <subtype>{fsub}</subtype>");
                         out.push_str("            </Fermata>\n");
                     }
 
@@ -7575,15 +8576,39 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         let _ = writeln!(out, "            <dots>{dots}</dots>");
                     }
                     let _ = writeln!(out, "            <durationType>{dtype}</durationType>");
+                    let is_slash_chord = item.members.iter().any(|s| {
+                        s.note
+                            .full
+                            .as_deref()
+                            .and_then(|f| f.notehead.as_deref())
+                            .is_some_and(|nh| nh.strip_prefix("nh-").unwrap_or(nh) == "slash")
+                    });
+                    let has_no_stem = item.members.iter().any(|s| {
+                        s.note
+                            .full
+                            .as_deref()
+                            .and_then(|f| f.stem.as_deref())
+                            .is_some_and(|st| matches!(st, "stem-none" | "none"))
+                    });
+                    if (is_slash_chord && !cur_slash_use_stems) || has_no_stem {
+                        out.push_str("            <noStem>1</noStem>\n");
+                    }
                     if item.members.iter().all(|s| s.note.cue) {
                         out.push_str("            <small>1</small>\n");
                     }
-                    if let Some(shift) = item
+                    let xstaff_shift = item
                         .members
                         .iter()
-                        .find_map(|s| s.note.xstaff)
-                        .filter(|&d| d != 0)
-                    {
+                        .find_map(|s| {
+                            s.note
+                                .full
+                                .as_deref()
+                                .and_then(|f| f.xstaff_abs)
+                                .map(|abs| abs as i32 - local_staff_num)
+                                .or_else(|| s.note.xstaff.map(|d| d as i32))
+                        })
+                        .filter(|&d| d != 0);
+                    if let Some(shift) = xstaff_shift {
                         let _ = writeln!(out, "            <staffMove>{shift}</staffMove>");
                     }
                     if item.grace {
@@ -7626,48 +8651,60 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         write_escaped_xml(&mut out, ly);
                         out.push_str("</text>\n              </Lyrics>\n");
                     }
-                    if let Some(&(dm, df)) = slur_prev.get(&(m, *voice_id, ii)) {
-                        out.push_str("            <Spanner type=\"Slur\">\n");
-                        out.push_str("              <prev>\n");
-                        write_mscx_location_xml(
-                            &mut out,
-                            "                ",
-                            dm,
-                            df,
-                            score.divisions,
-                        );
-                        out.push_str("                </prev>\n");
-                        out.push_str("              </Spanner>\n");
+                    if let Some(prevs) = slur_prev.get(&(m, *voice_id, ii)) {
+                        for &(dm, df) in prevs {
+                            out.push_str("            <Spanner type=\"Slur\">\n");
+                            out.push_str("              <prev>\n");
+                            write_mscx_location_xml(
+                                &mut out,
+                                "                ",
+                                dm,
+                                df,
+                                score.divisions,
+                            );
+                            out.push_str("                </prev>\n");
+                            out.push_str("              </Spanner>\n");
+                        }
                     }
-                    if let Some(&(dm, df)) = slur_next.get(&(m, *voice_id, ii)) {
-                        out.push_str("            <Spanner type=\"Slur\">\n");
-                        out.push_str("              <Slur>\n");
-                        out.push_str("                </Slur>\n");
-                        out.push_str("              <next>\n");
-                        write_mscx_location_xml(
-                            &mut out,
-                            "                ",
-                            dm,
-                            df,
-                            score.divisions,
-                        );
-                        out.push_str("                </next>\n");
-                        out.push_str("              </Spanner>\n");
+                    if let Some(nexts) = slur_next.get(&(m, *voice_id, ii)) {
+                        for &(dm, df) in nexts {
+                            out.push_str("            <Spanner type=\"Slur\">\n");
+                            out.push_str("              <Slur>\n");
+                            out.push_str("                </Slur>\n");
+                            out.push_str("              <next>\n");
+                            write_mscx_location_xml(
+                                &mut out,
+                                "                ",
+                                dm,
+                                df,
+                                score.divisions,
+                            );
+                            out.push_str("                </next>\n");
+                            out.push_str("              </Spanner>\n");
+                        }
                     }
                     let mut emitted_arts = 0u32;
                     let mut emitted_tremolo = false;
                     let mut emitted_arpeggio = false;
                     for s in &item.members {
                         for a in &s.note.articulations {
-                            if !emitted_tremolo && a.contains("tremolo") {
-                                emitted_tremolo = true;
-                                out.push_str("            <Tremolo>\n              <subtype>r16</subtype>\n              </Tremolo>\n");
-                                continue;
+                            if !emitted_tremolo {
+                                if let Some(tsub) = mscx_tremolo_subtype(a) {
+                                    emitted_tremolo = true;
+                                    out.push_str("            <Tremolo>\n");
+                                    let _ = writeln!(out, "              <subtype>{tsub}</subtype>");
+                                    out.push_str("              </Tremolo>\n");
+                                    continue;
+                                }
                             }
-                            if !emitted_arpeggio && (a.contains("arpeggiate") || a.starts_with("arp-")) {
-                                emitted_arpeggio = true;
-                                out.push_str("            <Arpeggio>\n              <subtype>0</subtype>\n              </Arpeggio>\n");
-                                continue;
+                            if !emitted_arpeggio {
+                                if let Some(asub) = mscx_arpeggio_subtype(a) {
+                                    emitted_arpeggio = true;
+                                    out.push_str("            <Arpeggio>\n");
+                                    let _ = writeln!(out, "              <subtype>{asub}</subtype>");
+                                    out.push_str("              </Arpeggio>\n");
+                                    continue;
+                                }
                             }
                             let (bit, sub) = match a.as_str() {
                                 "stacc" => (1u32 << 0, "articStaccatoAbove"),
@@ -7722,6 +8759,12 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             out.push_str("                </Spanner>\n");
                         }
                         let tpc_written = tpc(s.note.step, s.note.alter);
+                        write_mscx_note_accidental_xml(
+                            &mut out,
+                            s,
+                            &mut acc_state,
+                            is_percussion_clef(cur_clef_sign),
+                        );
                         if let Some((dia, chr)) = part_transpose {
                             let concert_midi = (s.note.midi + chr).clamp(0, 127);
                             let tpc_concert =
@@ -7732,6 +8775,32 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         } else {
                             let _ = writeln!(out, "              <pitch>{}</pitch>", s.note.midi);
                             let _ = writeln!(out, "              <tpc>{tpc_written}</tpc>");
+                        }
+                        if let Some(f) = s.note.full.as_deref() {
+                            if let Some(nh_raw) = f.notehead.as_deref() {
+                                if let Some(head_grp) = mscx_notehead_group(nh_raw) {
+                                    if head_grp == "__none__" {
+                                        out.push_str("              <visible>0</visible>\n");
+                                    } else {
+                                        out.push_str("              <head>");
+                                        write_escaped_xml(&mut out, head_grp);
+                                        out.push_str("</head>\n");
+                                    }
+                                }
+                            }
+                            if f.notehead_paren {
+                                out.push_str("              <ghost>1</ghost>\n");
+                            }
+                            if let Some(ts) = f.tab_string {
+                                let _ = writeln!(
+                                    out,
+                                    "              <string>{}</string>",
+                                    ts.saturating_sub(1)
+                                );
+                            }
+                            if let Some(fr) = f.tab_fret {
+                                let _ = writeln!(out, "              <fret>{fr}</fret>");
+                            }
                         }
                         if s.note.cue {
                             out.push_str("              <small>1</small>\n");
@@ -7817,35 +8886,10 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         write_mscx_extra_event(&mut out, ek, ev);
                         exi += 1;
                     }
-                    if let Some(stops) = hp_stop_end.get(&m) {
-                        for &(dm, df) in stops {
-                            out.push_str("          <Spanner type=\"HairPin\">\n");
-                            out.push_str("            <prev>\n");
-                            write_mscx_location_xml(
-                                &mut out,
-                                "              ",
-                                dm,
-                                df,
-                                score.divisions,
-                            );
-                            out.push_str("              </prev>\n");
-                            out.push_str("            </Spanner>\n");
-                        }
-                    }
-                    if let Some(stops) = ott_stop_end.get(&m) {
-                        for &(dm, df) in stops {
-                            out.push_str("          <Spanner type=\"Ottava\">\n");
-                            out.push_str("            <prev>\n");
-                            write_mscx_location_xml(
-                                &mut out,
-                                "              ",
-                                dm,
-                                df,
-                                score.divisions,
-                            );
-                            out.push_str("              </prev>\n");
-                            out.push_str("            </Spanner>\n");
-                        }
+                    while spi < m_spanners.len() {
+                        let (_, _, ref sk, dm, df) = m_spanners[spi];
+                        write_mscx_spanner_event(&mut out, sk, dm, df, score.divisions);
+                        spi += 1;
                     }
                     if let Some(stops) = volta_stop_end.get(&m) {
                         for &(dm, df) in stops {
@@ -7862,7 +8906,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             out.push_str("            </Spanner>\n");
                         }
                     }
-                    match attrs.and_then(|a| a.barline_right.as_deref()) {
+                    match barline_right {
                         Some("light-heavy") => {
                             out.push_str("          <BarLine>\n");
                             out.push_str("            <subtype>end</subtype>\n");
@@ -7873,15 +8917,39 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             out.push_str("            <subtype>double</subtype>\n");
                             out.push_str("            </BarLine>\n");
                         }
+                        Some("dashed") => {
+                            out.push_str("          <BarLine>\n");
+                            out.push_str("            <subtype>dashed</subtype>\n");
+                            out.push_str("            </BarLine>\n");
+                        }
+                        Some("dotted") => {
+                            out.push_str("          <BarLine>\n");
+                            out.push_str("            <subtype>dotted</subtype>\n");
+                            out.push_str("            </BarLine>\n");
+                        }
+                        Some("heavy") => {
+                            out.push_str("          <BarLine>\n");
+                            out.push_str("            <subtype>heavy</subtype>\n");
+                            out.push_str("            </BarLine>\n");
+                        }
                         _ => {}
                     }
                 }
                 out.push_str("          </voice>\n");
             }
             if i == 0 {
-                let next_attr = measure_attr(score, (m + 2) as u32);
-                let next_new_page = next_attr.is_some_and(|a| a.new_page);
-                let next_new_sys = next_attr.is_some_and(|a| a.new_system);
+                let nm1 = (m + 2) as u32;
+                let next_attr = measure_attr(score, nm1);
+                let next_new_page = next_attr.is_some_and(|a| a.new_page)
+                    || score
+                        .parts
+                        .iter()
+                        .any(|sp| part_measure_attr(sp, nm1).is_some_and(|a| a.new_page));
+                let next_new_sys = next_attr.is_some_and(|a| a.new_system)
+                    || score
+                        .parts
+                        .iter()
+                        .any(|sp| part_measure_attr(sp, nm1).is_some_and(|a| a.new_system));
                 if next_new_page {
                     out.push_str("        <LayoutBreak>\n          <subtype>page</subtype>\n          </LayoutBreak>\n");
                 } else if next_new_sys {
@@ -10668,5 +11736,303 @@ mod tests {
         let mscx = to_mscx(&sc, &mut LossTable::default());
         assert!(mscx.contains("<name>-7</name>"), "mscx missing -7:\n{mscx}");
         assert!(mscx.contains("<name>-7b5</name>"), "mscx missing -7b5:\n{mscx}");
+    }
+
+    #[test]
+    fn to_mscx_rhythm_slashes_noteheads_ghost_and_measure_repeat() {
+        let mut slash_note = NoteInput::note("B4", 0.0, 1.0);
+        slash_note.full = Some(Box::new(FullNoteExt {
+            notehead: Some("slash".to_string()),
+            ..Default::default()
+        }));
+        let mut paren_x = NoteInput::note("C5", 1.0, 1.0);
+        paren_x.full = Some(Box::new(FullNoteExt {
+            notehead: Some("x".to_string()),
+            notehead_paren: true,
+            ..Default::default()
+        }));
+        let mut dia_note = NoteInput::note("D5", 2.0, 1.0);
+        dia_note.full = Some(Box::new(FullNoteExt {
+            notehead: Some("diamond".to_string()),
+            stem: Some("stem-none".to_string()),
+            ..Default::default()
+        }));
+        let mut tri_note = NoteInput::note("E5", 3.0, 1.0);
+        tri_note.full = Some(Box::new(FullNoteExt {
+            notehead: Some("triangle".to_string()),
+            ..Default::default()
+        }));
+        // Bar 2: mrep-1 measure repeat (empty or bar rest).
+        let input = ScoreInput {
+            title: Some("Untitled".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            parts: vec![PartInput {
+                name: "Rhythm".to_string(),
+                notes: vec![
+                    slash_note,
+                    paren_x,
+                    dia_note,
+                    tri_note,
+                    NoteInput::rest(4.0, 4.0),
+                ],
+                ..Default::default()
+            }],
+            measure_attrs: vec![MeasureAttr {
+                measure: 2,
+                full: Some(Box::new(FullMeasureExt {
+                    measure_repeat: Some(1),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (score, mut losses) = parse_score(&input).expect("parse slash+mrep score");
+        let mscx = to_mscx(&score, &mut losses);
+
+        assert!(mscx.contains("<head>slash</head>"), "missing <head>slash</head>:\n{mscx}");
+        assert!(mscx.contains("<head>cross</head>"), "missing <head>cross</head>:\n{mscx}");
+        assert!(mscx.contains("<head>diamond</head>"), "missing <head>diamond</head>:\n{mscx}");
+        assert!(mscx.contains("<head>triangle-up</head>"), "missing <head>triangle-up</head>:\n{mscx}");
+        assert!(mscx.contains("<ghost>1</ghost>"), "missing <ghost>1</ghost>:\n{mscx}");
+        assert_eq!(mscx.matches("<noStem>1</noStem>").count(), 2, "expected 2 <noStem>1</noStem>:\n{mscx}");
+        assert!(
+            mscx.contains("<MeasureRepeat>\n            <subtype>1</subtype>"),
+            "missing <MeasureRepeat><subtype>1</subtype>:\n{mscx}"
+        );
+        // Untitled must not emit a visible <VBox> title.
+        assert!(!mscx.contains("<VBox>"), "Untitled should suppress visible <VBox>:\n{mscx}");
+        assert!(check_mscx_structure(&mscx).is_ok());
+
+        // With slash_use_stems = true, nh-slash keeps its stem.
+        let mut stemmed_slash = NoteInput::note("B4", 0.0, 4.0);
+        stemmed_slash.full = Some(Box::new(FullNoteExt {
+            notehead: Some("slash".to_string()),
+            ..Default::default()
+        }));
+        let stemmed_in = ScoreInput {
+            title: Some("Stemmed Slash".to_string()),
+            divisions: 480,
+            parts: vec![PartInput {
+                name: "Guitar".to_string(),
+                notes: vec![stemmed_slash],
+                ..Default::default()
+            }],
+            measure_attrs: vec![MeasureAttr {
+                measure: 1,
+                full: Some(Box::new(FullMeasureExt {
+                    slash_style: Some(true),
+                    slash_use_stems: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_st, mut l_st) = parse_score(&stemmed_in).unwrap();
+        let mscx_st = to_mscx(&sc_st, &mut l_st);
+        assert!(mscx_st.contains("<head>slash</head>"));
+        assert!(!mscx_st.contains("<noStem>1</noStem>"), "slash_use_stems must keep stem:\n{mscx_st}");
+    }
+
+    #[test]
+    fn to_mscx_dedups_dynamics_no_bogus_stafftext_and_spanners_markers_jumps_volta_tempo_reh() {
+        let mut ma1 = MeasureAttr {
+            measure: 1,
+            volta: Some("1".to_string()),
+            timed_events: vec![
+                TimedEvent { onset_beats: 0.0, kind: "dynamic".to_string(), value: "mf".to_string() },
+                TimedEvent { onset_beats: 0.0, kind: "hairpin".to_string(), value: "cresc-niente".to_string() },
+                TimedEvent { onset_beats: 0.0, kind: "ottava".to_string(), value: "8va".to_string() },
+                TimedEvent { onset_beats: 0.0, kind: "pedal".to_string(), value: "start".to_string() },
+                TimedEvent { onset_beats: 0.0, kind: "tempo".to_string(), value: "quarter=120".to_string() },
+                TimedEvent { onset_beats: 0.0, kind: "reh".to_string(), value: "box:A".to_string() },
+            ],
+            full: Some(Box::new(FullMeasureExt {
+                navigation: vec!["Segno".to_string()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        ma1.push_dynamic("mf");
+        ma1.push_hairpin("cresc-niente");
+
+        let ma2 = MeasureAttr {
+            measure: 2,
+            barline_right: Some("repeat-right".to_string()),
+            timed_events: vec![
+                TimedEvent { onset_beats: 2.0, kind: "hairpin".to_string(), value: "stop".to_string() },
+                TimedEvent { onset_beats: 4.0, kind: "ottava".to_string(), value: "stop".to_string() },
+                TimedEvent { onset_beats: 4.0, kind: "pedal".to_string(), value: "stop".to_string() },
+            ],
+            full: Some(Box::new(FullMeasureExt {
+                volta_stop: Some("stop".to_string()),
+                navigation: vec!["Fine".to_string(), "nav-ds-al-fine".to_string()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let input = ScoreInput {
+            title: Some("Spanner Parity".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            parts: vec![
+                PartInput {
+                    name: "Piano RH".to_string(),
+                    clef_sign: Some('G'),
+                    clef_line: Some(2),
+                    notes: vec![NoteInput::note("C5", 0.0, 4.0), NoteInput::note("D5", 4.0, 4.0)],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        group_symbol: Some("brace".to_string()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Piano LH".to_string(),
+                    clef_sign: Some('F'),
+                    clef_line: Some(4),
+                    notes: vec![NoteInput::note("C3", 0.0, 4.0), NoteInput::note("G2", 4.0, 4.0)],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            measure_attrs: vec![ma1, ma2],
+            ..Default::default()
+        };
+        let (score, mut losses) = parse_score(&input).expect("parse parity score");
+        let mscx = to_mscx(&score, &mut losses);
+
+        // No duplicate <Dynamic> on Staff 1 (only 1 per staff -> 2 total across 2 staves, not 4!).
+        assert_eq!(mscx.matches("<subtype>mf</subtype>").count(), 2, "duplicate <Dynamic> detected:\n{mscx}");
+        // No bogus <StaffText> leaking cresc / 8va / start / stop!
+        assert!(!mscx.contains("<StaffText>"), "bogus <StaffText> leaked:\n{mscx}");
+        // HairPin, Ottava, Pedal spanners present
+        assert!(mscx.contains("<Spanner type=\"HairPin\">"), "missing HairPin:\n{mscx}");
+        assert!(mscx.contains("<niente>1</niente>"), "missing niente:\n{mscx}");
+        assert!(mscx.contains("<Spanner type=\"Ottava\">"), "missing Ottava:\n{mscx}");
+        assert!(mscx.contains("<Spanner type=\"Pedal\">"), "missing Pedal:\n{mscx}");
+        // Multi-bar Volta: m1..=m2 (2 measures, ending on repeat-right -> endHookType=1, dm=1, df=mlen since last bar), only on i == 0!
+        assert_eq!(mscx.matches("<Volta>").count(), 1, "Volta must emit only on i==0:\n{mscx}");
+        assert!(mscx.contains("<endHookType>1</endHookType>"), "missing closed volta endHookType=1:\n{mscx}");
+        // Markers & Jumps only on i == 0
+        assert_eq!(mscx.matches("<Marker>").count(), 2, "expected Segno + Fine markers on i==0 only:\n{mscx}");
+        assert!(mscx.contains("<subtype>segno</subtype>"));
+        assert!(mscx.contains("<subtype>fine</subtype>"));
+        assert_eq!(mscx.matches("<Jump>").count(), 1, "expected 1 Jump on i==0 only:\n{mscx}");
+        assert!(mscx.contains("<subtype>dsAlFine</subtype>"));
+        // Tempo BPS (120 BPM = 2 BPS) + metNoteQuarterUp
+        assert!(mscx.contains("<tempo>2</tempo>"), "missing <tempo>2</tempo>:\n{mscx}");
+        assert!(mscx.contains("<sym>metNoteQuarterUp</sym>"), "missing metNoteQuarterUp:\n{mscx}");
+        // RehearsalMark box:A -> frameType 1, stripped text A
+        assert!(mscx.contains("<frameType>1</frameType>"), "missing <frameType>1</frameType>:\n{mscx}");
+        assert!(mscx.contains("<text>A</text>"), "missing stripped rehearsal text A:\n{mscx}");
+        assert!(!mscx.contains("box:A"), "box: prefix was not stripped:\n{mscx}");
+        // Grouped multi-staff <Part> with <Bracket> and <barLineSpan>, passing check_mscx_structure!
+        assert_eq!(mscx.matches("<Part id=").count(), 1, "expected 1 grouped <Part>:\n{mscx}");
+        assert!(mscx.contains("<Bracket type=\"1\" span=\"2\" col=\"0\"/>"), "missing <Bracket>:\n{mscx}");
+        assert!(mscx.contains("<barLineSpan>1</barLineSpan>"), "missing <barLineSpan>:\n{mscx}");
+        let (p_staves, top_staves) = check_mscx_structure(&mscx).expect("check_mscx_structure");
+        assert_eq!((p_staves, top_staves), (2, 2));
+    }
+
+    #[test]
+    fn mscx_type_frac_long_maxima_and_midpiece_split_bar_numbering() {
+        assert_eq!(mscx_type_frac("long", 0), MscxFrac::new(4, 1));
+        assert_eq!(mscx_type_frac("maxima", 0), MscxFrac::new(8, 1));
+        assert_eq!(mscx_type_frac("quarter", 3), MscxFrac::new(15, 32));
+
+        // Mid-piece split bar (m > 0 && is_pickup) must emit number="1a" implicit="yes", never number="0".
+        let input = ScoreInput {
+            title: Some("Midpiece Split".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            notes: vec![
+                NoteInput::note("C4", 0.0, 4.0),
+                NoteInput::note("D4", 4.0, 2.0),
+                NoteInput::note("E4", 6.0, 2.0),
+            ],
+            measure_attrs: vec![
+                MeasureAttr {
+                    measure: 2,
+                    full: Some(Box::new(FullMeasureExt {
+                        pickup: true,
+                        pickup_beats: Some(2.0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                MeasureAttr {
+                    measure: 3,
+                    full: Some(Box::new(FullMeasureExt {
+                        pickup: true,
+                        pickup_beats: Some(2.0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (score, mut losses) = parse_score(&input).expect("parse split bar score");
+        let xml = to_musicxml(&score, &mut losses);
+        assert!(xml.contains("<measure number=\"1\">"), "missing m1:\n{xml}");
+        assert!(
+            xml.contains("<measure number=\"1a\" implicit=\"yes\">"),
+            "mid-piece split bar must use number=\"1a\" implicit=\"yes\":\n{xml}"
+        );
+        assert!(
+            !xml.contains("<measure number=\"0\""),
+            "mid-piece split bar must NOT emit number=\"0\":\n{xml}"
+        );
+    }
+
+    #[test]
+    fn musicxml_p0_tied_barline_natural_ties_chord_kinds_and_shorthand_tempo() {
+        // 1. Tied-across-barline accidental records in MeasureAccState so following untied natural emits <accidental>natural</accidental>.
+        let mut fsharp_1 = NoteInput::note("F#4", 2.0, 2.0);
+        fsharp_1.tie_start = true;
+        let mut fsharp_2 = NoteInput::note("F#4", 4.0, 2.0);
+        fsharp_2.tie_stop = true;
+        let fnat_2 = NoteInput::note("F4", 6.0, 2.0);
+        let input = ScoreInput {
+            title: Some("Tied Barline Nat".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            notes: vec![NoteInput::note("C4", 0.0, 2.0), fsharp_1, fsharp_2, fnat_2],
+            ..Default::default()
+        };
+        let (sc, mut losses) = parse_score(&input).unwrap();
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(
+            xml.contains("<accidental>natural</accidental>"),
+            "untied natural after tied-across-barline F#4 must emit <accidental>natural</accidental>:\n{xml}"
+        );
+
+        // 2. Chord kind enum edge cases: Maj, ^, sus4/sus2 before 7/9/13/maj7, o/º, 7+.
+        assert_eq!(chord_suffix_to_kind_enum("Maj7"), "major-seventh");
+        assert_eq!(chord_suffix_to_kind_enum("Maj"), "major");
+        assert_eq!(chord_suffix_to_kind_enum("^7"), "major-seventh");
+        assert_eq!(chord_suffix_to_kind_enum("^9"), "major-ninth");
+        assert_eq!(chord_suffix_to_kind_enum("13sus4"), "suspended-fourth");
+        assert_eq!(chord_suffix_to_kind_enum("maj7sus4"), "suspended-fourth");
+        assert_eq!(chord_suffix_to_kind_enum("7sus2"), "suspended-second");
+        assert_eq!(chord_suffix_to_kind_enum("o7(b9)"), "diminished-seventh");
+        assert_eq!(chord_suffix_to_kind_enum("º7"), "diminished-seventh");
+        assert_eq!(chord_suffix_to_kind_enum("º"), "diminished");
+        assert_eq!(chord_suffix_to_kind_enum("7+"), "augmented-seventh");
+
+        // 3. Shorthand tempos: q=120 and Allegro (120).
+        assert_eq!(parse_metronome_tempo("q=120"), Some(("quarter", 0, "120", 120.0, None)));
+        assert_eq!(
+            parse_metronome_tempo("Allegro (120)"),
+            Some(("quarter", 0, "120", 120.0, Some("Allegro")))
+        );
     }
 }

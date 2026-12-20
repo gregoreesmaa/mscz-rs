@@ -1447,6 +1447,9 @@ fn bar_overflow_note_never_spills_across_explicit_bar_token() {
     let bekern = "<schema:full> clef-G-2 time-4-4 \
         voice-1 quarter C 4 quarter D 4 eighth E 4 half A 4 bar \
         voice-1 quarter B 4 quarter C 5 half D 5 bar";
+    // In default lenient (`preserve_errata = false`) mode, an ordinary OMR duration overfill
+    // wraps cleanly onto a non-colliding voice within the nominal 4.0-beat window (never
+    // misclassifying the bar as a pickup or promoting `actual_beats = 4.5`).
     let (dec, _) = mscz::decode::decode_bekern_unmerged_lenient(bekern).unwrap();
     let (score, _) = mscz::parse_score(&dec).unwrap();
     let wins = score.measure_windows();
@@ -1454,8 +1457,8 @@ fn bar_overflow_note_never_spills_across_explicit_bar_token() {
     let m1_beats = (wins[0].1 - wins[0].0) as f64 / score.divisions as f64;
     let m2_beats = (wins[1].1 - wins[1].0) as f64 / score.divisions as f64;
     assert!(
-        (m1_beats - 4.5).abs() < 1e-6,
-        "overfull bar must isolate actual_beats=4.5, got {m1_beats}"
+        (m1_beats - 4.0).abs() < 1e-6,
+        "lenient overfull bar must keep nominal 4.0-beat window via voice-wrap, got {m1_beats}"
     );
     assert!(
         (m2_beats - 4.0).abs() < 1e-6,
@@ -1464,9 +1467,9 @@ fn bar_overflow_note_never_spills_across_explicit_bar_token() {
 
     let mut losses = mscz::LossTable::default();
     let xml = mscz::to_musicxml(&score, &mut losses);
+    assert!(!xml.contains("printed_meter_mismatch"));
     let measures: Vec<&str> = xml.split("<measure ").skip(1).collect();
     assert_eq!(measures.len(), 2);
-    // Measure 1 must keep `half A4` intact without chopping/tying it across the barline.
     assert!(
         !measures[0].contains("<tie "),
         "half A4 must NOT be chopped/tied across explicit bar token:\n{}",
@@ -1477,7 +1480,6 @@ fn bar_overflow_note_never_spills_across_explicit_bar_token() {
         "measure 1 must preserve intact half A4:\n{}",
         measures[0]
     );
-    // Measure 2 must start cleanly at beat 0 with B4 (zero spilled A4!).
     assert!(
         !measures[1].contains("<step>A</step>"),
         "measure 2 must NOT receive spilled A4 from measure 1:\n{}",
@@ -1494,6 +1496,17 @@ fn bar_overflow_note_never_spills_across_explicit_bar_token() {
         !mscz::has_errors(&mscz::validate_musicxml(&xml)),
         "validation errors: {:?}",
         mscz::validate_musicxml(&xml)
+    );
+
+    // With opt-in `preserve_errata = true`, literal 4.5-beat overfill is isolated as `actual_beats = 4.5`.
+    let (dec_err, _) = mscz::decode::decode_bekern_with_errata(bekern, false, true, true).unwrap();
+    let (score_err, _) = mscz::parse_score(&dec_err).unwrap();
+    let wins_err = score_err.measure_windows();
+    assert_eq!(wins_err.len(), 2);
+    let m1_err_beats = (wins_err[0].1 - wins_err[0].0) as f64 / score_err.divisions as f64;
+    assert!(
+        (m1_err_beats - 4.5).abs() < 1e-6,
+        "preserve_errata=true overfull bar must isolate actual_beats=4.5, got {m1_err_beats}"
     );
 }
 

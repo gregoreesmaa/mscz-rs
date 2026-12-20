@@ -46,6 +46,7 @@ fn is_tab_tuning_token(t: &str) -> bool {
             | "tuning-lute-ren"
             | "tuning-bass-4"
             | "tuning-bass-5"
+            | "tuning-banjo-5"
             | "tuning-dropd"
             | "tuning-ukulele"
     )
@@ -377,7 +378,7 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                 .strip_prefix("slur-")
                 .and_then(|r| r.strip_suffix("-open"))
                 .and_then(|r| r.parse::<u8>().ok())
-                .filter(|&n| (1..=4).contains(&n))
+                .filter(|&n| (1..=6).contains(&n))
             {
                 mods.slur_start = true;
                 mods.full_mut().slur_starts.push(n);
@@ -391,7 +392,7 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                 .strip_prefix("slur-")
                 .and_then(|r| r.strip_suffix("-close"))
                 .and_then(|r| r.parse::<u8>().ok())
-                .filter(|&n| (1..=4).contains(&n))
+                .filter(|&n| (1..=6).contains(&n))
             {
                 mods.slur_stop = true;
                 mods.full_mut().slur_stops.push(n);
@@ -905,6 +906,8 @@ const DROP_D_GUITAR_TAB_TUNING_MIDI: [i32; 6] = [64, 59, 55, 50, 45, 38];
 const BASS4_TAB_TUNING_MIDI: [i32; 4] = [43, 38, 33, 28];
 /// 5-string bass tuning open-string MIDI pitches (`G2, D2, A1, E1, B0`).
 const BASS5_TAB_TUNING_MIDI: [i32; 5] = [43, 38, 33, 28, 23];
+/// 5-string open-G banjo tuning open-string MIDI pitches (`D4, B3, G3, D3, G4`).
+const BANJO5_TAB_TUNING_MIDI: [i32; 5] = [62, 59, 55, 50, 67];
 /// Standard ukulele (GCEA) tuning open-string MIDI pitches (`A4, E4, C4, G4`).
 const UKULELE_TAB_TUNING_MIDI: [i32; 4] = [69, 64, 60, 67];
 const MAX_TAB_FRET: u32 = 24;
@@ -962,14 +965,20 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
         }
         let explicit_tuning = part.full.as_deref().and_then(|f| f.staff_tuning.as_deref());
         let staff_lines = part.full.as_deref().and_then(|f| f.staff_lines);
-        // Leave untuned 4-string bass TAB untouched (do not overwrite with 6-string guitar tuning).
-        let is_4string_bass = explicit_tuning.is_none()
+        let is_4string_untuned = explicit_tuning.is_none()
             && (part.clef_line == Some(4) || staff_lines == Some(4));
-        if is_4string_bass {
-            continue;
-        }
+        let is_5string_untuned = explicit_tuning.is_none() && !is_4string_untuned && staff_lines == Some(5);
+        let mut matched_alt_4str: Option<&[i32; 4]> = None;
+        let mut matched_alt_5str: Option<&[i32; 5]> = None;
         let mut matched_alt_6str: Option<&[i32; 6]> = None;
-        if explicit_tuning.is_none() && staff_lines == Some(6) {
+        if explicit_tuning.is_none() && (is_4string_untuned || is_5string_untuned || staff_lines == Some(6)) {
+            let max_str = if is_4string_untuned {
+                4u32
+            } else if is_5string_untuned {
+                5u32
+            } else {
+                6u32
+            };
             let mut pitched_tab: Vec<(usize, u32, i32)> = Vec::new();
             for note in &part.notes {
                 if note.rest {
@@ -984,7 +993,7 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
                 let (Some(string_num), Some(fret)) = (full.tab_string, full.tab_fret) else {
                     continue;
                 };
-                if !(1..=6).contains(&string_num) || fret > MAX_TAB_FRET {
+                if !(1..=max_str).contains(&string_num) || fret > MAX_TAB_FRET {
                     continue;
                 }
                 if let Some(written_midi) = note
@@ -998,37 +1007,74 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
             }
             let total = pitched_tab.len();
             if total >= 3 {
-                let std_matches = pitched_tab
-                    .iter()
-                    .filter(|&&(s_idx, fret, wm)| {
-                        STANDARD_GUITAR_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm
-                    })
-                    .count();
-                let mut best_alt: Option<(usize, &[i32; 6])> = None;
-                for &alt in &ALT_6STR_TAB_TUNINGS {
-                    let alt_matches = pitched_tab
+                if is_4string_untuned {
+                    let bass4_matches = pitched_tab
                         .iter()
-                        .filter(|&&(s_idx, fret, wm)| alt[s_idx] + fret as i32 == wm)
+                        .filter(|&&(s_idx, fret, wm)| BASS4_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm)
                         .count();
-                    if alt_matches * 5 >= total * 4
-                        && alt_matches > std_matches
-                        && best_alt.is_none_or(|(best_n, _)| alt_matches > best_n)
-                    {
-                        best_alt = Some((alt_matches, alt));
+                    let uke_matches = pitched_tab
+                        .iter()
+                        .filter(|&&(s_idx, fret, wm)| UKULELE_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm)
+                        .count();
+                    if uke_matches * 5 >= total * 4 && uke_matches > bass4_matches {
+                        matched_alt_4str = Some(&UKULELE_TAB_TUNING_MIDI);
                     }
+                } else if is_5string_untuned {
+                    let bass5_matches = pitched_tab
+                        .iter()
+                        .filter(|&&(s_idx, fret, wm)| BASS5_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm)
+                        .count();
+                    let banjo_matches = pitched_tab
+                        .iter()
+                        .filter(|&&(s_idx, fret, wm)| BANJO5_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm)
+                        .count();
+                    if banjo_matches * 5 >= total * 4 && banjo_matches > bass5_matches {
+                        matched_alt_5str = Some(&BANJO5_TAB_TUNING_MIDI);
+                    }
+                } else {
+                    let std_matches = pitched_tab
+                        .iter()
+                        .filter(|&&(s_idx, fret, wm)| {
+                            STANDARD_GUITAR_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm
+                        })
+                        .count();
+                    let mut best_alt: Option<(usize, &[i32; 6])> = None;
+                    for &alt in &ALT_6STR_TAB_TUNINGS {
+                        let alt_matches = pitched_tab
+                            .iter()
+                            .filter(|&&(s_idx, fret, wm)| alt[s_idx] + fret as i32 == wm)
+                            .count();
+                        if alt_matches * 5 >= total * 4
+                            && alt_matches > std_matches
+                            && best_alt.is_none_or(|(best_n, _)| alt_matches > best_n)
+                        {
+                            best_alt = Some((alt_matches, alt));
+                        }
+                    }
+                    matched_alt_6str = best_alt.map(|(_, alt)| alt);
                 }
-                matched_alt_6str = best_alt.map(|(_, alt)| alt);
             }
         }
         let default_6str_guitar =
-            explicit_tuning.is_none() && staff_lines == Some(6) && matched_alt_6str.is_none();
+            explicit_tuning.is_none() && !is_4string_untuned && !is_5string_untuned && staff_lines == Some(6) && matched_alt_6str.is_none();
+        let default_bass_reconcile = (is_4string_untuned && matched_alt_4str.is_none())
+            || (is_5string_untuned && matched_alt_5str.is_none());
         let tuning_midi: &[i32] = match explicit_tuning {
             Some("tuning-lute-ren") => &RENAISSANCE_LUTE_TAB_TUNING_MIDI,
             Some("tuning-dropd") => &DROP_D_GUITAR_TAB_TUNING_MIDI,
             Some("tuning-bass-4") => &BASS4_TAB_TUNING_MIDI,
             Some("tuning-bass-5") => &BASS5_TAB_TUNING_MIDI,
+            Some("tuning-banjo-5") => &BANJO5_TAB_TUNING_MIDI,
             Some("tuning-ukulele") => &UKULELE_TAB_TUNING_MIDI,
             Some("tuning-guitar-std") => &STANDARD_GUITAR_TAB_TUNING_MIDI,
+            None if is_4string_untuned => match matched_alt_4str {
+                Some(alt) => alt,
+                None => &BASS4_TAB_TUNING_MIDI,
+            },
+            None if is_5string_untuned => match matched_alt_5str {
+                Some(alt) => alt,
+                None => &BASS5_TAB_TUNING_MIDI,
+            },
             None => match matched_alt_6str {
                 Some(alt) => alt,
                 None => &STANDARD_GUITAR_TAB_TUNING_MIDI,
@@ -1040,7 +1086,11 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
             if note.rest {
                 continue;
             }
-            if explicit_tuning.is_none() && !default_6str_guitar && note.pitch.is_some() {
+            if explicit_tuning.is_none()
+                && !default_6str_guitar
+                && !default_bass_reconcile
+                && note.pitch.is_some()
+            {
                 continue;
             }
             let Some(full) = note.full.as_deref() else {
@@ -1237,10 +1287,14 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
 }
 
 /// True when `t` is a closing barline token (`bar`, `bar-double`,
-/// `bar-light-heavy`, `bar-repeat-right`, etc.), excluding `bar-rest` and
-/// opening `bar-repeat-left`.
+/// `bar-light-heavy`, `bar-repeat-right`, etc.), excluding `bar-rest`,
+/// `bar-rest-hidden`, and opening `bar-repeat-left`.
 fn is_barline_token(t: &str) -> bool {
-    t == "bar" || (t.starts_with("bar-") && t != "bar-rest" && t != "bar-repeat-left")
+    t == "bar"
+        || (t.starts_with("bar-")
+            && t != "bar-rest"
+            && t != "bar-rest-hidden"
+            && t != "bar-repeat-left")
 }
 
 /// True when a Layer-3 span starting at `start` has a matching `</text_span>`
@@ -1289,7 +1343,8 @@ fn span_has_closer_before_boundary(toks: &[&str], start: usize) -> bool {
 fn barline_right_of(t: &str) -> Option<&'static str> {
     match t {
         "bar-light-heavy" => Some("light-heavy"),
-        "bar-repeat-right" | "bar-repeat-both" => Some("repeat-right"),
+        "bar-repeat-right" => Some("repeat-right"),
+        "bar-repeat-both" => Some("repeat-both"),
         "bar-double" => Some("double"),
         "bar-dashed" => Some("dashed"),
         "bar-dotted" => Some("dotted"),
@@ -2120,7 +2175,10 @@ fn detect_isolated_overflow_modal_staves(
     measure_staff_counts: &[usize],
     populated: &[bool],
     leading_clefs_len: usize,
+    max_header_staves: usize,
     raw_max_staves: usize,
+    overflow_pitched_notes: usize,
+    overflow_has_mrep_or_name: bool,
 ) -> Option<usize> {
     let pop_counts: Vec<usize> = measure_staff_counts
         .iter()
@@ -2129,16 +2187,21 @@ fn detect_isolated_overflow_modal_staves(
         .collect();
     let n_pop = pop_counts.len();
     if n_pop < 4 {
-        // Fast path 3: short stream (1–3 bars) with a single extreme runaway
-        // `<staff>` spike above declared header clefs (e.g., 1 header clef and
-        // 1 bar with 25 undeclared `<staff>` blocks -> fold back to header).
+        // Fast path 3: short stream (1–3 bars) with a runaway `<staff>` spike
+        // above declared header clefs (including 1-bar `<staff> bar-rest` loops
+        // where overflow staves have zero pitched notes, or extreme spikes).
         if leading_clefs_len >= 1
-            && raw_max_staves >= 8
-            && raw_max_staves > leading_clefs_len.saturating_mul(3)
+            && max_header_staves <= leading_clefs_len
+            && raw_max_staves > leading_clefs_len
         {
-            let over_bars = pop_counts.iter().filter(|&&c| c > leading_clefs_len).count();
-            if over_bars == 1 {
+            if overflow_pitched_notes == 0 && !overflow_has_mrep_or_name {
                 return Some(leading_clefs_len);
+            }
+            if raw_max_staves >= 8 && raw_max_staves >= leading_clefs_len.saturating_mul(2) {
+                let over_bars = pop_counts.iter().filter(|&&c| c > leading_clefs_len).count();
+                if over_bars == 1 {
+                    return Some(leading_clefs_len);
+                }
             }
         }
         return None;
@@ -2154,6 +2217,7 @@ fn detect_isolated_overflow_modal_staves(
     if modal_m >= 2
         && modal_freq * 100 >= n_pop * 65
         && leading_clefs_len <= modal_m
+        && max_header_staves <= modal_m
         && raw_max_staves == modal_m + 1
     {
         let mut has_overflow = false;
@@ -2182,7 +2246,10 @@ fn detect_isolated_overflow_modal_staves(
     // (e.g., 7 header clefs with [7, 7, 7, 7, 11, 6, 6], or 1 header clef with
     // [1, 1, 1, 25, 1], where an isolated bar overflows past `leading_clefs_len`
     // while >= 65% of bars stay within header).
-    if leading_clefs_len >= 1 && raw_max_staves > leading_clefs_len {
+    if leading_clefs_len >= 1
+        && max_header_staves <= leading_clefs_len
+        && raw_max_staves > leading_clefs_len
+    {
         let within_hdr = pop_counts.iter().filter(|&&c| c <= leading_clefs_len).count();
         if within_hdr * 100 >= n_pop * 65 {
             let mut has_overflow = false;
@@ -2207,20 +2274,8 @@ fn detect_isolated_overflow_modal_staves(
 
 /// Detect contiguous multi-bar runaway `<staff>` overflow above declared
 /// header clefs in lenient mode (e.g., `[7,7,7,7,7,7,7, 24,24,24]` or
-/// `[4,4,4,4,4,4, 12,18,25,25]`, where autoregressive `<staff>` chatter in a
-/// late system inflates the score to 15–25 mostly-empty phantom parts).
-///
-/// Returns `Some(leading_clefs_len)` when:
-/// - `leading_clefs_len >= 2` and no later `<sys>` header declares more staves
-///   (`max_header_staves <= leading_clefs_len`, protecting cutaway scores where
-///   System 1 has fewer staves than System 2),
-/// - `raw_max_staves > leading_clefs_len` and is a runaway spike
-///   (`raw_max_staves >= leading_clefs_len * 2` or `raw_max_staves >= 15`),
-/// - There are `>= 4` populated measures and `>= 40%` stay within
-///   `leading_clefs_len` (or `>= 30%` with `>= 3` bars within header when
-///   extreme runaway `raw_max_staves >= 15 && raw_max_staves >= 3 * leading_clefs_len`),
-/// - Overflow staves (`idx >= leading_clefs_len`) are sparse/phantom: average
-///   pitched notes per `(overflow_staff x populated_measure)` is `<= 2.5`.
+/// `[4,4,4,4,4,4, 12,18,25,25]`, or multi-page 16-staff bars above a 15-staff
+/// header where overflow staves carry zero/sparse pitched notes).
 fn detect_contiguous_runaway_overflow_staves(
     measure_staff_counts: &[usize],
     populated: &[bool],
@@ -2228,11 +2283,18 @@ fn detect_contiguous_runaway_overflow_staves(
     max_header_staves: usize,
     raw_max_staves: usize,
     overflow_pitched_notes: usize,
+    overflow_has_mrep_or_name: bool,
 ) -> Option<usize> {
-    if leading_clefs_len < 2
+    if leading_clefs_len < 1
         || max_header_staves > leading_clefs_len
         || raw_max_staves <= leading_clefs_len
     {
+        return None;
+    }
+    if overflow_pitched_notes == 0 && !overflow_has_mrep_or_name {
+        return Some(leading_clefs_len);
+    }
+    if leading_clefs_len < 2 {
         return None;
     }
     let is_runaway =
@@ -2246,20 +2308,31 @@ fn detect_contiguous_runaway_overflow_staves(
         .filter_map(|(&cnt, &is_pop)| is_pop.then_some(cnt))
         .collect();
     let n_pop = pop_counts.len();
+    let within_hdr = pop_counts.iter().filter(|&&c| c <= leading_clefs_len).count();
+    let n_overflow_staves = raw_max_staves - leading_clefs_len;
+    let overflow_staff_bars = n_overflow_staves.saturating_mul(n_pop);
+    if overflow_staff_bars == 0 {
+        return None;
+    }
+    // Multi-page 15->16+ sparse runaway: even when >60% of bars overflow (e.g.
+    // Page 2+3 have 16-staff bars while Page 1 has 15-staff bars), fold back
+    // when at least one bar stays within header and overflow staves are very
+    // sparse (<= 0.5 pitched notes per overflow staff-bar) with no explicit part name/mrep.
+    if within_hdr >= 1
+        && raw_max_staves >= 15
+        && !overflow_has_mrep_or_name
+        && overflow_pitched_notes.saturating_mul(2) <= overflow_staff_bars
+    {
+        return Some(leading_clefs_len);
+    }
     if n_pop < 4 {
         return None;
     }
-    let within_hdr = pop_counts.iter().filter(|&&c| c <= leading_clefs_len).count();
     let extreme_runaway =
         raw_max_staves >= 15 && raw_max_staves >= leading_clefs_len.saturating_mul(3);
     let enough_within_hdr = within_hdr * 100 >= n_pop * 40
         || (extreme_runaway && within_hdr >= 3 && within_hdr * 100 >= n_pop * 30);
     if !enough_within_hdr {
-        return None;
-    }
-    let n_overflow_staves = raw_max_staves - leading_clefs_len;
-    let overflow_staff_bars = n_overflow_staves.saturating_mul(n_pop);
-    if overflow_staff_bars == 0 {
         return None;
     }
     // Average pitched notes per (overflow staff x populated bar) <= 2.5.
@@ -2899,6 +2972,34 @@ fn decode_inner(
             }
             continue;
         }
+        if t == "<prev_state>" {
+            i += 1;
+            while i < toks.len() {
+                let p = toks[i];
+                if p == "<eos>" {
+                    break;
+                }
+                i += 1;
+                if p == "</prev_state>" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if t == "<prev_state>" {
+            i += 1;
+            while i < toks.len() {
+                let p = toks[i];
+                if p == "<eos>" {
+                    break;
+                }
+                i += 1;
+                if p == "</prev_state>" {
+                    break;
+                }
+            }
+            continue;
+        }
         if lenient && matches!(t, "<bos>" | "<pad>") {
             i += 1;
             continue;
@@ -3238,6 +3339,7 @@ fn decode_inner(
                     "rest"
                         | "rest-hidden"
                         | "bar-rest"
+                        | "bar-rest-hidden"
                         | "<brest>"
                         | "grace"
                         | "grace-slash"
@@ -3267,6 +3369,7 @@ fn decode_inner(
                             "rest"
                                 | "rest-hidden"
                                 | "bar-rest"
+                                | "bar-rest-hidden"
                                 | "<brest>"
                                 | "grace"
                                 | "grace-slash"
@@ -3401,6 +3504,7 @@ fn decode_inner(
     let mut cur_measure_has_any_event = false;
     let mut cur_measure_has_non_rest_note = false;
     let mut cur_measure_has_mrep = false;
+    let mut cur_measure_had_overflow_wrap = false;
     let mut partial_bar_measure = false;
     let mut sys_staff_map: Option<Vec<usize>> = None;
     let mut sys_mapped_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -3450,6 +3554,7 @@ fn decode_inner(
     let mut grace_pending = false;
     let mut grace_slash_pending = false;
     let mut grace_run = false;
+    let mut grace_slash_run = false;
     let mut grace_seq: u32 = 0;
     let mut unpitched_pending = false;
     // Zero-based system note index -> index in `tagged_notes` for Layer 3 `@i` anchors.
@@ -3691,7 +3796,7 @@ fn decode_inner(
                     && actual < barlen;
                 let step_beats = if !is_pickup
                     && actual > 1e-6
-                    && (actual > barlen + 1e-6
+                    && (((preserve_errata || partial_bar_measure) && actual > barlen + 1e-6)
                         || (preserve_errata && schema_full && actual < barlen - 1e-6)
                         || (partial_bar_measure && actual < barlen - 1e-6))
                 {
@@ -3728,6 +3833,7 @@ fn decode_inner(
             cur_measure_has_any_event = false;
             cur_measure_has_non_rest_note = false;
             cur_measure_has_mrep = false;
+            cur_measure_had_overflow_wrap = false;
             cur_measure_has_repeat_left = false;
             partial_bar_measure = false;
             sys_staff_map = None;
@@ -3756,6 +3862,7 @@ fn decode_inner(
             open_slurs.push(0);
             open_num_slurs.clear();
             grace_run = false;
+            grace_slash_run = false;
             for stack in pending_tie.values_mut() {
                 for pt in stack.iter_mut() {
                     pt.head_emit_idx = None;
@@ -3865,6 +3972,7 @@ fn decode_inner(
                     cur_measure_has_any_event = false;
                     cur_measure_has_non_rest_note = false;
                     cur_measure_has_mrep = false;
+                    cur_measure_had_overflow_wrap = false;
                     partial_bar_measure = false;
                     voices.clear();
                     voices.push(0.0);
@@ -3883,6 +3991,7 @@ fn decode_inner(
                         spans.push(Vec::new());
                     }
                     grace_run = false;
+                    grace_slash_run = false;
                     i += 1;
                     continue;
                 }
@@ -3890,8 +3999,13 @@ fn decode_inner(
             if let Some(style) = barline_right_of(t) {
                 attr_for(&mut measure_attrs, measure + 1).barline_right = Some(style.to_string());
                 if t == "bar-repeat-both" {
-                    attr_for(&mut measure_attrs, measure + 2).barline_left =
-                        Some("repeat-left".to_string());
+                    let has_more_bars_or_music = toks[i + 1..].iter().any(|&tk| {
+                        !matches!(tk, "<eos>" | "<pad>" | "</txt>" | "<sys>" | "<page>")
+                    });
+                    if has_more_bars_or_music {
+                        attr_for(&mut measure_attrs, measure + 2).barline_left =
+                            Some("repeat-left".to_string());
+                    }
                 }
             }
             let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
@@ -3929,6 +4043,7 @@ fn decode_inner(
             };
             let actual = crate::snap_actual_beats(raw_actual);
             let bar_had_non_rest_note = cur_measure_has_non_rest_note;
+            let bar_had_overflow_wrap = cur_measure_had_overflow_wrap;
             measure_max_dur = 0.0;
             measure_non_barrest_max = 0.0;
             cur_staff_has_non_barrest = false;
@@ -3936,6 +4051,7 @@ fn decode_inner(
             cur_measure_has_any_event = false;
             cur_measure_has_non_rest_note = false;
             cur_measure_has_mrep = false;
+            cur_measure_had_overflow_wrap = false;
             let explicit_pickup = measure_attrs
                 .iter()
                 .rev()
@@ -3947,7 +4063,9 @@ fn decode_inner(
                     || barline_right_of(tk).is_some()
                     || written_dur(tk).is_some()
                     || tk == "rest"
+                    || tk == "rest-hidden"
                     || tk == "bar-rest"
+                    || tk == "bar-rest-hidden"
             });
             let cur_measure_has_any_rest = tagged_notes
                 .iter()
@@ -3956,6 +4074,7 @@ fn decode_inner(
                 .any(|(_, _, _, n)| n.rest);
             let implicit_pickup = lenient
                 && !explicit_pickup
+                && !bar_had_overflow_wrap
                 && measure == 0
                 && bar_had_non_rest_note
                 && actual > 1e-6
@@ -3967,12 +4086,14 @@ fn decode_inner(
             let repeat_adjacent_split = lenient
                 && is_single_staff
                 && !explicit_pickup
+                && !bar_had_overflow_wrap
                 && bar_had_non_rest_note
                 && actual > 1e-6
                 && actual < barlen - 1e-6
                 && (closes_on_repeat || cur_measure_has_repeat_left);
             let mid_split_pickup = if lenient
                 && !explicit_pickup
+                && !bar_had_overflow_wrap
                 && !repeat_adjacent_split
                 && measure > 0
                 && actual > 1e-6
@@ -4002,6 +4123,7 @@ fn decode_inner(
             let tiny_mid_split = lenient
                 && is_single_staff
                 && !explicit_pickup
+                && !bar_had_overflow_wrap
                 && !repeat_adjacent_split
                 && !mid_split_pickup
                 && measure > 0
@@ -4031,6 +4153,7 @@ fn decode_inner(
             ) || (t == "bar-light-heavy" && has_more_music);
             if lenient
                 && (!is_pickup || repeat_adjacent_split || tiny_mid_split)
+                && !bar_had_overflow_wrap
                 && measure > 0
                 && is_split_barline
                 && actual > 1e-6
@@ -4042,7 +4165,7 @@ fn decode_inner(
             }
             let step_beats = if !is_pickup
                 && actual > 1e-6
-                && (actual > barlen + 1e-6
+                && (((preserve_errata || partial_bar_measure) && actual > barlen + 1e-6)
                     || (preserve_errata && schema_full && actual < barlen - 1e-6)
                     || (partial_bar_measure && actual < barlen - 1e-6))
             {
@@ -4088,6 +4211,7 @@ fn decode_inner(
                 spans.push(Vec::new());
             }
             grace_run = false;
+            grace_slash_run = false;
             grace_after_run = false;
             i += 1;
             if let Some(&bf) = toks.get(i).filter(|&&s| {
@@ -4137,7 +4261,7 @@ fn decode_inner(
                 kind: "bar-mid".to_string(),
                 value: style,
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -4199,6 +4323,7 @@ fn decode_inner(
                 spans.push(Vec::new());
             }
             grace_run = false;
+            grace_slash_run = false;
             i += 1;
             continue;
         }
@@ -4371,6 +4496,7 @@ fn decode_inner(
                         spans.push(Vec::new());
                     }
                     grace_run = false;
+                    grace_slash_run = false;
                 }
             }
             continue;
@@ -4384,7 +4510,8 @@ fn decode_inner(
         }
         if t == "volta-open" {
             i += 1;
-            let mut nums: Vec<&str> = Vec::new();
+            let mut volta_text = String::new();
+            let mut pending_dash = false;
             let mut closed = false;
             while i < toks.len() {
                 let tk = toks[i];
@@ -4396,16 +4523,26 @@ fn decode_inner(
                 if tk == "<sys>" || tk == "<page>" || tk == "<eos>" || is_barline_token(tk) {
                     break;
                 }
-                if tk != "volta-comma" {
-                    nums.push(tk);
+                if tk == "volta-comma" {
+                    pending_dash = false;
+                } else if tk == "volta-dash" {
+                    if !volta_text.is_empty() {
+                        pending_dash = true;
+                    }
+                } else {
+                    if !volta_text.is_empty() {
+                        volta_text.push(if pending_dash { '-' } else { ',' });
+                    }
+                    volta_text.push_str(tk);
+                    pending_dash = false;
                 }
                 i += 1;
             }
             if !closed && lenient {
                 warnings.unclosed_spans += 1;
             }
-            if !nums.is_empty() {
-                attr_for(&mut measure_attrs, measure + 1).volta = Some(nums.join(","));
+            if !volta_text.is_empty() {
+                attr_for(&mut measure_attrs, measure + 1).volta = Some(volta_text);
             }
             continue;
         }
@@ -4422,7 +4559,7 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if t != "volta-comma" && t != "volta-close" {
+        if !matches!(t, "volta-comma" | "volta-close" | "volta-dash") {
             if let Some(v) = t.strip_prefix("volta-").filter(|s| !s.is_empty()) {
                 attr_for(&mut measure_attrs, measure + 1).volta = Some(v.to_string());
                 i += 1;
@@ -4707,6 +4844,34 @@ fn decode_inner(
                 let p = toks[i];
                 i += 1;
                 if p == "</score_meta>" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if t == "<prev_state>" {
+            i += 1;
+            while i < toks.len() {
+                let p = toks[i];
+                if p == "<eos>" {
+                    break;
+                }
+                i += 1;
+                if p == "</prev_state>" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if t == "<prev_state>" {
+            i += 1;
+            while i < toks.len() {
+                let p = toks[i];
+                if p == "<eos>" {
+                    break;
+                }
+                i += 1;
+                if p == "</prev_state>" {
                     break;
                 }
             }
@@ -5035,7 +5200,9 @@ fn decode_inner(
                     if is_barline_token(nt)
                         || nt == "bar-repeat-left"
                         || nt == "rest"
+                        || nt == "rest-hidden"
                         || nt == "bar-rest"
+                        || nt == "bar-rest-hidden"
                         || nt == "unpitched"
                         || written_dur(nt).is_some()
                     {
@@ -5942,7 +6109,7 @@ fn decode_inner(
                 kind: "clef-mod".to_string(),
                 value: val.to_string(),
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -5990,7 +6157,7 @@ fn decode_inner(
                 kind: "caut".to_string(),
                 value: caut_toks.join(" "),
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -6041,7 +6208,7 @@ fn decode_inner(
                 kind: kind.to_string(),
                 value: inner.join(" "),
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -6091,7 +6258,7 @@ fn decode_inner(
                 kind: "harp-pedal".to_string(),
                 value: slots,
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -6149,7 +6316,7 @@ fn decode_inner(
                 kind: "key-custom".to_string(),
                 value: pairs.join(","),
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -6179,7 +6346,7 @@ fn decode_inner(
                 kind: kind.to_string(),
                 value: val.to_string(),
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -6324,7 +6491,7 @@ fn decode_inner(
                 kind: kind.to_string(),
                 value: val_str,
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -6361,7 +6528,7 @@ fn decode_inner(
                 kind: "tuplet-attr".to_string(),
                 value: format!("norm-{val_str}"),
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -6914,7 +7081,7 @@ fn decode_inner(
                 kind: "ottava".to_string(),
                 value: val.to_string(),
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -6946,7 +7113,7 @@ fn decode_inner(
                 kind: "ottava-15".to_string(),
                 value: val.to_string(),
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -6975,7 +7142,7 @@ fn decode_inner(
                 kind: kind.to_string(),
                 value: val.to_string(),
             };
-            if !is_multistaff_stream {
+            if te.kind == "rep-count" || !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -7187,7 +7354,8 @@ fn decode_inner(
             } else {
                 return Err(format!("dangling chord marker in measure {measure}"));
             }
-        } else if *t == "bar-rest" {
+        } else if *t == "bar-rest" || *t == "bar-rest-hidden" {
+            let is_hidden_bar_rest = *t == "bar-rest-hidden";
             seen_event = true;
             let is_grace = if chord {
                 grace_run
@@ -7198,6 +7366,7 @@ fn decode_inner(
                 g
             };
             grace_slash_pending = false;
+            grace_slash_run = false;
             if unpitched_pending {
                 unpitched_pending = false;
                 if lenient {
@@ -7234,11 +7403,14 @@ fn decode_inner(
                 false,
                 None,
             );
-            tagged_notes[br_idx]
+            let br_full = tagged_notes[br_idx]
                 .3
                 .full
-                .get_or_insert_with(|| Box::new(crate::FullNoteExt::default()))
-                .measure_rest = true;
+                .get_or_insert_with(|| Box::new(crate::FullNoteExt::default()));
+            br_full.measure_rest = true;
+            if is_hidden_bar_rest {
+                br_full.hidden_rest = true;
+            }
             measure_bar_rest_indices.push(br_idx);
             cur_measure_has_any_event = true;
             bar_rest_count += 1;
@@ -7269,10 +7441,11 @@ fn decode_inner(
             g
         };
         let is_grace_slash = if chord {
-            false
+            grace_slash_run
         } else {
             let gs = grace_slash_pending;
             grace_slash_pending = false;
+            grace_slash_run = gs;
             gs
         };
         let is_grace_after = if chord {
@@ -7589,25 +7762,41 @@ fn decode_inner(
             warnings.skipped_tokens += 1;
             chord = false;
         }
-        if !chord
-            && !is_grace
+        let mut note_performed = performed;
+        let mut note_tuplet = cur_tuplet;
+        if !is_grace
             && lenient
-            && !(preserve_errata && schema_full)
+            && !preserve_errata
+            && !partial_bar_measure
             && barlen > 1e-6
-            && voices[seg] >= barlen - 1e-6
         {
-            // Lenient overflow wrap: when a voice cursor reaches or exceeds `barlen`
-            // within an explicit measure (e.g., Piano RH+LH concatenated without `<staff>`
-            // in `beach-prayer` or ordinary OMR duration overfills), wrap onto a fresh
-            // non-colliding voice at beat 0 of the same bar rather than spilling notes
-            // into the next measure. Disabled only when `preserve_errata && schema_full`
-            // is active so verified overfull errata measures preserve their literal
-            // `actual_beats`.
-            measure_max_dur = measure_max_dur.max(voices[seg]);
-            voices[seg] = 0.0;
-            voice_wraps[seg] = voice_wraps[seg].saturating_add(1);
-            last_onset[seg] = None;
-            last_root_chord[seg] = None;
+            if !chord && (voices[seg] >= barlen - 1e-6 || voices[seg] + performed > barlen + 1e-6) {
+                if voices[seg] > 1e-6 {
+                    // Lenient overflow wrap: when a voice cursor reaches or would exceed
+                    // `barlen` within an explicit measure, wrap onto a fresh non-colliding
+                    // voice at beat 0 of the same bar rather than spilling notes into the
+                    // next measure or inflating score-wide `actual_beats`.
+                    measure_max_dur = measure_max_dur.max(voices[seg]);
+                    voices[seg] = 0.0;
+                    voice_wraps[seg] = voice_wraps[seg].saturating_add(1);
+                    cur_measure_had_overflow_wrap = true;
+                    last_onset[seg] = None;
+                    last_root_chord[seg] = None;
+                }
+                if voices[seg] + note_performed > barlen + 1e-6 {
+                    note_performed = (barlen - voices[seg]).max(0.0);
+                    note_tuplet = None;
+                    cur_measure_had_overflow_wrap = true;
+                }
+            } else if chord {
+                if let Some(root_onset) = last_onset[seg] {
+                    let rem_bar = (bar_start + barlen - root_onset).max(0.0);
+                    if note_performed > rem_bar + 1e-6 {
+                        note_performed = rem_bar;
+                        note_tuplet = None;
+                    }
+                }
+            }
         }
         cur_staff_has_non_barrest = true;
         cur_measure_has_any_event = true;
@@ -7642,7 +7831,7 @@ fn decode_inner(
                         key,
                         pitch,
                         onset,
-                        performed,
+                        note_performed,
                         eff_voice,
                         measure,
                         eff_st,
@@ -7650,7 +7839,7 @@ fn decode_inner(
                         tie_start,
                         tie_stop,
                         &mods,
-                        cur_tuplet,
+                        note_tuplet,
                         cur_emit_idx,
                     );
                     if let Some((osm, osst, oseg, onote, ohidx)) = outcome.flushed_orphan {
@@ -7678,7 +7867,7 @@ fn decode_inner(
                     emitted_note_indices.push(None);
                 }
             } else {
-                let mut note = mk_note(pitch, onset, performed, eff_voice, &mods, cur_tuplet);
+                let mut note = mk_note(pitch, onset, note_performed, eff_voice, &mods, note_tuplet);
                 note.tie_start = tie_start;
                 note.tie_stop = tie_stop;
                 if is_grace {
@@ -7714,7 +7903,7 @@ fn decode_inner(
                             key,
                             pitch,
                             onset,
-                            performed,
+                            note_performed,
                             eff_voice,
                             measure,
                             eff_st,
@@ -7722,7 +7911,7 @@ fn decode_inner(
                             tie_start,
                             tie_stop,
                             &mods,
-                            cur_tuplet,
+                            note_tuplet,
                             cur_emit_idx,
                         );
                         if let Some((osm, osst, oseg, onote, ohidx)) = outcome.flushed_orphan {
@@ -7751,7 +7940,7 @@ fn decode_inner(
                     }
                 } else {
                     let mut note =
-                        mk_note(pitch, onset, performed, eff_voice, &mods, cur_tuplet);
+                        mk_note(pitch, onset, note_performed, eff_voice, &mods, note_tuplet);
                     note.tie_start = tie_start;
                     note.tie_stop = tie_stop;
                     if is_grace {
@@ -7775,18 +7964,18 @@ fn decode_inner(
                     eff_st,
                     seg,
                     onset,
-                    if is_grace { dur_written } else { performed },
+                    if is_grace { dur_written } else { note_performed },
                     eff_voice,
                     &mods,
                     is_grace,
-                    if is_grace { None } else { cur_tuplet },
+                    if is_grace { None } else { note_tuplet },
                 );
                 last_onset[seg] = if is_grace { Some(onset) } else { None };
                 last_root_chord[seg] = None;
             }
             // Grace notes steal no time: the cursor holds.
             if !is_grace {
-                voices[seg] += performed;
+                voices[seg] += note_performed;
             }
         }
     }
@@ -7915,7 +8104,7 @@ fn decode_inner(
             && actual < barlen;
         if !is_pickup
             && actual > 1e-6
-            && (actual > barlen + 1e-6
+            && (((preserve_errata || partial_bar_measure) && actual > barlen + 1e-6)
                 || (preserve_errata && schema_full && actual < barlen - 1e-6)
                 || (partial_bar_measure && actual < barlen - 1e-6))
         {
@@ -8115,11 +8304,35 @@ fn decode_inner(
                 .map(|(cnt, _)| cnt)
                 .filter(|&cnt| cnt >= 2)
         };
+        let hdr_k = leading_clefs.len();
+        let overflow_pitched_notes = if hdr_k >= 1 {
+            tagged_notes
+                .iter()
+                .filter(|&&(m, st_idx, _, ref n)| {
+                    !n.rest
+                        && st_idx >= hdr_k
+                        && populated.get(m as usize).copied().unwrap_or(false)
+                })
+                .count()
+        } else {
+            0
+        };
+        let overflow_has_mrep_or_name = hdr_k >= 1
+            && (seg_mrep
+                .iter()
+                .any(|&(_, est, _, _)| est.is_some_and(|s| s >= hdr_k))
+                || leading_part_names
+                    .iter()
+                    .skip(hdr_k)
+                    .any(|o| o.as_deref().is_some_and(|s| !s.trim().is_empty())));
         let overflow_modal = detect_isolated_overflow_modal_staves(
             &measure_staff_counts,
             &populated,
-            leading_clefs.len(),
+            hdr_k,
+            max_header_staves,
             raw_max_staves,
+            overflow_pitched_notes,
+            overflow_has_mrep_or_name,
         )
         .or_else(|| {
             // Resume-1: fold contiguous +1 clefless `<staff>` overflow onto
@@ -8127,7 +8340,6 @@ fn decode_inner(
             // lenient modes whenever `K >= 1`, `max_header_staves <= K`,
             // overflow slot `st == K` carries zero explicit `seg_clefs`, and
             // `(seen_part_tok || first_over_m > 0) && !sys_break_measures.contains(&first_over_m)`.
-            let hdr_k = leading_clefs.len();
             if hdr_k >= 1 && max_header_staves <= hdr_k && raw_max_staves == hdr_k + 1 {
                 let first_over_m = measure_staff_counts
                     .iter()
@@ -8162,18 +8374,9 @@ fn decode_inner(
             None
         })
         .or_else(|| {
-            if !lenient || leading_clefs.len() < 2 {
+            if !lenient || hdr_k < 1 {
                 return None;
             }
-            let hdr_k = leading_clefs.len();
-            let overflow_pitched_notes = tagged_notes
-                .iter()
-                .filter(|&&(m, st_idx, _, ref n)| {
-                    !n.rest
-                        && st_idx >= hdr_k
-                        && populated.get(m as usize).copied().unwrap_or(false)
-                })
-                .count();
             detect_contiguous_runaway_overflow_staves(
                 &measure_staff_counts,
                 &populated,
@@ -8181,10 +8384,13 @@ fn decode_inner(
                 max_header_staves,
                 raw_max_staves,
                 overflow_pitched_notes,
+                overflow_has_mrep_or_name,
             )
         });
         if let Some(modal_m) = overflow_modal {
             let target_st = modal_m - 1;
+            let mut target_has_event: std::collections::HashSet<u32> =
+                std::collections::HashSet::new();
             let mut target_max_voice: std::collections::HashMap<u32, u32> =
                 std::collections::HashMap::new();
             for &(m, st_idx, _, ref n) in &tagged_notes {
@@ -8193,10 +8399,19 @@ fn decode_inner(
                     .is_some_and(|&cnt| cnt > modal_m)
                     && st_idx == target_st
                 {
+                    target_has_event.insert(m);
                     let e = target_max_voice.entry(m).or_insert(0);
                     *e = (*e).max(n.voice.max(1));
                 }
             }
+            tagged_notes.retain(|&(m, st_idx, _, ref n)| {
+                !(st_idx >= modal_m
+                    && n.rest
+                    && target_has_event.contains(&m)
+                    && measure_staff_counts
+                        .get(m as usize)
+                        .is_some_and(|&cnt| cnt > modal_m))
+            });
             for (m, st_idx, _, n) in &mut tagged_notes {
                 if *st_idx >= modal_m
                     && measure_staff_counts
@@ -8217,12 +8432,42 @@ fn decode_inner(
                 }
             }
         }
+        let score_anchor_k = if leading_clefs.is_empty() {
+            max_header_staves.max(modal_pop_k).max(1)
+        } else {
+            leading_clefs.len().max(max_header_staves)
+        };
+        let mut effective_raw_max = raw_max_staves;
+        if overflow_modal.is_none() && effective_raw_max > score_anchor_k {
+            let max_real_st = (0..effective_raw_max)
+                .rfind(|&st| {
+                    st < score_anchor_k
+                        || tagged_notes
+                            .iter()
+                            .any(|&(_, st_idx, _, ref n)| st_idx == st && !n.rest)
+                        || seg_mrep.iter().any(|&(_, est, _, _)| est == Some(st))
+                        || leading_part_names
+                            .get(st)
+                            .and_then(|o| o.as_deref())
+                            .is_some_and(|s| !s.trim().is_empty())
+                })
+                .unwrap_or(0);
+            if max_real_st + 1 < effective_raw_max {
+                tagged_notes.retain(|&(_, st_idx, _, _)| st_idx <= max_real_st);
+                for cnt in &mut measure_staff_counts {
+                    if *cnt > max_real_st + 1 {
+                        *cnt = max_real_st + 1;
+                    }
+                }
+                effective_raw_max = max_real_st + 1;
+            }
+        }
         let k = if let Some(modal_m) = overflow_modal {
             modal_m
         } else {
-            let inferred = leading_clefs.len().max(raw_max_staves).max(1);
+            let inferred = leading_clefs.len().max(effective_raw_max).max(1);
             if leading_clefs.len() <= 1 {
-                inferred.max(modal_staff_k.unwrap_or(1))
+                inferred.max(modal_staff_k.unwrap_or(1).min(effective_raw_max.max(1)))
             } else {
                 inferred
             }
@@ -8814,19 +9059,32 @@ fn decode_inner(
             .zip(part_notes)
             .zip(part_measure_attrs)
             .enumerate()
-            .map(|(idx, ((&(s, l, o), notes), p_attrs))| PartInput {
-                name: leading_part_names
+            .filter_map(|(idx, ((&(s, l, o), notes), p_attrs))| {
+                let has_explicit_name = leading_part_names
                     .get(idx)
-                    .cloned()
-                    .flatten()
-                    .unwrap_or_else(|| format!("Staff {}", idx + 1)),
-                notes,
-                clef_sign: Some(s),
-                clef_line: Some(l),
-                clef_octave_change: o,
-                key_fifths: part_initial_keys.get(idx).copied().flatten(),
-                measure_attrs: p_attrs,
-                full: leading_part_ext.get(idx).cloned().flatten(),
+                    .and_then(|opt| opt.as_deref())
+                    .is_some_and(|nm| !nm.trim().is_empty());
+                let has_non_rest = notes.iter().any(|n| !n.rest);
+                let has_mrep = p_attrs
+                    .iter()
+                    .any(|a| a.full.as_deref().and_then(|f| f.measure_repeat).is_some());
+                if idx >= score_anchor_k && !has_non_rest && !has_mrep && !has_explicit_name {
+                    return None;
+                }
+                Some(PartInput {
+                    name: leading_part_names
+                        .get(idx)
+                        .cloned()
+                        .flatten()
+                        .unwrap_or_else(|| format!("Staff {}", idx + 1)),
+                    notes,
+                    clef_sign: Some(s),
+                    clef_line: Some(l),
+                    clef_octave_change: o,
+                    key_fifths: part_initial_keys.get(idx).copied().flatten(),
+                    measure_attrs: p_attrs,
+                    full: leading_part_ext.get(idx).cloned().flatten(),
+                })
             })
             .collect()
     } else {
@@ -9062,6 +9320,25 @@ fn decode_inner(
                     let next = (divisions / gcd_u64(divisions, a)).saturating_mul(a);
                     if next <= MAX_AUTO_DIVISIONS {
                         divisions = next;
+                    }
+                }
+            }
+            if !n.grace && n.dur > 1e-9 {
+                let written = if let Some((a, b)) = n.tuplet {
+                    n.dur * a as f64 / b.max(1) as f64
+                } else {
+                    n.dur
+                };
+                for &dyadic in &[64u64, 128, 256] {
+                    let d_scaled = written * dyadic as f64;
+                    let cur_scaled = written * divisions as f64;
+                    if (d_scaled - d_scaled.round()).abs() < 1e-4
+                        && (cur_scaled - cur_scaled.round()).abs() > 1e-4
+                    {
+                        let next = (divisions / gcd_u64(divisions, dyadic)).saturating_mul(dyadic);
+                        if next <= MAX_AUTO_DIVISIONS {
+                            divisions = next;
+                        }
                     }
                 }
             }
@@ -13288,8 +13565,8 @@ mod tests {
         );
         let measures: Vec<&str> = xml.split("<measure ").skip(1).collect();
         assert_eq!(measures.len(), 4);
-        assert!(measures[1].starts_with("number=\"0\" implicit=\"yes\""));
-        assert!(measures[2].starts_with("number=\"0\" implicit=\"yes\""));
+        assert!(measures[1].starts_with("number=\"1a\" implicit=\"yes\""));
+        assert!(measures[2].starts_with("number=\"1a\" implicit=\"yes\"") || measures[2].starts_with("number=\"1b\" implicit=\"yes\""));
         assert!(measures[3].contains("<step>C</step>"));
         assert!(!has_errors(&validate_musicxml(&xml)));
 

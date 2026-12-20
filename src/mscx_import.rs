@@ -576,7 +576,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 .and_then(|p| attr_value(p.attrs, "value"))
                                 .and_then(|v| v.parse::<u8>().ok())
                         })
-                        .filter(|&p| p > 0)
+                        .filter(|&p| p <= 127)
                         .map(|p| p.saturating_add(1).min(128));
                     if short_name.is_some()
                         || instrument_sound.is_some()
@@ -663,6 +663,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
 
         let mut bar_start = 0.0f64;
         let mut m_idx = 0u32;
+        let mut open_ottava_kind: &'static str = "ottava";
 
         for ch in &staff_children {
             if ch.name != "Measure" {
@@ -670,6 +671,10 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
             }
             m_idx += 1;
             let meas_children = direct_children(ch.inner);
+            let meas_len_beats = attr_value(ch.attrs, "len").and_then(|s| parse_fraction_beats(&s));
+            let is_irregular = meas_children
+                .iter()
+                .any(|mc| mc.name == "irregular" && mc.inner.trim() != "0");
 
             // Check repeat markers directly under <Measure>.
             for mc in &meas_children {
@@ -706,7 +711,24 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                 }
             }
 
-            let barlen = cur_time.beats as f64 * 4.0 / cur_time.beat_type.max(1) as f64;
+            let nominal_barlen = cur_time.beats as f64 * 4.0 / cur_time.beat_type.max(1) as f64;
+            let barlen = meas_len_beats.unwrap_or(nominal_barlen);
+            let mut bar_advance = nominal_barlen;
+            if m_idx == 1 && barlen < nominal_barlen - 1e-6 && (is_irregular || meas_len_beats.is_some()) {
+                let mf = attr_for(&mut p_measure_attrs, m_idx)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                mf.pickup = true;
+                mf.pickup_beats = Some(barlen);
+            } else if meas_len_beats.is_some_and(|l| (l - nominal_barlen).abs() > 1e-6)
+                || (is_irregular && meas_len_beats.is_some())
+            {
+                let mf = attr_for(&mut p_measure_attrs, m_idx)
+                    .full
+                    .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                mf.actual_beats = Some(barlen);
+                bar_advance = barlen;
+            }
             let mut voice_num = 0u32;
             let mut grace_seq = 0u32;
 
@@ -842,6 +864,20 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                     });
                             }
                         }
+                        "RehearsalMark" => {
+                            if let Some(txt) = child_text(vc.inner, "text")
+                                .map(|t| strip_inline_tags(&t))
+                                .filter(|s| !s.is_empty())
+                            {
+                                attr_for(&mut p_measure_attrs, m_idx)
+                                    .timed_events
+                                    .push(TimedEvent {
+                                        onset_beats: cursor,
+                                        kind: "reh".to_string(),
+                                        value: txt,
+                                    });
+                            }
+                        }
                         "Spanner" => {
                             let stype = attr_value(vc.attrs, "type").unwrap_or("");
                             let sp_children = direct_children(vc.inner);
@@ -880,20 +916,57 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                             .find(|c| c.name == "Ottava")
                                             .and_then(|o| child_text(o.inner, "subtype"))
                                             .unwrap_or_else(|| "8va".to_string());
+                                        let kind = if sub == "15ma" || sub == "15mb" {
+                                            "ottava-15"
+                                        } else {
+                                            "ottava"
+                                        };
+                                        open_ottava_kind = kind;
                                         attr_for(&mut p_measure_attrs, m_idx)
                                             .timed_events
                                             .push(TimedEvent {
                                                 onset_beats: cursor,
-                                                kind: "ottava".to_string(),
+                                                kind: kind.to_string(),
                                                 value: sub,
                                             });
                                     } else if has_prev {
+                                        let sub_15 = sp_children
+                                            .iter()
+                                            .find(|c| c.name == "Ottava")
+                                            .and_then(|o| child_text(o.inner, "subtype"))
+                                            .is_some_and(|s| s == "15ma" || s == "15mb");
+                                        let kind = if sub_15 || open_ottava_kind == "ottava-15" {
+                                            "ottava-15"
+                                        } else {
+                                            "ottava"
+                                        };
+                                        open_ottava_kind = "ottava";
                                         attr_for(&mut p_measure_attrs, m_idx)
                                             .timed_events
                                             .push(TimedEvent {
                                                 onset_beats: cursor,
-                                                kind: "ottava".to_string(),
+                                                kind: kind.to_string(),
                                                 value: "stop".to_string(),
+                                            });
+                                    }
+                                }
+                                "Pedal" => {
+                                    if has_prev {
+                                        attr_for(&mut p_measure_attrs, m_idx)
+                                            .timed_events
+                                            .push(TimedEvent {
+                                                onset_beats: cursor,
+                                                kind: "pedal".to_string(),
+                                                value: "stop".to_string(),
+                                            });
+                                    }
+                                    if has_next {
+                                        attr_for(&mut p_measure_attrs, m_idx)
+                                            .timed_events
+                                            .push(TimedEvent {
+                                                onset_beats: cursor,
+                                                kind: "pedal".to_string(),
+                                                value: "start".to_string(),
                                             });
                                     }
                                 }
@@ -1023,7 +1096,8 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0)
                                 .min(4);
-                            let written = if dtype == "measure" {
+                            let is_measure_rest = dtype == "measure";
+                            let written = if is_measure_rest {
                                 child_text(vc.inner, "duration")
                                     .and_then(|s| parse_fraction_beats(&s))
                                     .unwrap_or(barlen)
@@ -1044,6 +1118,14 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                             let xstaff = child_text(vc.inner, "staffMove")
                                 .and_then(|s| s.parse::<i8>().ok())
                                 .filter(|&d| d != 0);
+                            let full = if is_measure_rest {
+                                Some(Box::new(crate::FullNoteExt {
+                                    measure_rest: true,
+                                    ..Default::default()
+                                }))
+                            } else {
+                                None
+                            };
                             notes.push(NoteInput {
                                 pitch: None,
                                 rest: true,
@@ -1061,7 +1143,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 tuplet: cur_tup,
                                 cue: false,
                                 xstaff,
-                                full: None,
+                                full,
                             });
                             cursor += dur;
                         }
@@ -1127,6 +1209,23 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                                 arts.push(a.to_string());
                                             }
                                         }
+                                    }
+                                } else if cc.name == "Tremolo" {
+                                    let sub = child_text(cc.inner, "subtype").unwrap_or_default();
+                                    let tok = match sub.trim() {
+                                        "r8" => "tremolo-1",
+                                        "r16" => "tremolo-2",
+                                        "r32" => "tremolo-3",
+                                        "r64" => "tremolo-4",
+                                        "buzzroll" => "tremolo-buzz",
+                                        "c8" => "tremolo-2n-1",
+                                        "c16" => "tremolo-2n-2",
+                                        "c32" => "tremolo-2n-3",
+                                        "c64" => "tremolo-2n-4",
+                                        _ => "art-tremolo",
+                                    };
+                                    if !arts.iter().any(|x| x == tok) {
+                                        arts.push(tok.to_string());
                                     }
                                 }
                             }
@@ -1204,7 +1303,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                     }
                 }
             }
-            bar_start += barlen;
+            bar_start += bar_advance;
         }
 
         p_measure_attrs.sort_by_key(|a| a.measure);
