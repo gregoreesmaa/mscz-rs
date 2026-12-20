@@ -411,7 +411,9 @@ fn parse_mscx_articulation(sub: &str) -> Option<&'static str> {
         Some("stacc")
     } else if s.contains("SoftAccent") {
         Some("art-soft-accent")
-    } else if s.contains("Accent") || s.contains("Marcato") {
+    } else if s.contains("Marcato") {
+        Some("marcato")
+    } else if s.contains("Accent") {
         Some("accent")
     } else if s.contains("Tenuto") {
         Some("tenuto")

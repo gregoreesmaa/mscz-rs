@@ -425,11 +425,11 @@ fn bekern_full_layer2_lossless_expressive_split_roundtrip() {
     assert!(xml.contains("<tremolo type=\"start\">3</tremolo>"));
     assert!(xml.contains("<octave-shift type=\"down\" size=\"15\"/>"));
     assert!(xml.contains("<octave-shift type=\"up\" size=\"15\"/>"));
-    assert!(xml.contains("<pedal type=\"sost\"/>"));
+    assert!(xml.contains("<pedal type=\"sostenuto\"/>"));
+    assert!(xml.contains("<pedal type=\"stop\" sostenuto=\"yes\"/>"));
     assert!(xml.contains("<words>una corda</words>"));
     assert!(xml.contains("<words>tre corde</words>"));
-    assert!(!xml.contains("<pedal type=\"sostenuto\"/>"));
-    assert!(!xml.contains("sostenuto=\"yes\""));
+    assert!(!xml.contains("type=\"sost\""));
     assert!(!xml.contains("soft=\"yes\""));
     assert!(xml.contains("<arpeggiate direction=\"up\"/>"));
     assert!(xml.contains("<arpeggiate direction=\"down\"/>"));
@@ -834,4 +834,700 @@ fn regression_r1_measures_slice_dedups_beat0_header_changes() {
         1,
         "measure 3 key+0 missing in slice: {stream}"
     );
+}
+
+#[test]
+fn bekern_v4_all_117_tokens_roundtrip_and_v3_backward_compat() {
+    use std::collections::HashSet;
+    use mscz::bekern::to_bekern_v4;
+
+    const PHASE6_V4_TOKENS: [&str; 117] = [
+        // A. Meters & Time Signatures (7)
+        "time-common",
+        "time-cut",
+        "time-senza-misura",
+        "time-open",
+        "time-plus",
+        "time-slash",
+        "time-close",
+        // B. Barlines & Voltas (13)
+        "bar-repeat-both",
+        "bar-dashed",
+        "bar-dotted",
+        "bar-none",
+        "bar-tick",
+        "bar-short",
+        "bar-heavy",
+        "bar-heavy-light",
+        "bar-heavy-heavy",
+        "volta-3",
+        "volta-4",
+        "volta-stop",
+        "volta-discontinue",
+        // C. Clefs & Structural / Spatial (6)
+        "clef-p-1",
+        "clef-p-3",
+        "clef-F-4-15mb",
+        "clef-none",
+        "<group-stop>",
+        "rest-hidden",
+        // D. Noteheads, Accidentals, Stems & Durations (15)
+        "nh-paren",
+        "nh-filled",
+        "nh-hollow",
+        "nh-slashed",
+        "nh-circled",
+        "nh-cross",
+        "nh-inv-triangle",
+        "nh-cluster",
+        "nh-none",
+        "acc-bracket",
+        "a0#",
+        "a0b",
+        "stem-none",
+        "256th",
+        "longa",
+        // E. Beat Repeats, Measure Repeats & Slash Modes (6)
+        "brep-1",
+        "brep-2",
+        "brep-stop",
+        "mrep-3",
+        "mrep-8",
+        "<slash-rhythm-start>",
+        // F. Articulations & Jazz / BigBand Inflections (11)
+        "art-detached-legato",
+        "art-spiccato",
+        "art-scoop",
+        "art-plop",
+        "art-doit",
+        "art-falloff",
+        "orn-shake",
+        "jazz-flip",
+        "jazz-smear",
+        "jazz-bend",
+        "breath-tick",
+        // G. Ornaments, Tremolos, Slides, Ties & Fermatas (13)
+        "tremolo-unmeasured",
+        "tremolo-4",
+        "slide-open",
+        "slide-close",
+        "tie-lv",
+        "tie-dashed",
+        "slur-dashed",
+        "orn-turn-delayed",
+        "orn-turn-delayed-inv",
+        "orn-schleifer",
+        "fermata-inv",
+        "fermata-angled",
+        "fermata-square",
+        // H. Dynamics, Hairpins, Spanners & Pedal Lines (12)
+        "dyn-pppp",
+        "dyn-ffff",
+        "dyn-rf",
+        "dyn-sfpp",
+        "dyn-pf",
+        "dyn-n",
+        "hairpin-niente",
+        "dashes-open",
+        "dashes-close",
+        "pedal-line-start",
+        "pedal-line-change",
+        "pedal-line-stop",
+        // I. Navigation (5)
+        "nav-dc-al-fine",
+        "nav-dc-al-coda",
+        "nav-ds-al-fine",
+        "nav-ds-al-coda",
+        "nav-to-coda",
+        // J. Technical — Brass, Percussion, Strings, Keyboard, Guitar/Folk (29)
+        "tech-stopped",
+        "tech-open",
+        "tech-half-muted",
+        "tech-snap-pizz",
+        "tech-thumb",
+        "tech-open-string",
+        "fing-0",
+        "tech-heel",
+        "tech-toe",
+        "tech-double-tongue",
+        "tech-triple-tongue",
+        "perc-damp",
+        "perc-damp-all",
+        "arp-non-top",
+        "arp-non-bot",
+        "strum-down",
+        "strum-up",
+        "pluck-p",
+        "pluck-i",
+        "pluck-m",
+        "pluck-a",
+        "ho-open",
+        "ho-close",
+        "po-open",
+        "po-close",
+        "tuning-bass-4",
+        "tuning-bass-5",
+        "tuning-dropd",
+        "tuning-ukulele",
+    ];
+    let v4_set: HashSet<&str> = PHASE6_V4_TOKENS.iter().copied().collect();
+    assert_eq!(v4_set.len(), 117);
+
+    let mut seen_v4: HashSet<String> = HashSet::new();
+
+    // Fixture 1: Categories A, B, C (clefs, <group-stop>, rest-hidden), E, H, I
+    let xml_abcehi = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <part-group type="start" number="1"><group-symbol>bracket</group-symbol></part-group>
+    <score-part id="P1"><part-name>Winds</part-name></score-part>
+    <part-group type="stop" number="1"/>
+    <score-part id="P2"><part-name>Perc1</part-name></score-part>
+    <score-part id="P3"><part-name>Perc3</part-name></score-part>
+    <score-part id="P4"><part-name>Contra</part-name></score-part>
+    <score-part id="P5"><part-name>Hidden</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>64</divisions>
+        <key><fifths>0</fifths></key>
+        <time symbol="common"><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="below"><direction-type><dynamics><pppp/></dynamics></direction-type></direction>
+      <direction placement="below"><direction-type><wedge type="crescendo" niente="yes"/></direction-type></direction>
+      <direction placement="below"><direction-type><dashes type="start"/></direction-type></direction>
+      <direction placement="below"><direction-type><pedal type="start" line="yes" sign="no"/></direction-type></direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>128</duration><voice>1</voice><type>half</type></note>
+      <direction placement="below"><direction-type><dynamics><ffff/></dynamics></direction-type></direction>
+      <direction placement="below"><direction-type><pedal type="change" line="yes" sign="no"/></direction-type></direction>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>128</duration><voice>1</voice><type>half</type></note>
+      <backup><duration>256</duration></backup>
+      <note print-object="no"><rest/><duration>128</duration><voice>2</voice><type>half</type></note>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>128</duration><voice>2</voice><type>half</type></note>
+      <barline location="right"><bar-style>heavy-heavy</bar-style><repeat direction="backward"/><repeat direction="forward"/></barline>
+    </measure>
+    <measure number="2">
+      <attributes>
+        <time symbol="cut"><beats>2</beats><beat-type>2</beat-type></time>
+        <measure-style><beat-repeat type="start" slashes="1"/></measure-style>
+      </attributes>
+      <direction placement="below"><direction-type><dynamics><rf/></dynamics></direction-type></direction>
+      <direction placement="below"><direction-type><wedge type="stop"/></direction-type></direction>
+      <direction placement="below"><direction-type><dashes type="stop"/></direction-type></direction>
+      <direction placement="below"><direction-type><pedal type="stop" line="yes" sign="no"/></direction-type></direction>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>256</duration><voice>1</voice><type>whole</type></note>
+      <barline location="right"><bar-style>dashed</bar-style><ending number="3" type="start"/></barline>
+    </measure>
+    <measure number="3">
+      <attributes>
+        <time><senza-misura/></time>
+        <measure-style><beat-repeat type="start" slashes="2"/></measure-style>
+      </attributes>
+      <direction placement="below"><direction-type><dynamics><sfpp/></dynamics></direction-type></direction>
+      <note><pitch><step>F</step><octave>5</octave></pitch><duration>256</duration><voice>1</voice><type>whole</type></note>
+      <barline location="right"><bar-style>dotted</bar-style><ending number="3" type="stop"/></barline>
+    </measure>
+    <measure number="4">
+      <attributes>
+        <time><beats>3+2+2</beats><beat-type>8</beat-type></time>
+        <measure-style><beat-repeat type="stop"/></measure-style>
+      </attributes>
+      <direction placement="below"><direction-type><dynamics><pf/></dynamics></direction-type></direction>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>224</duration><voice>1</voice><type>half</type><dot/><dot/></note>
+      <barline location="right"><bar-style>none</bar-style><ending number="4" type="start"/></barline>
+    </measure>
+    <measure number="5">
+      <attributes>
+        <time><beats>5</beats><beat-type>2</beat-type></time>
+        <measure-style><measure-repeat type="start">3</measure-repeat></measure-style>
+      </attributes>
+      <direction placement="below"><direction-type><dynamics><n/></dynamics></direction-type></direction>
+      <note><rest measure="yes"/><duration>640</duration><voice>1</voice></note>
+      <barline location="right"><bar-style>tick</bar-style><ending number="4" type="discontinue"/></barline>
+    </measure>
+    <measure number="6">
+      <attributes>
+        <measure-style><measure-repeat type="stop"/></measure-style>
+      </attributes>
+      <attributes>
+        <measure-style><measure-repeat type="start">8</measure-repeat></measure-style>
+      </attributes>
+      <direction placement="above"><direction-type><words>D.C. al Fine</words></direction-type><sound dacapo="yes" fine="yes"/></direction>
+      <note><rest measure="yes"/><duration>640</duration><voice>1</voice></note>
+      <barline location="right"><bar-style>short</bar-style></barline>
+    </measure>
+    <measure number="7">
+      <attributes>
+        <measure-style><measure-repeat type="stop"/></measure-style>
+      </attributes>
+      <attributes>
+        <measure-style><slash type="start" use-stems="yes"/></measure-style>
+      </attributes>
+      <direction placement="above"><direction-type><words>D.C. al Coda</words></direction-type><sound dacapo="yes" tocoda="yes"/></direction>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>512</duration><voice>1</voice><type>breve</type></note>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>128</duration><voice>1</voice><type>half</type></note>
+      <barline location="right"><bar-style>heavy</bar-style></barline>
+    </measure>
+    <measure number="8">
+      <attributes><measure-style><slash type="stop"/></measure-style></attributes>
+      <direction placement="above"><direction-type><words>D.S. al Fine</words></direction-type><sound dalsegno="yes" fine="yes"/></direction>
+      <note><rest measure="yes"/><duration>640</duration><voice>1</voice></note>
+      <barline location="right"><bar-style>heavy-light</bar-style></barline>
+    </measure>
+    <measure number="9">
+      <direction placement="above"><direction-type><words>D.S. al Coda</words></direction-type><sound dalsegno="yes" tocoda="yes"/></direction>
+      <note><rest measure="yes"/><duration>640</duration><voice>1</voice></note>
+      <barline location="right"><bar-style>heavy-heavy</bar-style></barline>
+    </measure>
+    <measure number="10">
+      <direction placement="above"><direction-type><words>To Coda</words></direction-type><sound tocoda="yes"/></direction>
+      <note><rest measure="yes"/><duration>640</duration><voice>1</voice></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1"><attributes><divisions>64</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>percussion</sign><line>1</line></clef></attributes><note><unpitched><display-step>E</display-step><display-octave>4</display-octave></unpitched><duration>256</duration><voice>1</voice><type>whole</type></note></measure>
+    <measure number="2"><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+    <measure number="3"><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+    <measure number="4"><note><rest measure="yes"/><duration>224</duration><voice>1</voice></note></measure>
+    <measure number="5"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="6"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="7"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="8"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="9"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="10"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+  </part>
+  <part id="P3">
+    <measure number="1"><attributes><divisions>64</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>percussion</sign><line>3</line></clef></attributes><note><unpitched><display-step>E</display-step><display-octave>4</display-octave></unpitched><duration>256</duration><voice>1</voice><type>whole</type></note></measure>
+    <measure number="2"><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+    <measure number="3"><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+    <measure number="4"><note><rest measure="yes"/><duration>224</duration><voice>1</voice></note></measure>
+    <measure number="5"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="6"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="7"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="8"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="9"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="10"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+  </part>
+  <part id="P4">
+    <measure number="1"><attributes><divisions>64</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>F</sign><line>4</line><clef-octave-change>-2</clef-octave-change></clef></attributes><note><pitch><step>C</step><octave>2</octave></pitch><duration>256</duration><voice>1</voice><type>whole</type></note></measure>
+    <measure number="2"><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+    <measure number="3"><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+    <measure number="4"><note><rest measure="yes"/><duration>224</duration><voice>1</voice></note></measure>
+    <measure number="5"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="6"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="7"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="8"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="9"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="10"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+  </part>
+  <part id="P5">
+    <measure number="1"><attributes><divisions>64</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>none</sign></clef></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>256</duration><voice>1</voice><type>whole</type></note></measure>
+    <measure number="2"><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+    <measure number="3"><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+    <measure number="4"><note><rest measure="yes"/><duration>224</duration><voice>1</voice></note></measure>
+    <measure number="5"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="6"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="7"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="8"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="9"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+    <measure number="10"><note><rest measure="yes"/><duration>640</duration><voice>1</voice></note></measure>
+  </part>
+</score-partwise>"#;
+
+    let h1 = staff_headers(xml_abcehi).unwrap();
+    let e1 = bekern_events(xml_abcehi).unwrap();
+    let (toks_v4_1, _) = to_bekern_v4(&e1, &h1).unwrap();
+    for t in &toks_v4_1 {
+        if v4_set.contains(t.as_str()) {
+            seen_v4.insert(t.clone());
+        }
+    }
+    let dec1 = decode_bekern_unmerged(&toks_v4_1.join(" ")).expect("decode abcehi v4");
+    let (sc1, mut l1) = parse_score(&dec1).expect("parse abcehi v4");
+    let xml1 = to_musicxml(&sc1, &mut l1);
+    let iss1 = validate_musicxml(&xml1);
+    assert!(!has_errors(&iss1), "abcehi v4 MusicXML errors: {iss1:?}");
+    assert!(xml1.contains("<time symbol=\"common\">"));
+    assert!(xml1.contains("<time symbol=\"cut\">"));
+    assert!(xml1.contains("<senza-misura/>"));
+    assert!(xml1.contains("<beats>3+2+2</beats>"));
+    assert!(xml1.contains("<part-group type=\"stop\" number=\"1\"/>"));
+    assert!(xml1.contains("<rest print-object=\"no\"/>"));
+    assert!(xml1.contains("<ending number=\"3\" type=\"start\"/>"));
+    assert!(xml1.contains("<ending number=\"4\" type=\"start\"/>"));
+    assert!(xml1.contains("<ending number=\"3\" type=\"stop\"/>"));
+    assert!(xml1.contains("<ending number=\"4\" type=\"discontinue\"/>"));
+    assert!(xml1.contains("niente=\"yes\""));
+    assert!(xml1.contains("<dashes type=\"start\"/>"));
+    assert!(xml1.contains("<pedal type=\"start\" line=\"yes\" sign=\"no\"/>"));
+    assert!(xml1.contains("<words>D.C. al Fine</words>"));
+    assert!(xml1.contains("<words>To Coda</words>"));
+    assert!(xml1.contains("<slash type=\"start\" use-stems=\"yes\"/>"));
+    assert!(xml1.contains("<beat-repeat type=\"start\" slashes=\"1\"/>"));
+    assert!(xml1.contains("<measure-repeat type=\"start\">3</measure-repeat>"));
+
+    // v3 backwards compatibility on `xml_abcehi` (replace 5/2 with 4/4 for v3 closed time table? No, to_bekern_full doesn't reject 5/2, it emits time-5-2):
+    let (toks_v3_1, _) = to_bekern_full(&e1, &h1).unwrap();
+    for t in &toks_v3_1 {
+        assert!(
+            !v4_set.contains(t.as_str()),
+            "to_bekern_full leaked v4 token {t:?} in: {}",
+            toks_v3_1.join(" ")
+        );
+    }
+
+    // Fixture 2: Categories D, F, G, J (noteheads, accidentals, stems, 256th/longa,
+    // articulations/jazz, ornaments/tremolos/slides/ties/fermatas, technical, damp, tunings)
+    let xml_dfgj = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Lead</part-name></score-part>
+    <score-part id="P2"><part-name>Bass4</part-name></score-part>
+    <score-part id="P3"><part-name>Bass5</part-name></score-part>
+    <score-part id="P4"><part-name>DropD</part-name></score-part>
+    <score-part id="P5"><part-name>Uke</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>64</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>1</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="above"><direction-type><damp/></direction-type></direction>
+      <note>
+        <pitch><step>C</step><octave>4</octave></pitch>
+        <duration>1024</duration><voice>1</voice><type>long</type>
+        <stem>none</stem>
+        <notehead parentheses="yes" filled="yes">slashed</notehead>
+        <notations>
+          <articulations><detached-legato/><spiccato/><scoop/><plop/><doit/><falloff/><breath-mark>tick</breath-mark></articulations>
+          <ornaments><shake/><tremolo type="unmeasured">0</tremolo><delayed-turn/><schleifer/></ornaments>
+          <technical><flip/><smear/><brass-bend/><stopped/><open/><half-muted/><snap-pizzicato/><thumb-position/><open-string/><fingering>0</fingering><heel/><toe/><double-tongue/><triple-tongue/><arrow><arrow-direction>down</arrow-direction></arrow><pluck>p</pluck><hammer-on number="1" type="start">H</hammer-on><pull-off number="1" type="start">P</pull-off></technical>
+          <fermata type="inverted"/>
+          <non-arpeggiate type="top"/>
+          <slide type="start"/>
+          <tied type="let-ring"/>
+          <slur type="start" number="1" line-type="dashed"/>
+        </notations>
+      </note>
+    </measure>
+    <measure number="2">
+      <attributes><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <direction placement="above"><direction-type><damp-all/></direction-type></direction>
+      <note>
+        <pitch><step>F</step><alter>1</alter><octave>4</octave></pitch>
+        <duration>1</duration><voice>1</voice><type>256th</type>
+        <accidental bracket="yes">natural-sharp</accidental>
+        <notehead filled="no">circled</notehead>
+        <notations>
+          <ornaments><tremolo type="single">4</tremolo><delayed-inverted-turn/></ornaments>
+          <technical><arrow><arrow-direction>up</arrow-direction></arrow><pluck>i</pluck><hammer-on number="1" type="stop"/><pull-off number="1" type="stop"/></technical>
+          <fermata>angled</fermata>
+          <non-arpeggiate type="bottom"/>
+          <slide type="stop"/>
+          <tied type="start" line-type="dashed"/>
+          <slur type="stop" number="1"/>
+        </notations>
+      </note>
+      <note>
+        <pitch><step>B</step><alter>-1</alter><octave>4</octave></pitch>
+        <duration>1</duration><voice>1</voice><type>256th</type>
+        <accidental>natural-flat</accidental>
+        <notehead>cross</notehead>
+        <notations><technical><pluck>m</pluck></technical><fermata>square</fermata><tied type="stop"/></notations>
+      </note>
+      <note><rest/><duration>2</duration><voice>1</voice><type>128th</type></note>
+      <note><rest/><duration>4</duration><voice>1</voice><type>64th</type></note>
+      <note><rest/><duration>8</duration><voice>1</voice><type>32nd</type></note>
+      <note><rest/><duration>16</duration><voice>1</voice><type>16th</type></note>
+      <note><rest/><duration>32</duration><voice>1</voice><type>eighth</type></note>
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch>
+        <duration>64</duration><voice>1</voice><type>quarter</type>
+        <notehead>inverted triangle</notehead>
+        <notations><technical><pluck>a</pluck></technical></notations>
+      </note>
+      <note>
+        <pitch><step>D</step><octave>5</octave></pitch>
+        <duration>64</duration><voice>1</voice><type>quarter</type>
+        <notehead>cluster</notehead>
+      </note>
+      <note>
+        <pitch><step>E</step><octave>5</octave></pitch>
+        <duration>64</duration><voice>1</voice><type>quarter</type>
+        <notehead>none</notehead>
+      </note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>64</divisions><time><beats>4</beats><beat-type>1</beat-type></time><clef><sign>TAB</sign><line>5</line></clef>
+        <staff-details><staff-lines>4</staff-lines>
+          <staff-tuning line="1"><tuning-step>E</tuning-step><tuning-octave>1</tuning-octave></staff-tuning>
+          <staff-tuning line="2"><tuning-step>A</tuning-step><tuning-octave>1</tuning-octave></staff-tuning>
+          <staff-tuning line="3"><tuning-step>D</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>
+          <staff-tuning line="4"><tuning-step>G</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>
+        </staff-details>
+      </attributes>
+      <note><pitch><step>E</step><octave>1</octave></pitch><duration>1024</duration><voice>1</voice><type>long</type><notations><technical><string>4</string><fret>0</fret></technical></notations></note>
+    </measure>
+    <measure number="2"><attributes><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+  </part>
+  <part id="P3">
+    <measure number="1">
+      <attributes>
+        <divisions>64</divisions><time><beats>4</beats><beat-type>1</beat-type></time><clef><sign>TAB</sign><line>5</line></clef>
+        <staff-details><staff-lines>5</staff-lines>
+          <staff-tuning line="1"><tuning-step>B</tuning-step><tuning-octave>0</tuning-octave></staff-tuning>
+          <staff-tuning line="2"><tuning-step>E</tuning-step><tuning-octave>1</tuning-octave></staff-tuning>
+          <staff-tuning line="3"><tuning-step>A</tuning-step><tuning-octave>1</tuning-octave></staff-tuning>
+          <staff-tuning line="4"><tuning-step>D</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>
+          <staff-tuning line="5"><tuning-step>G</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>
+        </staff-details>
+      </attributes>
+      <note><pitch><step>B</step><octave>0</octave></pitch><duration>1024</duration><voice>1</voice><type>long</type><notations><technical><string>5</string><fret>0</fret></technical></notations></note>
+    </measure>
+    <measure number="2"><attributes><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+  </part>
+  <part id="P4">
+    <measure number="1">
+      <attributes>
+        <divisions>64</divisions><time><beats>4</beats><beat-type>1</beat-type></time><clef><sign>TAB</sign><line>5</line></clef>
+        <staff-details><staff-lines>6</staff-lines>
+          <staff-tuning line="1"><tuning-step>D</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>
+          <staff-tuning line="2"><tuning-step>A</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>
+          <staff-tuning line="3"><tuning-step>D</tuning-step><tuning-octave>3</tuning-octave></staff-tuning>
+          <staff-tuning line="4"><tuning-step>G</tuning-step><tuning-octave>3</tuning-octave></staff-tuning>
+          <staff-tuning line="5"><tuning-step>B</tuning-step><tuning-octave>3</tuning-octave></staff-tuning>
+          <staff-tuning line="6"><tuning-step>E</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>
+        </staff-details>
+      </attributes>
+      <note><pitch><step>D</step><octave>2</octave></pitch><duration>1024</duration><voice>1</voice><type>long</type><notations><technical><string>6</string><fret>0</fret></technical></notations></note>
+    </measure>
+    <measure number="2"><attributes><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+  </part>
+  <part id="P5">
+    <measure number="1">
+      <attributes>
+        <divisions>64</divisions><time><beats>4</beats><beat-type>1</beat-type></time><clef><sign>TAB</sign><line>5</line></clef>
+        <staff-details><staff-lines>4</staff-lines>
+          <staff-tuning line="1"><tuning-step>G</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>
+          <staff-tuning line="2"><tuning-step>C</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>
+          <staff-tuning line="3"><tuning-step>E</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>
+          <staff-tuning line="4"><tuning-step>A</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>
+        </staff-details>
+      </attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>1024</duration><voice>1</voice><type>long</type><notations><technical><string>4</string><fret>0</fret></technical></notations></note>
+    </measure>
+    <measure number="2"><attributes><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><rest measure="yes"/><duration>256</duration><voice>1</voice></note></measure>
+  </part>
+</score-partwise>"#;
+
+    let h2 = staff_headers(xml_dfgj).unwrap();
+    let e2 = bekern_events(xml_dfgj).unwrap();
+    let (toks_v4_2, _) = to_bekern_v4(&e2, &h2).unwrap();
+    for t in &toks_v4_2 {
+        if v4_set.contains(t.as_str()) {
+            seen_v4.insert(t.clone());
+        }
+    }
+    let dec2 = decode_bekern_unmerged(&toks_v4_2.join(" ")).expect("decode dfgj v4");
+    let (sc2, mut l2) = parse_score(&dec2).expect("parse dfgj v4");
+    let xml2 = to_musicxml(&sc2, &mut l2);
+    let iss2 = validate_musicxml(&xml2);
+    assert!(!has_errors(&iss2), "dfgj v4 MusicXML errors: {iss2:?}");
+    assert!(xml2.contains("<type>long</type>"));
+    assert!(xml2.contains("<type>256th</type>"));
+    assert!(xml2.contains("parentheses=\"yes\""));
+    assert!(xml2.contains("filled=\"yes\""));
+    assert!(xml2.contains("filled=\"no\""));
+    assert!(xml2.contains("<accidental bracket=\"yes\">natural-sharp</accidental>"));
+    assert!(xml2.contains("<accidental>natural-flat</accidental>"));
+    assert!(xml2.contains("<stem>none</stem>"));
+    assert!(xml2.contains("<detached-legato/>"));
+    assert!(xml2.contains("<spiccato/>"));
+    assert!(xml2.contains("<scoop/>"));
+    assert!(xml2.contains("<plop/>"));
+    assert!(xml2.contains("<doit/>"));
+    assert!(xml2.contains("<falloff/>"));
+    assert!(xml2.contains("<breath-mark>tick</breath-mark>"));
+    assert!(xml2.contains("<shake/>"));
+    assert!(xml2.contains("<tremolo type=\"unmeasured\">0</tremolo>"));
+    assert!(xml2.contains("<tremolo type=\"single\">4</tremolo>"));
+    assert!(xml2.contains("<delayed-turn/>"));
+    assert!(xml2.contains("<delayed-inverted-turn/>"));
+    assert!(xml2.contains("<schleifer/>"));
+    assert!(xml2.contains("<fermata type=\"inverted\"/>"));
+    assert!(xml2.contains("<fermata>angled</fermata>"));
+    assert!(xml2.contains("<fermata>square</fermata>"));
+    assert!(xml2.contains("<non-arpeggiate type=\"top\"/>"));
+    assert!(xml2.contains("<non-arpeggiate type=\"bottom\"/>"));
+    assert!(xml2.contains("<slide type=\"start\"/>"));
+    assert!(xml2.contains("<slide type=\"stop\"/>"));
+    assert!(xml2.contains("<tied type=\"let-ring\"/>"));
+    assert!(xml2.contains("line-type=\"dashed\""));
+    assert!(xml2.contains("<damp/>"));
+    assert!(xml2.contains("<damp-all/>"));
+    assert!(xml2.contains("<fingering>0</fingering>"));
+    assert!(xml2.contains("<stopped/>"));
+    assert!(xml2.contains("<open/>"));
+    assert!(xml2.contains("<half-muted/>"));
+    assert!(xml2.contains("<snap-pizzicato/>"));
+    assert!(xml2.contains("<thumb-position/>"));
+    assert!(xml2.contains("<open-string/>"));
+    assert!(xml2.contains("<heel/>"));
+    assert!(xml2.contains("<toe/>"));
+    assert!(xml2.contains("<double-tongue/>"));
+    assert!(xml2.contains("<triple-tongue/>"));
+    assert!(xml2.contains("<arrow><arrow-direction>down</arrow-direction></arrow>"));
+    assert!(xml2.contains("<arrow><arrow-direction>up</arrow-direction></arrow>"));
+    assert!(xml2.contains("<pluck>p</pluck>"));
+    assert!(xml2.contains("<pluck>i</pluck>"));
+    assert!(xml2.contains("<pluck>m</pluck>"));
+    assert!(xml2.contains("<pluck>a</pluck>"));
+    assert!(xml2.contains("<hammer-on number=\"1\" type=\"start\">H</hammer-on>"));
+    assert!(xml2.contains("<pull-off number=\"1\" type=\"stop\"/>"));
+
+    // Verify ALL 117 PHASE6_V4_TOKENS were emitted by `to_bekern_v4`:
+    let missing: Vec<&&str> = PHASE6_V4_TOKENS
+        .iter()
+        .filter(|t| !seen_v4.contains(**t))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "missing PHASE6_V4_TOKENS in to_bekern_v4 round-trip: {missing:?}"
+    );
+
+    // v3 backwards compatibility on `xml_dfgj` (excluding longa/256th durations which fail closed in v3):
+    let xml_v3_compat = xml_dfgj
+        .replace("<duration>1024</duration><voice>1</voice><type>long</type>", "<duration>256</duration><voice>1</voice><type>whole</type>")
+        .replace("<duration>1</duration><voice>1</voice><type>256th</type>", "<duration>8</duration><voice>1</voice><type>32nd</type>")
+        .replace("<duration>63</duration><voice>1</voice><type>eighth</type><dot/><dot/><dot/>", "<duration>56</duration><voice>1</voice><type>eighth</type><dot/><dot/>")
+        .replace("<beats>4</beats><beat-type>1</beat-type>", "<beats>4</beats><beat-type>4</beat-type>");
+    let h3 = staff_headers(&xml_v3_compat).unwrap();
+    let e3 = bekern_events(&xml_v3_compat).unwrap();
+    let (toks_v3_2, _) = to_bekern_full(&e3, &h3).unwrap();
+    for t in &toks_v3_2 {
+        assert!(
+            !v4_set.contains(t.as_str()),
+            "to_bekern_full leaked v4 token {t:?} in: {}",
+            toks_v3_2.join(" ")
+        );
+    }
+}
+
+#[test]
+fn bekern_v4_bonus_4_bug_fixes() {
+    use mscz::{mscx_import::import_mscx, to_mscx};
+
+    // Bug fix 1: `to_mscx` emits `art-soft-accent`, `breath`, `breath-tick`, `caesura` (no silent drop).
+    let stream1 = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+        voice-1 quarter C 4 art-soft-accent breath quarter D 4 breath-tick quarter E 4 caesura quarter F 4 bar";
+    let inp1 = decode_bekern_unmerged(stream1).expect("decode bugfix 1");
+    let (sc1, mut l1) = parse_score(&inp1).expect("parse bugfix 1");
+    let mscx1 = to_mscx(&sc1, &mut l1);
+    assert!(mscx1.contains("<subtype>articSoftAccentAbove</subtype>"), "missing soft-accent in mscx:\n{mscx1}");
+    assert!(mscx1.contains("<symbol>breathMarkComma</symbol>"), "missing breath in mscx:\n{mscx1}");
+    assert!(mscx1.contains("<symbol>breathMarkTick</symbol>"), "missing breath-tick in mscx:\n{mscx1}");
+    assert!(mscx1.contains("<symbol>caesura</symbol>"), "missing caesura in mscx:\n{mscx1}");
+
+    // Bug fix 2: `to_musicxml` emits `<pedal type="sostenuto"/>` + `<pedal type="stop" sostenuto="yes"/>` (never `type="sost"`).
+    let stream2 = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+        voice-1 pedal-sost-open half C 4 pedal-sost-close half D 4 bar";
+    let inp2 = decode_bekern_unmerged(stream2).expect("decode bugfix 2");
+    let (sc2, mut l2) = parse_score(&inp2).expect("parse bugfix 2");
+    let xml2 = to_musicxml(&sc2, &mut l2);
+    assert!(xml2.contains("<pedal type=\"sostenuto\"/>"), "missing sostenuto start:\n{xml2}");
+    assert!(xml2.contains("<pedal type=\"stop\" sostenuto=\"yes\"/>"), "missing sostenuto stop:\n{xml2}");
+    assert!(!xml2.contains("type=\"sost\""), "invalid type=\"sost\" emitted:\n{xml2}");
+
+    // Bug fix 3: `import_mscx` maps `Marcato` to `"marcato"` (not `"accent"`).
+    let mscx3 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <Part>
+      <Staff id="1"><Clef><concertClefType>G</concertClefType></Clef></Staff>
+      <trackName>Flute</trackName>
+    </Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <Chord>
+            <durationType>whole</durationType>
+            <Articulation><subtype>articMarcatoAbove</subtype></Articulation>
+            <Note><pitch>72</pitch><tpc>14</tpc></Note>
+          </Chord>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>"#;
+    let imp3 = import_mscx(mscx3).expect("import_mscx marcato");
+    let note3 = &imp3.parts[0].notes[0];
+    assert!(
+        note3.articulations.iter().any(|a| a == "marcato"),
+        "expected marcato articulation, got: {:?}",
+        note3.articulations
+    );
+    assert!(
+        !note3.articulations.iter().any(|a| a == "accent"),
+        "marcato must not map to accent: {:?}",
+        note3.articulations
+    );
+
+    // Bug fix 4: `musicxml_import::parse_barline` reads `<segno/>` and `<coda/>` inside `<barline>`.
+    let xml4 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Violin</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <barline location="left"><segno/></barline>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+      <barline location="right"><coda/></barline>
+    </measure>
+  </part>
+</score-partwise>"#;
+    let h4 = staff_headers(xml4).unwrap();
+    let e4 = bekern_events(xml4).unwrap();
+    let (toks4, _) = to_bekern_full(&e4, &h4).unwrap();
+    let s4 = toks4.join(" ");
+    assert!(s4.contains("Segno"), "missing Segno from barline in: {s4}");
+    assert!(s4.contains("Coda"), "missing Coda from barline in: {s4}");
+}
+
+#[test]
+fn bekern_v4_sys_header_and_stitch_compat() {
+    use mscz::bekern::stitch_pages_bekern;
+
+    let sys_stream = "<schema:full> <group> bracket <part> <staff-def> lines-5 clef-G-2 key+0 time-common <group-stop> \
+        <part> <staff-def> lines-4 tuning-bass-4 clef-T-5 key+0 time-common \
+        voice-1 whole C 5 <staff> voice-1 whole E 1 str-4 fret-0 bar \
+        <sys> <group> bracket <part> <staff-def> lines-5 clef-G-2 key+0 time-open 3 time-plus 2 time-slash 8 time-close <group-stop> \
+        <part> <staff-def> lines-4 tuning-bass-4 clef-T-5 key+0 time-open 3 time-plus 2 time-slash 8 time-close \
+        voice-1 half C 5 eighth D 5 <staff> voice-1 half E 1 str-4 fret-0 eighth E 1 str-4 fret-0 bar";
+    let dec = decode_bekern_unmerged(sys_stream).expect("decode sys v4 stream");
+    let (sc, mut losses) = parse_score(&dec).expect("parse sys v4 score");
+    let xml = to_musicxml(&sc, &mut losses);
+    let issues = validate_musicxml(&xml);
+    assert!(!has_errors(&issues), "sys v4 MusicXML errors: {issues:?}");
+    assert!(xml.contains("<time symbol=\"common\">"));
+    assert!(xml.contains("<beats>3+2</beats>"));
+    assert!(xml.contains("<part-group type=\"stop\" number=\"1\"/>"));
+
+    let p1 = "<schema:full> <group> bracket <part> <staff-def> lines-5 clef-G-2 key+0 time-open 3 time-plus 2 time-slash 8 time-close <group-stop> voice-1 half C 5 eighth D 5 bar";
+    let p2 = "<schema:full> voice-1 half E 5 eighth F 5 bar-light-heavy";
+    let stitched = stitch_pages_bekern(&[p1, p2]);
+    assert!(stitched.contains("time-open 3 time-plus 2 time-slash 8 time-close"), "stitch dropped time-open: {stitched}");
+    assert!(stitched.contains("<group-stop>"), "stitch dropped <group-stop>: {stitched}");
 }

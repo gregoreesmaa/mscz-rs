@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use mscz::{
-    bekern::{to_bekern, to_bekern_full, to_bekern_v2},
+    bekern::{to_bekern, to_bekern_full, to_bekern_v2, to_bekern_v4},
     decode::{
         decode_bekern, decode_bekern_unmerged, decode_bekern_with_errata,
     },
@@ -164,6 +164,9 @@ struct BekernArgs {
     /// end-of-system anchored lyrics & text spans).
     #[arg(long, default_value_t = false, conflicts_with = "v2")]
     full: bool,
+    /// Emit `bekern_v4` (opt-in Phase-6 closed-set musical notation additions).
+    #[arg(long = "full-v4", default_value_t = false, conflicts_with = "v2")]
+    full_v4: bool,
 }
 
 #[derive(Args, Debug)]
@@ -728,7 +731,9 @@ fn cmd_bekern(a: &BekernArgs) -> Result<(), Err> {
     } else {
         staff_headers(&xml).map_err(|e| format!("{}: {e}", a.input.display()))?
     };
-    let (toks, graces) = if a.full {
+    let (toks, graces) = if a.full_v4 {
+        to_bekern_v4(&events, &headers)
+    } else if a.full {
         to_bekern_full(&events, &headers)
     } else if a.v2 {
         to_bekern_v2(&events, &headers)
