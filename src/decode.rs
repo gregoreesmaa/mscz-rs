@@ -1367,6 +1367,59 @@ fn span_has_closer_before_boundary(toks: &[&str], start: usize) -> bool {
     false
 }
 
+/// Parsed Layer-3 span anchor (`@<nidx>`, `@<nidx>+<beats>`, or `@m<rel_meas>+<beats>`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpanAnchor {
+    /// Note-index anchor within the current system plus optional beat offset.
+    Note { idx: usize, beat_offset: f64 },
+    /// 0-indexed measure relative to `sys_start_measure` plus beat offset.
+    Measure { rel_meas: u32, beat_offset: f64 },
+}
+
+fn parse_span_anchor(tk: &str, allow_extended: bool) -> Option<SpanAnchor> {
+    let rest = tk.strip_prefix('@')?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        return rest.parse::<usize>().ok().map(|idx| SpanAnchor::Note {
+            idx,
+            beat_offset: 0.0,
+        });
+    }
+    if !allow_extended {
+        return None;
+    }
+    let parse_beats = |bs: &str| -> Option<f64> {
+        if bs.is_empty() || bs.starts_with('+') || bs.starts_with('-') {
+            return None;
+        }
+        let v = bs.parse::<f64>().ok()?;
+        (v.is_finite() && v >= 0.0).then_some(v)
+    };
+    if let Some(m_rest) = rest.strip_prefix('m') {
+        let (m_str, beat_offset) = if let Some((ms, bs)) = m_rest.split_once('+') {
+            (ms, parse_beats(bs)?)
+        } else {
+            (m_rest, 0.0)
+        };
+        if m_str.is_empty() || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let rel_meas = m_str.parse::<u32>().ok()?;
+        return Some(SpanAnchor::Measure {
+            rel_meas,
+            beat_offset,
+        });
+    }
+    if let Some((n_str, b_str)) = rest.split_once('+') {
+        if n_str.is_empty() || !n_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let idx = n_str.parse::<usize>().ok()?;
+        let beat_offset = parse_beats(b_str)?;
+        return Some(SpanAnchor::Note { idx, beat_offset });
+    }
+    None
+}
+
 /// Closing-barline short style for a `bar-*` variant token.
 fn barline_right_of(t: &str) -> Option<&'static str> {
     match t {
@@ -5171,9 +5224,9 @@ fn decode_inner(
             let inline_in_measure = cur_measure_has_any_event || inline_onset > 1e-6;
             i += 1;
             let has_closer = span_has_closer_before_boundary(&toks, i);
-            let mut cur_anchor: Option<usize> = None;
+            let mut cur_anchor: Option<SpanAnchor> = None;
             let mut cur_words: Vec<&str> = Vec::new();
-            let mut pending_spans: Vec<(Option<usize>, String)> = Vec::new();
+            let mut pending_spans: Vec<(Option<SpanAnchor>, String)> = Vec::new();
             let mut closed = false;
             while i < toks.len() {
                 let tk = toks[i];
@@ -5211,12 +5264,12 @@ fn decode_inner(
                 {
                     break;
                 }
-                if let Some(aidx) = tk.strip_prefix('@').and_then(|s| s.parse::<usize>().ok()) {
+                if let Some(a) = parse_span_anchor(tk, kind == "harm") {
                     if cur_anchor.is_some() || !cur_words.is_empty() {
                         pending_spans.push((cur_anchor, cur_words.join(" ")));
                         cur_words.clear();
                     }
-                    cur_anchor = Some(aidx);
+                    cur_anchor = Some(a);
                 } else {
                     cur_words.push(tk);
                 }
@@ -5286,37 +5339,80 @@ fn decode_inner(
                 if text.is_empty() {
                     continue;
                 }
-                let resolved_tn = anchor.and_then(|aidx| {
-                    if let Some(Some(tn)) = emitted_note_indices.get(aidx).copied() {
-                        return Some(tn);
+                let clamp_onset = |m_idx: u32, onset: f64| -> f64 {
+                    let onset = onset.max(0.0);
+                    if let Some(&m_dur) = measure_barlens.get(m_idx as usize) {
+                        if m_dur > 0.0 && onset > m_dur {
+                            return m_dur;
+                        }
                     }
-                    let cap = aidx.min(emitted_note_indices.len());
-                    emitted_note_indices[..cap]
-                        .iter()
-                        .rev()
-                        .copied()
-                        .flatten()
-                        .next()
-                        .or_else(|| {
-                            emitted_note_indices
-                                .get(cap..)
-                                .and_then(|tail| tail.iter().copied().flatten().next())
-                        })
-                });
-                let (mut m, mut st_idx, mut orig_seg, mut onset_in_meas) = resolved_tn
-                    .and_then(|tn_idx| tagged_notes.get(tn_idx))
-                    .map(|(m, st, s, n)| {
-                        let m_start = measure_bar_starts.get(*m as usize).copied().unwrap_or(0.0);
-                        let local_onset = (n.onset - m_start).max(0.0);
-                        (*m, *st, *s, local_onset)
-                    })
-                    .unwrap_or_else(|| {
-                        if anchor.is_none() && is_inline_span {
+                    onset
+                };
+                let (mut m, mut st_idx, mut orig_seg, mut onset_in_meas) = match anchor {
+                    Some(SpanAnchor::Measure {
+                        rel_meas,
+                        beat_offset,
+                    }) => {
+                        let max_m = measure_barlens.len().saturating_sub(1) as u32;
+                        let target_m = sys_start_measure.saturating_add(rel_meas).min(max_m);
+                        (target_m, 0usize, 0usize, clamp_onset(target_m, beat_offset))
+                    }
+                    Some(SpanAnchor::Note {
+                        idx: aidx,
+                        beat_offset,
+                    }) => {
+                        let resolved_tn = if let Some(Some(tn)) =
+                            emitted_note_indices.get(aidx).copied()
+                        {
+                            Some(tn)
+                        } else {
+                            let cap = aidx.min(emitted_note_indices.len());
+                            emitted_note_indices[..cap]
+                                .iter()
+                                .rev()
+                                .copied()
+                                .flatten()
+                                .next()
+                                .or_else(|| {
+                                    emitted_note_indices
+                                        .get(cap..)
+                                        .and_then(|tail| tail.iter().copied().flatten().next())
+                                })
+                        };
+                        resolved_tn
+                            .and_then(|tn_idx| tagged_notes.get(tn_idx))
+                            .map(|(m, st, s, n)| {
+                                let m_start =
+                                    measure_bar_starts.get(*m as usize).copied().unwrap_or(0.0);
+                                let base_onset = (n.onset - m_start).max(0.0);
+                                let local_onset = if beat_offset > 0.0 {
+                                    clamp_onset(*m, base_onset + beat_offset)
+                                } else {
+                                    base_onset
+                                };
+                                (*m, *st, *s, local_onset)
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    sys_start_measure,
+                                    0,
+                                    0,
+                                    if beat_offset > 0.0 {
+                                        clamp_onset(sys_start_measure, beat_offset)
+                                    } else {
+                                        0.0
+                                    },
+                                )
+                            })
+                    }
+                    None => {
+                        if is_inline_span {
                             (inline_m, inline_st, inline_seg, inline_onset)
                         } else {
                             (sys_start_measure, 0, 0, 0.0)
                         }
-                    });
+                    }
+                };
                 // System-level markings (`<tempo>`, `<reh>`) always attach to the top
                 // staff (`st_idx = 0`, `orig_seg = 0`) of the measure. When the top part
                 // begins with `bar-rest` (or rests), `bekern-full` anchors its `@0` (or
@@ -5326,7 +5422,7 @@ fn decode_inner(
                 // when `@0` landed on a lower staff or later measure while staff 0 rested
                 // at the start of the system).
                 if matches!(kind, "tempo" | "reh") {
-                    if anchor == Some(0) && st_idx > 0 {
+                    if matches!(anchor, Some(SpanAnchor::Note { idx: 0, .. })) && st_idx > 0 {
                         let staff0_rested_at_sys_start = tagged_notes.iter().any(|(tm, tst, _, tn)| {
                             *tm == sys_start_measure && *tst == 0 && tn.rest
                         });
@@ -14432,5 +14528,158 @@ mod tests {
             &[Some("Singstimme Voice"), Some("Piano"), Some("Piano")],
         );
         assert_eq!(aligned, vec![1, 2]);
+    }
+
+    #[test]
+    fn harm_fractional_beat_offset_and_measure_rest_anchors() {
+        use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
+
+        // 1. Standard `@0` continues working identically + two chords over a single whole note
+        //    (`<harm> @0 E-7 </text_span>` and `<harm> @0+2 A7 </text_span>`) emit TWO
+        //    `<harmony>` elements in MusicXML: `E-7` at tick 0 and `A7` with `<offset>` at
+        //    beat 2 (`2 * divisions`), plus fractional `@1+1.5` over a half note in m.2.
+        let stream_split = "\
+            <schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 5 bar \
+            voice-1 half D 5 half E 5 bar-light-heavy \
+            <harm> @0 E-7 </text_span> \
+            <harm> @0+2 A7 </text_span> \
+            <harm> @1+1.5 D-7 </text_span>";
+        let dec = decode_bekern(stream_split).expect("decode fractional harm offsets");
+        let (sc, mut losses) = parse_score(&dec).expect("parse fractional harm score");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(
+            !has_errors(&validate_musicxml(&xml)),
+            "MusicXML validation errors:\n{xml}"
+        );
+        let div = sc.divisions as i64;
+        let off_2 = format!("<offset>{}</offset>", 2 * div);
+        let off_1_5 = format!("<offset>{}</offset>", (1.5 * div as f64).round() as i64);
+        assert_eq!(xml.matches("<harmony>").count(), 3, "expected 3 chords:\n{xml}");
+        assert!(
+            xml.contains("<harmony><root><root-step>E</root-step></root><kind text=\"-7\">minor-seventh</kind></harmony>"),
+            "missing E-7 at beat 0 without <offset>:\n{xml}"
+        );
+        assert!(
+            xml.contains(&format!(
+                "<harmony><root><root-step>A</root-step></root><kind text=\"7\">dominant</kind>{off_2}</harmony>"
+            )),
+            "missing A7 with {off_2}:\n{xml}"
+        );
+        assert!(
+            xml.contains(&format!(
+                "<harmony><root><root-step>D</root-step></root><kind text=\"-7\">minor-seventh</kind>{off_1_5}</harmony>"
+            )),
+            "missing D-7 with {off_1_5}:\n{xml}"
+        );
+
+        // Also verify multiple `@nidx` / `@nidx+beats` anchors inside ONE `<harm>` span.
+        let stream_single = "\
+            <schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 5 bar-light-heavy \
+            <harm> @0 E-7 @0+2.0 A7 </text_span>";
+        let dec_s = decode_bekern(stream_single).expect("decode multi-anchor single harm span");
+        let (sc_s, mut losses_s) = parse_score(&dec_s).expect("parse single-span score");
+        let xml_s = to_musicxml(&sc_s, &mut losses_s);
+        assert_eq!(xml_s.matches("<harmony>").count(), 2, "expected 2 chords:\n{xml_s}");
+        assert!(
+            xml_s.contains(&format!(
+                "<harmony><root><root-step>A</root-step></root><kind text=\"7\">dominant</kind>{off_2}</harmony>"
+            )),
+            "missing A7 with {off_2} in single span:\n{xml_s}"
+        );
+
+        // 2. Chords on a `bar-rest` measure (`@m1+0 Gmaj7`, `@m1+2 D7`) land in Measure 2 at
+        //    the exact beat offsets instead of Measure 1, and `@m<rel_meas>+<beats>` respects
+        //    `sys_start_measure` across `<sys>` plus multi-staff streams.
+        let stream_rest = "\
+            <schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 5 bar \
+            voice-1 bar-rest bar \
+            <harm> @0 Cmaj7 </text_span> \
+            <harm> @m1+0 Gmaj7 </text_span> \
+            <harm> @m1+2 D7 </text_span> \
+            <sys> \
+            voice-1 bar-rest bar \
+            <harm> @m0+2.5 G7 </text_span>";
+        let dec_r = decode_bekern(stream_rest).expect("decode bar-rest @m anchors");
+        let (sc_r, mut losses_r) = parse_score(&dec_r).expect("parse bar-rest score");
+        let xml_r = to_musicxml(&sc_r, &mut losses_r);
+        assert!(
+            !has_errors(&validate_musicxml(&xml_r)),
+            "MusicXML validation errors on bar-rest chords:\n{xml_r}"
+        );
+        let m1_start = xml_r.find("<measure number=\"1\">").expect("m1");
+        let m2_start = xml_r.find("<measure number=\"2\">").expect("m2");
+        let m3_start = xml_r.find("<measure number=\"3\">").expect("m3");
+        let m1_xml = &xml_r[m1_start..m2_start];
+        let m2_xml = &xml_r[m2_start..m3_start];
+        let m3_xml = &xml_r[m3_start..];
+        assert!(
+            m1_xml.contains("<kind text=\"maj7\">major-seventh</kind>")
+                && m1_xml.contains("<root-step>C</root-step>")
+                && !m1_xml.contains("<root-step>G</root-step>")
+                && !m1_xml.contains("<root-step>D</root-step>"),
+            "Measure 1 should hold only Cmaj7:\n{m1_xml}"
+        );
+        assert!(
+            m2_xml.contains("<harmony><root><root-step>G</root-step></root><kind text=\"maj7\">major-seventh</kind></harmony>"),
+            "Measure 2 missing Gmaj7 at beat 0:\n{m2_xml}"
+        );
+        let off_2_r = format!("<offset>{}</offset>", 2 * sc_r.divisions as i64);
+        assert!(
+            m2_xml.contains(&format!(
+                "<harmony><root><root-step>D</root-step></root><kind text=\"7\">dominant</kind>{off_2_r}</harmony>"
+            )),
+            "Measure 2 missing D7 at beat 2 ({off_2_r}):\n{m2_xml}"
+        );
+        let off_2_5_r = format!(
+            "<offset>{}</offset>",
+            (2.5 * sc_r.divisions as f64).round() as i64
+        );
+        assert!(
+            m3_xml.contains(&format!(
+                "<harmony><root><root-step>G</root-step></root><kind text=\"7\">dominant</kind>{off_2_5_r}</harmony>"
+            )),
+            "Measure 3 (system 2 @m0+2.5) missing G7 at beat 2.5 ({off_2_5_r}):\n{m3_xml}"
+        );
+
+        // 3. Multi-staff `<harm> @m1+2 D7` attaches to staff 0 of Measure 2.
+        let stream_ms = "\
+            <schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            voice-1 bar-rest <staff> voice-1 bar-rest bar \
+            <harm> @m1+2 D7 </text_span>";
+        let dec_ms = super::decode_bekern_unmerged(stream_ms).expect("decode multi-staff @m1+2");
+        let p0_m2 = dec_ms.parts[0]
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("staff 0 m2 attrs");
+        assert!(
+            p0_m2.timed_events.iter().any(|te| {
+                te.kind == "harm" && te.value == "D7" && (te.onset_beats - 2.0).abs() < 1e-6
+            }),
+            "expected D7 on staff 0 m2 at beat 2.0: {:?}",
+            p0_m2.timed_events
+        );
+
+        // 4. Non-harm spans keep strict integer-only `@<nidx>` parsing (`@m1+2` stays literal).
+        let stream_dir = "<schema:full> clef-G-2 key+0 time-4-4 voice-1 whole C 5 bar <dir> @m1+2 literal </text_span>";
+        let dec_dir = decode_bekern(stream_dir).expect("decode dir with literal @m1+2");
+        let m1_dir = dec_dir
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 1)
+            .expect("m1 dir attrs");
+        assert!(
+            m1_dir
+                .timed_events
+                .iter()
+                .any(|te| te.kind == "dir" && te.value == "@m1+2 literal"),
+            "non-harm span should treat @m1+2 as literal text: {:?}",
+            m1_dir.timed_events
+        );
     }
 }
