@@ -1536,13 +1536,18 @@ fn align_cutaway_staves(
     score_clefs: &[(char, u32, Option<i32>)],
     active_in_full: &[bool],
     running_staff_midi: &[Option<f64>],
+    local_part_names: &[Option<&str>],
+    score_part_names: &[Option<&str>],
 ) -> Vec<usize> {
     let m_st = local_clefs.len();
     let k = score_clefs.len();
     if m_st == 0 || m_st >= k {
         return (0..m_st.min(k)).collect();
     }
-    let has_signal = local_clefs.iter().any(Option::is_some)
+    let has_name_signal = local_part_names.iter().any(Option::is_some)
+        && score_part_names.iter().any(Option::is_some);
+    let has_signal = has_name_signal
+        || local_clefs.iter().any(Option::is_some)
         || local_mean_midi.iter().any(Option::is_some);
     if !has_signal {
         return (0..m_st).collect();
@@ -1557,6 +1562,14 @@ fn align_cutaway_staves(
 
     let slot_cost = |s: usize, t: usize| -> f64 {
         let mut cost = 0.0;
+        if let (Some(lp), Some(sp)) = (
+            local_part_names.get(s).copied().flatten(),
+            score_part_names.get(t).copied().flatten(),
+        ) {
+            if !part_names_match(lp, sp) {
+                cost += 200.0;
+            }
+        }
         if let Some((ls, ll, lo)) = local_clefs[s] {
             let (ts, tl, to) = score_clefs[t];
             if (ls, ll, lo) != (ts, tl, to) {
@@ -5384,6 +5397,7 @@ fn decode_inner(
             let mut cur_grp_part_name: Option<String> = None;
             let mut cur_grp_part_idx: Option<u32> = None;
             let mut cur_grp_group_sym: Option<String> = None;
+            let mut saw_any_staff_def = false;
             while let Some(&tok) = toks.get(scan) {
                 let mut g = scan;
                 let mut saw_part_or_staff_def = false;
@@ -5452,6 +5466,7 @@ fn decode_inner(
                 let mut staff_tuning: Option<String> = None;
                 if toks.get(g) == Some(&"<staff-def>") {
                     saw_part_or_staff_def = true;
+                    saw_any_staff_def = true;
                     g += 1;
                     if toks.get(g) == Some(&"<staff-ossia>") {
                         g += 1;
@@ -5469,6 +5484,16 @@ fn decode_inner(
                         staff_tuning = Some(ts.to_string());
                         g += 1;
                     }
+                }
+                if lenient
+                    && saw_any_staff_def
+                    && !parsed_groups.is_empty()
+                    && !saw_part_or_staff_def
+                    && toks.get(g) == Some(&"voice-1")
+                    && toks.get(g + 1).is_some_and(|s| s.starts_with("clef-"))
+                {
+                    warnings.malformed_headers += 1;
+                    g += 1;
                 }
                 if toks
                     .get(g)
@@ -5705,6 +5730,9 @@ fn decode_inner(
                                             !used[t]
                                                 && new_part_staff_counts[t] == old_psc
                                                 && (old_clef.is_none() || old_clef == new_clefs[t])
+                                                && !old_pname
+                                                    .zip(parsed_groups[t].part_name.as_deref())
+                                                    .is_some_and(|(op, np)| !part_names_match(np, op))
                                         })
                                     }).flatten()
                                 })
@@ -5719,11 +5747,19 @@ fn decode_inner(
                                             && (old_tr.is_none()
                                                 || parsed_groups[t].tr_tok.is_none()
                                                 || parsed_groups[t].tr_tok == old_tr)
+                                            && !old_pname
+                                                .zip(parsed_groups[t].part_name.as_deref())
+                                                .is_some_and(|(op, np)| !part_names_match(np, op))
                                     })
                                 })
                                 .or_else(|| {
                                     (search_lo..=max_slot).find(|&t| {
-                                        !used[t] && old_clef.is_some() && old_clef == new_clefs[t]
+                                        !used[t]
+                                            && old_clef.is_some()
+                                            && old_clef == new_clefs[t]
+                                            && !old_pname
+                                                .zip(parsed_groups[t].part_name.as_deref())
+                                                .is_some_and(|(op, np)| !part_names_match(np, op))
                                     })
                                 })
                                 .or_else(|| (search_lo..=max_slot).find(|&t| !used[t]))
@@ -5767,6 +5803,13 @@ fn decode_inner(
                             .collect();
                         let active_all = vec![true; new_len];
                         let no_running = vec![None; new_len];
+                        let old_part_names: Vec<Option<&str>> = (0..old_n)
+                            .map(|s| leading_part_names.get(s).and_then(|o| o.as_deref()))
+                            .collect();
+                        let new_part_names: Vec<Option<&str>> = parsed_groups
+                            .iter()
+                            .map(|g| g.part_name.as_deref())
+                            .collect();
                         align_cutaway_staves(
                             &old_clefs_opt,
                             &old_mean_midi,
@@ -5774,6 +5817,8 @@ fn decode_inner(
                             &score_clefs,
                             &active_all,
                             &no_running,
+                            &old_part_names,
+                            &new_part_names,
                         )
                     };
 
@@ -8927,6 +8972,8 @@ fn decode_inner(
                         active_clefs_at_m,
                         &active_in_full,
                         &running_staff_midi,
+                        &[],
+                        &[],
                     );
                     for slot in &mut maps[m..end] {
                         *slot = aligned.clone();
@@ -9035,6 +9082,8 @@ fn decode_inner(
                             active_clefs_at_m,
                             &vec![false; k],
                             &vec![None; k],
+                            &[],
+                            &[],
                         )
                     };
                     header_clef_maps.insert(m, hmap);
@@ -14319,5 +14368,69 @@ mod tests {
             .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
             .collect();
         assert_eq!(plh_pitches, vec!["G2", "C2"]);
+    }
+
+    #[test]
+    fn sys_header_voice1_before_clef_and_name_aware_align_cutaway_staves() {
+        // 1. Mid-piece `<sys>` header where model omitted `<staff-def>` and emitted
+        //    `voice-1 clef-F-4` for Piano LH (staff 3) recovers in lenient mode instead
+        //    of breaking early with `parsed_groups.len() == 2` (aloha-oe Bug C).
+        let stream = "<schema:full> \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+2 time-4-4 \
+            <staff-def> clef-F-4 key+2 time-4-4 \
+            voice-1 whole E 4 <staff> voice-1 whole G 2 bar \
+            <sys> \
+            <part> <part_name> Singstimme Voice </text_span> <staff-def> clef-G-2 key+2 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+2 time-4-4 \
+            voice-1 clef-F-4 key+2 time-4-4 \
+            voice-1 whole B 4 <staff> voice-1 whole D 4 <staff> voice-1 whole C 2 bar";
+        let (dec, w) = super::decode_bekern_unmerged_lenient(stream)
+            .expect("voice-1 clef-F-4 in mid-piece sys header recovers in lenient mode");
+        assert!(
+            w.malformed_headers >= 1,
+            "expected malformed_headers warning for omitted <staff-def> before voice-1 clef-F-4, got {w:?}"
+        );
+        assert_eq!(
+            dec.parts.len(),
+            3,
+            "all 3 staves (Singstimme Voice + Piano RH/LH) must be preserved: {:?}",
+            dec.parts.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
+        assert_eq!(dec.parts[0].name, "Singstimme Voice");
+        assert_eq!(dec.parts[1].name, "Piano");
+        assert_eq!(dec.parts[2].name, "Piano");
+        let sing_pitches: Vec<&str> = dec.parts[0]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(sing_pitches, vec!["B4"]);
+        let prh_pitches: Vec<&str> = dec.parts[1]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(prh_pitches, vec!["E4", "D4"]);
+        let plh_pitches: Vec<&str> = dec.parts[2]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(plh_pitches, vec!["G2", "C2"]);
+
+        // 2. Direct name-aware `align_cutaway_staves` test: even if MIDI pitch center
+        //    would pull `Piano` RH toward slot 0, name matching locks `[Piano, Piano]`
+        //    onto `[1, 2]` instead of `[0, 1]`.
+        let aligned = super::align_cutaway_staves(
+            &[Some(('G', 2, None)), Some(('G', 2, None))],
+            &[Some(80.0), Some(68.0)],
+            &[true, true],
+            &[('G', 2, None), ('G', 2, None), ('G', 2, None)],
+            &[true, true, true],
+            &[None, None, None],
+            &[Some("Piano"), Some("Piano")],
+            &[Some("Singstimme Voice"), Some("Piano"), Some("Piano")],
+        );
+        assert_eq!(aligned, vec![1, 2]);
     }
 }
