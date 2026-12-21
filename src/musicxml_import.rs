@@ -496,8 +496,8 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                     Item::Direction(_)
                     | Item::Barline(_)
                     | Item::Harmony { .. }
-                    | Item::FretGrid(_)
-                    | Item::FiguredBass(_) => {}
+                    | Item::FretGrid { .. }
+                    | Item::FiguredBass { .. } => {}
                     Item::Backup(d) => {
                         cur_beats = (cur_beats - ticks_to_beats(d, dp.divisions)).max(mstart_beats);
                     }
@@ -803,6 +803,8 @@ struct DirEv {
     v4_directions: Vec<String>,
     /// Musical-tick `<offset>` relative to current cursor (`0` when absent).
     offset: i64,
+    /// Optional 1-based part-local `<staff>` target (`None` when absent).
+    staff: Option<u32>,
 }
 
 /// A `<barline>` element: `left` is the `location="left"` attribute,
@@ -1811,23 +1813,46 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
             let mut last_onset = 0i64;
             let mut last_staff = 1u32;
             let mut grace_seq = 0u32;
-            let mut deferred_harmonies: Vec<(i64, String)> = Vec::new();
+            let mut deferred_text_spans: Vec<(i64, Option<u32>, String, String)> = Vec::new();
             let mut deferred_dirs: Vec<(i64, DirEv)> = Vec::new();
-            let find_target_note_idx = |out: &[BekernNote], start_len: usize, target_beats: f64| -> Option<usize> {
+            let find_target_note_idx = |out: &[BekernNote],
+                                        start_len: usize,
+                                        target_beats: f64,
+                                        target_global_staff: Option<u32>|
+             -> Option<usize> {
                 if start_len >= out.len() {
                     return None;
                 }
-                let mut best_idx: Option<usize> = None;
-                let mut best_dist = f64::INFINITY;
-                for (k, ev) in out[start_len..].iter().enumerate() {
-                    let idx = start_len + k;
-                    let dist = (ev.onset - target_beats).abs();
-                    if dist + 1e-6 < best_dist || (dist - best_dist).abs() <= 1e-6 && ev.onset <= target_beats + 1e-3 {
-                        best_dist = dist;
-                        best_idx = Some(idx);
+                let search = |filter_staff: Option<u32>| -> Option<usize> {
+                    let mut best_idx: Option<usize> = None;
+                    let mut best_dist = f64::INFINITY;
+                    let mut best_onset = f64::INFINITY;
+                    for (k, ev) in out[start_len..].iter().enumerate() {
+                        if let Some(st) = filter_staff {
+                            if ev.staff != st {
+                                continue;
+                            }
+                        }
+                        let idx = start_len + k;
+                        let dist = (ev.onset - target_beats).abs();
+                        if dist + 1e-6 < best_dist
+                            || ((dist - best_dist).abs() <= 1e-6
+                                && ev.onset <= target_beats + 1e-3
+                                && best_onset > target_beats + 1e-3)
+                        {
+                            best_dist = dist;
+                            best_onset = ev.onset;
+                            best_idx = Some(idx);
+                        }
+                    }
+                    best_idx
+                };
+                if let Some(st) = target_global_staff {
+                    if let Some(idx) = search(Some(st)) {
+                        return Some(idx);
                     }
                 }
-                best_idx
+                search(None)
             };
             let push_dir_to_pend = |d: DirEv,
                                     pend_dyn: &mut Option<String>,
@@ -2049,54 +2074,63 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         }
                     }
                     Item::NewPage(_) | Item::NewSystem => {}
-                    Item::Harmony { text: h, offset } => {
-                        if offset == 0 {
-                            pend_text_spans.push(("<harm>".to_string(), h));
-                        } else if offset < 0 {
+                    it @ (Item::Harmony { .. }
+                    | Item::FretGrid { .. }
+                    | Item::FiguredBass { .. }) => {
+                        let (tag, text, offset, staff) = match it {
+                            Item::Harmony {
+                                text,
+                                offset,
+                                staff,
+                            } => ("<harm>", text, offset, staff),
+                            Item::FretGrid {
+                                text,
+                                offset,
+                                staff,
+                            } => ("<fret-grid>", text, offset, staff),
+                            Item::FiguredBass {
+                                text,
+                                offset,
+                                staff,
+                            } => ("<fb>", text, offset, staff),
+                            _ => unreachable!(),
+                        };
+                        let gstaff = staff.map(|s| staff_base + s.max(1) - 1);
+                        if offset < 0 {
                             let target_beats = round3((cursor + offset).max(0) as f64 / div);
-                            if let Some(idx) = find_target_note_idx(&out, meas_start_len, target_beats) {
+                            if let Some(idx) =
+                                find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
+                            {
                                 out[idx]
                                     .full
                                     .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()))
                                     .text_spans
-                                    .push(("<harm>".to_string(), h));
+                                    .push((tag.to_string(), text));
                             } else {
-                                pend_text_spans.push(("<harm>".to_string(), h));
+                                pend_text_spans.push((tag.to_string(), text));
                             }
+                        } else if offset > 0
+                            || out.len() > meas_start_len
+                            || staff.is_some_and(|s| s > 1)
+                        {
+                            deferred_text_spans.push((
+                                cursor + offset,
+                                staff,
+                                tag.to_string(),
+                                text,
+                            ));
                         } else {
-                            deferred_harmonies.push((cursor + offset, h));
+                            pend_text_spans.push((tag.to_string(), text));
                         }
                     }
-                    Item::FretGrid(fg) => {
-                        pend_text_spans.push(("<fret-grid>".to_string(), fg));
-                    }
-                    Item::FiguredBass(fb) => {
-                        pend_text_spans.push(("<fb>".to_string(), fb));
-                    }
-                    Item::Direction(d) => {
+                    Item::Direction(mut d) => {
                         let offset = d.offset;
-                        if offset == 0 {
-                            push_dir_to_pend(
-                                d,
-                                &mut pend_dyn,
-                                &mut pend_v2_dyn,
-                                &mut pend_extra_dyns,
-                                &mut pend_v4_dyns,
-                                &mut pend_hair,
-                                &mut pend_extra_hairpins,
-                                &mut pend_ottava,
-                                &mut pend_num_hairpins,
-                                &mut pend_ottava_15,
-                                &mut active_15_dir,
-                                &mut pend_pedals,
-                                &mut pend_v4_dirs,
-                                &mut pend_nav,
-                                &mut pend_inst_change,
-                                &mut pend_text_spans,
-                            );
-                        } else if offset < 0 {
+                        let gstaff = d.staff.map(|s| staff_base + s.max(1) - 1);
+                        if offset < 0 {
                             let target_beats = round3((cursor + offset).max(0) as f64 / div);
-                            if let Some(idx) = find_target_note_idx(&out, meas_start_len, target_beats) {
+                            if let Some(idx) =
+                                find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
+                            {
                                 attach_dir_to_event(d, &mut out[idx], &mut active_15_dir);
                             } else {
                                 push_dir_to_pend(
@@ -2118,8 +2152,54 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                     &mut pend_text_spans,
                                 );
                             }
-                        } else {
+                        } else if offset > 0 {
                             deferred_dirs.push((cursor + offset, d));
+                        } else {
+                            if out.len() > meas_start_len || d.staff.is_some_and(|s| s > 1) {
+                                let has_deferred_mark = d.pedal.is_some()
+                                    || !d.text_spans.is_empty()
+                                    || d.v4_directions
+                                        .iter()
+                                        .any(|v| v.starts_with("pedal-line-"));
+                                if has_deferred_mark {
+                                    let mut ped_v4 = Vec::new();
+                                    d.v4_directions.retain(|v| {
+                                        if v.starts_with("pedal-line-") {
+                                            ped_v4.push(v.clone());
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    });
+                                    let deferred = DirEv {
+                                        pedal: d.pedal.take(),
+                                        text_spans: std::mem::take(&mut d.text_spans),
+                                        v4_directions: ped_v4,
+                                        offset: 0,
+                                        staff: d.staff,
+                                        ..Default::default()
+                                    };
+                                    deferred_dirs.push((cursor, deferred));
+                                }
+                            }
+                            push_dir_to_pend(
+                                d,
+                                &mut pend_dyn,
+                                &mut pend_v2_dyn,
+                                &mut pend_extra_dyns,
+                                &mut pend_v4_dyns,
+                                &mut pend_hair,
+                                &mut pend_extra_hairpins,
+                                &mut pend_ottava,
+                                &mut pend_num_hairpins,
+                                &mut pend_ottava_15,
+                                &mut active_15_dir,
+                                &mut pend_pedals,
+                                &mut pend_v4_dirs,
+                                &mut pend_nav,
+                                &mut pend_inst_change,
+                                &mut pend_text_spans,
+                            );
                         }
                     }
                     Item::Barline(b) => {
@@ -2208,22 +2288,23 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             None => dur as f64 / div,
                         };
                         let onset = if n.chord { last_onset } else { cursor };
+                        let local = n.staff.unwrap_or(last_staff).max(1);
                         if !n.chord {
-                            if !deferred_harmonies.is_empty() {
+                            if !deferred_text_spans.is_empty() {
                                 let mut rem = Vec::new();
-                                for (t_ticks, h) in deferred_harmonies.drain(..) {
-                                    if t_ticks <= onset {
-                                        pend_text_spans.push(("<harm>".to_string(), h));
+                                for (t_ticks, st_opt, tag, text) in deferred_text_spans.drain(..) {
+                                    if t_ticks == onset && st_opt.is_none_or(|s| s == local) {
+                                        pend_text_spans.push((tag, text));
                                     } else {
-                                        rem.push((t_ticks, h));
+                                        rem.push((t_ticks, st_opt, tag, text));
                                     }
                                 }
-                                deferred_harmonies = rem;
+                                deferred_text_spans = rem;
                             }
                             if !deferred_dirs.is_empty() {
                                 let mut rem = Vec::new();
                                 for (t_ticks, d) in deferred_dirs.drain(..) {
-                                    if t_ticks <= onset {
+                                    if t_ticks == onset && d.staff.is_none_or(|s| s == local) {
                                         push_dir_to_pend(
                                             d,
                                             &mut pend_dyn,
@@ -2249,7 +2330,6 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                 deferred_dirs = rem;
                             }
                         }
-                        let local = n.staff.unwrap_or(last_staff).max(1);
                         last_staff = local;
                         part_staves = part_staves.max(local);
                         let home_staff = *voice_home_staff.entry(n.voice).or_insert(local);
@@ -2472,21 +2552,29 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                     }
                 }
             }
-            for (t_ticks, h) in deferred_harmonies.drain(..) {
+            deferred_text_spans.sort_by_key(|(t, _, _, _)| *t);
+            for (t_ticks, st_opt, tag, text) in deferred_text_spans.drain(..) {
                 let target_beats = round3(t_ticks.max(0) as f64 / div);
-                if let Some(idx) = find_target_note_idx(&out, meas_start_len, target_beats) {
+                let gstaff = st_opt.map(|s| staff_base + s.max(1) - 1);
+                if let Some(idx) =
+                    find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
+                {
                     out[idx]
                         .full
                         .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()))
                         .text_spans
-                        .push(("<harm>".to_string(), h));
+                        .push((tag, text));
                 } else {
-                    pend_text_spans.push(("<harm>".to_string(), h));
+                    pend_text_spans.push((tag, text));
                 }
             }
+            deferred_dirs.sort_by_key(|(t, _)| *t);
             for (t_ticks, d) in deferred_dirs.drain(..) {
                 let target_beats = round3(t_ticks.max(0) as f64 / div);
-                if let Some(idx) = find_target_note_idx(&out, meas_start_len, target_beats) {
+                let gstaff = d.staff.map(|s| staff_base + s.max(1) - 1);
+                if let Some(idx) =
+                    find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
+                {
                     attach_dir_to_event(d, &mut out[idx], &mut active_15_dir);
                 } else {
                     push_dir_to_pend(
@@ -2880,8 +2968,8 @@ pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
                     | Item::Direction(_)
                     | Item::Barline(_)
                     | Item::Harmony { .. }
-                    | Item::FretGrid(_)
-                    | Item::FiguredBass(_) => {}
+                    | Item::FretGrid { .. }
+                    | Item::FiguredBass { .. } => {}
                     // No lower clamp: the reference lets the cursor go
                     // negative on over-long backups.
                     Item::Backup(d) => {
@@ -3003,8 +3091,8 @@ pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
                     | Item::NewSystem
                     | Item::Barline(_)
                     | Item::Harmony { .. }
-                    | Item::FretGrid(_)
-                    | Item::FiguredBass(_) => {}
+                    | Item::FretGrid { .. }
+                    | Item::FiguredBass { .. } => {}
                     Item::Direction(d) => {
                         if let Some(tok) = d.notation_dynamic {
                             pend_dyns.push(tok);
@@ -3111,9 +3199,21 @@ enum Item {
     Note(NoteEv),
     Direction(DirEv),
     Barline(BarEv),
-    Harmony { text: String, offset: i64 },
-    FretGrid(String),
-    FiguredBass(String),
+    Harmony {
+        text: String,
+        offset: i64,
+        staff: Option<u32>,
+    },
+    FretGrid {
+        text: String,
+        offset: i64,
+        staff: Option<u32>,
+    },
+    FiguredBass {
+        text: String,
+        offset: i64,
+        staff: Option<u32>,
+    },
 }
 
 fn measure_items(meas: &str) -> Vec<Item> {
@@ -3280,14 +3380,25 @@ fn measure_items(meas: &str) -> Vec<Item> {
                 Some(q) => {
                     let e = q + "</harmony>".len();
                     let blk = &rest[..e];
+                    let offset = tag_text(blk, "offset")
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let staff = tag_text(blk, "staff")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .filter(|&st| st >= 1);
                     if let Some(h) = parse_harmony(blk) {
-                        let offset = tag_text(blk, "offset")
-                            .and_then(|v| v.trim().parse::<i64>().ok())
-                            .unwrap_or(0);
-                        out.push(Item::Harmony { text: h, offset });
+                        out.push(Item::Harmony {
+                            text: h,
+                            offset,
+                            staff,
+                        });
                     }
                     if let Some(fg) = parse_harmony_frame(blk) {
-                        out.push(Item::FretGrid(fg));
+                        out.push(Item::FretGrid {
+                            text: fg,
+                            offset,
+                            staff,
+                        });
                     }
                     rest = &rest[e..];
                 }
@@ -3308,8 +3419,19 @@ fn measure_items(meas: &str) -> Vec<Item> {
             match rest.find("</figured-bass>") {
                 Some(q) => {
                     let e = q + "</figured-bass>".len();
-                    if let Some(fb) = parse_figured_bass(&rest[..e]) {
-                        out.push(Item::FiguredBass(fb));
+                    let blk = &rest[..e];
+                    if let Some(fb) = parse_figured_bass(blk) {
+                        let offset = tag_text(blk, "offset")
+                            .and_then(|v| v.trim().parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let staff = tag_text(blk, "staff")
+                            .and_then(|v| v.trim().parse::<u32>().ok())
+                            .filter(|&st| st >= 1);
+                        out.push(Item::FiguredBass {
+                            text: fb,
+                            offset,
+                            staff,
+                        });
                     }
                     rest = &rest[e..];
                 }
@@ -5817,6 +5939,9 @@ fn parse_direction(s: &str) -> DirEv {
     let offset = tag_text(s, "offset")
         .and_then(|v| v.trim().parse::<i64>().ok())
         .unwrap_or(0);
+    let staff = tag_text(s, "staff")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&st| st >= 1);
     DirEv {
         dynamic,
         v2_dynamic,
@@ -5832,6 +5957,7 @@ fn parse_direction(s: &str) -> DirEv {
         v4_dynamic,
         v4_directions,
         offset,
+        staff,
     }
 }
 
@@ -7700,5 +7826,142 @@ mod tests {
             let out_xml = crate::to_musicxml(&sc, &mut losses);
             assert!(out_xml.contains("times=\"3\""), "missing times=3 in MusicXML:\n{out_xml}");
         }
+    }
+
+    #[test]
+    fn post_backup_pedal_harmony_and_fb_attach_to_cursor_onsets_not_retrostamped() {
+        // Modeled on `yczenie` m.9: note at onset 0 + note at onset 2 + <backup> +
+        // <pedal type="start"/> at onset 0 + <forward> + <pedal type="stop"/> at onset 2.
+        // Neither pedal may retro-stamp onto last_plain back-to-back at onset 0!
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>4</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>2</duration><voice>2</voice><type>half</type><staff>2</staff></note>
+      <note><pitch><step>G</step><octave>2</octave></pitch><duration>2</duration><voice>2</voice><type>half</type><staff>2</staff></note>
+      <backup><duration>4</duration></backup>
+      <direction placement="below">
+        <direction-type><pedal type="start" sign="yes"/></direction-type>
+        <staff>2</staff>
+      </direction>
+      <harmony>
+        <root><root-step>C</root-step></root>
+        <kind>major</kind>
+        <staff>1</staff>
+      </harmony>
+      <figured-bass>
+        <figure><figure-number>6</figure-number><suffix>natural</suffix></figure>
+        <staff>2</staff>
+      </figured-bass>
+      <forward><duration>2</duration></forward>
+      <direction placement="below">
+        <direction-type><pedal type="stop"/></direction-type>
+        <staff>2</staff>
+      </direction>
+      <harmony>
+        <root><root-step>G</root-step></root>
+        <kind>dominant</kind>
+        <staff>1</staff>
+      </harmony>
+      <figured-bass>
+        <figure><figure-number>5</figure-number></figure>
+        <staff>2</staff>
+      </figured-bass>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let events = bekern_events(xml).expect("import post-backup directions/harmony/fb");
+        assert_eq!(events.len(), 4);
+        // Staff 1: onset 0 has C, onset 2 has G7
+        let s1_0 = events.iter().find(|e| e.staff == 0 && (e.onset - 0.0).abs() < 1e-6).unwrap();
+        let s1_2 = events.iter().find(|e| e.staff == 0 && (e.onset - 2.0).abs() < 1e-6).unwrap();
+        assert_eq!(
+            s1_0.full.as_ref().map(|f| f.text_spans.clone()).unwrap_or_default(),
+            vec![("<harm>".to_string(), "C".to_string())]
+        );
+        assert_eq!(
+            s1_2.full.as_ref().map(|f| f.text_spans.clone()).unwrap_or_default(),
+            vec![("<harm>".to_string(), "G7".to_string())]
+        );
+        // Staff 2: onset 0 has pedal-start + 6n, onset 2 has pedal-stop + 5
+        let s2_0 = events.iter().find(|e| e.staff == 1 && (e.onset - 0.0).abs() < 1e-6).unwrap();
+        let s2_2 = events.iter().find(|e| e.staff == 1 && (e.onset - 2.0).abs() < 1e-6).unwrap();
+        assert_eq!(
+            s2_0.full.as_ref().map(|f| f.pedals.clone()).unwrap_or_default(),
+            vec!["pedal-start".to_string()]
+        );
+        assert_eq!(
+            s2_2.full.as_ref().map(|f| f.pedals.clone()).unwrap_or_default(),
+            vec!["pedal-stop".to_string()]
+        );
+        assert_eq!(
+            s2_0.full.as_ref().map(|f| f.text_spans.clone()).unwrap_or_default(),
+            vec![("<fb>".to_string(), "6n".to_string())]
+        );
+        assert_eq!(
+            s2_2.full.as_ref().map(|f| f.text_spans.clone()).unwrap_or_default(),
+            vec![("<fb>".to_string(), "5".to_string())]
+        );
+
+        // Also verify single-staff post-<backup> where a whole note sits at onset 0 in another voice:
+        // `yczenie` m.9 shape where last_plain is at onset 0 (whole note) after <backup>, followed by
+        // another <backup> + <pedal start> at 0 + <forward>2 + <pedal stop> at 2!
+        let xml_single = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type></note>
+      <backup><duration>4</duration></backup>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>2</voice><type>whole</type></note>
+      <backup><duration>4</duration></backup>
+      <direction placement="below">
+        <direction-type><pedal type="start" sign="yes"/></direction-type>
+      </direction>
+      <forward><duration>2</duration></forward>
+      <direction placement="below">
+        <direction-type><pedal type="stop"/></direction-type>
+      </direction>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let ev_single = bekern_events(xml_single).expect("import single-staff post-backup pedal");
+        let starts: Vec<f64> = ev_single
+            .iter()
+            .filter(|e| e.full.as_deref().is_some_and(|f| f.pedals.iter().any(|p| p == "pedal-start")))
+            .map(|e| e.onset)
+            .collect();
+        let stops: Vec<f64> = ev_single
+            .iter()
+            .filter(|e| e.full.as_deref().is_some_and(|f| f.pedals.iter().any(|p| p == "pedal-stop")))
+            .map(|e| e.onset)
+            .collect();
+        assert_eq!(starts, vec![0.0]);
+        assert_eq!(stops, vec![2.0]);
     }
 }

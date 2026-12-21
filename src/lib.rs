@@ -3643,39 +3643,23 @@ fn chord_suffix_to_kind_enum(suffix: &str) -> &'static str {
     }
 }
 
-fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
+fn parse_chord_symbol(raw: &str) -> Option<ParsedHarmony<'_>> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("N.C.") || s.eq_ignore_ascii_case("NC") {
-        return ParsedHarmony {
+        return Some(ParsedHarmony {
             root_step: 'C',
             root_alter: 0,
             suffix: std::borrow::Cow::Borrowed("N.C."),
             kind_enum: "none",
             bass: None,
             no_chord: true,
-        };
+        });
     }
     let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return ParsedHarmony {
-            root_step: 'C',
-            root_alter: 0,
-            suffix: std::borrow::Cow::Borrowed(""),
-            kind_enum: "major",
-            bass: None,
-            no_chord: false,
-        };
-    };
+    let first = chars.next()?;
     let root_step = first.to_ascii_uppercase();
     if !matches!(root_step, 'A'..='G') {
-        return ParsedHarmony {
-            root_step: 'C',
-            root_alter: 0,
-            suffix: std::borrow::Cow::Borrowed(s),
-            kind_enum: "other",
-            bass: None,
-            no_chord: false,
-        };
+        return None;
     }
     let (root_alter, rest) = parse_alter_prefix(chars.as_str());
     let (raw_suffix, bass) = if let Some(slash_idx) = rest.rfind('/') {
@@ -3690,20 +3674,22 @@ fn parse_chord_symbol(raw: &str) -> ParsedHarmony<'_> {
     };
     let suffix = normalize_chord_suffix_ascii(raw_suffix);
     let kind_enum = chord_suffix_to_kind_enum(suffix.as_ref());
-    ParsedHarmony {
+    Some(ParsedHarmony {
         root_step,
         root_alter,
         suffix,
         kind_enum,
         bass,
         no_chord: false,
-    }
+    })
 }
 
 /// Write a MuseScore 4 `<Harmony>` element using tonal pitch classes (`<root>`,
 /// optional `<name>`, optional `<base>`).
 fn write_mscx_harmony_xml(out: &mut String, raw: &str) {
-    let parsed = parse_chord_symbol(raw);
+    let Some(parsed) = parse_chord_symbol(raw) else {
+        return;
+    };
     out.push_str("          <Harmony>\n");
     if parsed.no_chord {
         out.push_str("            <name>N.C.</name>\n");
@@ -3835,6 +3821,16 @@ fn write_figured_bass_xml(out: &mut String, raw: &str, staff_num: Option<u32>) {
             (r, Some("cross"))
         } else if let Some(r) = rest.strip_suffix('\\') {
             (r, Some("back-slash"))
+        } else if let Some(r) = rest.strip_suffix("##").filter(|r| !r.is_empty()) {
+            (r, Some("double-sharp"))
+        } else if let Some(r) = rest.strip_suffix("bb").filter(|r| !r.is_empty()) {
+            (r, Some("flat-flat"))
+        } else if let Some(r) = rest.strip_suffix('#').filter(|r| !r.is_empty()) {
+            (r, Some("sharp"))
+        } else if let Some(r) = rest.strip_suffix('b').filter(|r| !r.is_empty()) {
+            (r, Some("flat"))
+        } else if let Some(r) = rest.strip_suffix('n').filter(|r| !r.is_empty()) {
+            (r, Some("natural"))
         } else {
             (rest, None)
         };
@@ -3987,7 +3983,9 @@ fn write_timed_event_xml(
             out.push_str("</direction>\n");
         }
         "harm" | "harmony" => {
-            let parsed = parse_chord_symbol(&ev.value);
+            let Some(parsed) = parse_chord_symbol(&ev.value) else {
+                return;
+            };
             if parsed.no_chord {
                 out.push_str("      <harmony><root><root-step text=\"\">C</root-step></root><kind text=\"N.C.\">none</kind>");
             } else {
@@ -4410,9 +4408,13 @@ fn push_voice_with_timed_events(
         if !s.chord {
             // Flush events at or before this note's onset right at `cur_off`.
             while ti < timed.len() && timed[ti].0 <= seg_off {
-                let delta = timed[ti].0 - cur_off;
-                let off = if delta > 0 { Some(delta) } else { None };
-                write_timed_event_xml(out, timed[ti].1, staff_num, off);
+                if !(is_percussion_clef(*active_clef_sign)
+                    && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony"))
+                {
+                    let delta = timed[ti].0 - cur_off;
+                    let off = if delta > 0 { Some(delta) } else { None };
+                    write_timed_event_xml(out, timed[ti].1, staff_num, off);
+                }
                 if timed[ti].1.kind == "clef" {
                     if let Some(sign) = timed[ti]
                         .1
@@ -4459,9 +4461,13 @@ fn push_voice_with_timed_events(
                         | "fb"
                 )
             {
-                let delta = timed[ti].0 - cur_off;
-                let off = if delta > 0 { Some(delta) } else { None };
-                write_timed_event_xml(out, timed[ti].1, staff_num, off);
+                if !(is_percussion_clef(*active_clef_sign)
+                    && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony"))
+                {
+                    let delta = timed[ti].0 - cur_off;
+                    let off = if delta > 0 { Some(delta) } else { None };
+                    write_timed_event_xml(out, timed[ti].1, staff_num, off);
+                }
                 ti += 1;
             }
         }
@@ -4487,7 +4493,11 @@ fn push_voice_with_timed_events(
         }
     }
     while ti < timed.len() {
-        write_timed_event_xml(out, timed[ti].1, staff_num, None);
+        if !(is_percussion_clef(*active_clef_sign)
+            && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony"))
+        {
+            write_timed_event_xml(out, timed[ti].1, staff_num, None);
+        }
         if timed[ti].1.kind == "clef" {
             if let Some(sign) = timed[ti]
                 .1
@@ -8277,7 +8287,14 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         for te in &a.timed_events {
                             let tick = (te.onset_beats * score.divisions as f64).round() as i64;
                             match te.kind.as_str() {
-                                "harm" | "harmony" => m_harms.push((tick, te.value.as_str())),
+                                "harm" | "harmony" => {
+                                    if !is_percussion_clef(cur_clef_sign)
+                                        && part.full.as_deref().and_then(|f| f.staff_lines)
+                                            != Some(1)
+                                    {
+                                        m_harms.push((tick, te.value.as_str()));
+                                    }
+                                }
                                 "inst-change" => {
                                     let nm = (!te.value.is_empty() && te.value != "inst-change")
                                         .then_some(te.value.as_str());
@@ -11706,7 +11723,7 @@ mod tests {
             ("C-(maj7)", 'C', 0, "-(maj7)", "major-minor"),
             ("G7", 'G', 0, "7", "dominant"),
         ] {
-            let p = parse_chord_symbol(raw);
+            let p = parse_chord_symbol(raw).unwrap();
             assert_eq!(p.root_step, exp_step, "raw={raw}");
             assert_eq!(p.root_alter, exp_alter, "raw={raw}");
             assert_eq!(p.suffix.as_ref(), exp_suffix, "raw={raw}");
@@ -12036,5 +12053,136 @@ mod tests {
             parse_metronome_tempo("Allegro (120)"),
             Some(("quarter", 0, "120", 120.0, Some("Allegro")))
         );
+    }
+
+    #[test]
+    fn figured_bass_suffix_accidentals_roundtrip_symmetrically() {
+        let cases = ["6n", "6#", "6b", "6##", "6bb", "#3", "6/5", "4/3"];
+        let mut ma_events = Vec::new();
+        let mut notes = Vec::new();
+        for (idx, fb) in cases.iter().enumerate() {
+            let m = idx as u32 + 1;
+            let onset = idx as f64 * 4.0;
+            notes.push(NoteInput::note("C4", onset, 4.0));
+            ma_events.push(MeasureAttr {
+                measure: m,
+                timed_events: vec![TimedEvent {
+                    onset_beats: 0.0,
+                    kind: "fb".to_string(),
+                    value: (*fb).to_string(),
+                }],
+                ..Default::default()
+            });
+        }
+        let input = ScoreInput {
+            title: Some("Figured Bass Suffixes".to_string()),
+            divisions: 480,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            notes,
+            measure_attrs: ma_events,
+            ..Default::default()
+        };
+        let (sc, mut losses) = parse_score(&input).expect("parse fb score");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(
+            xml.contains("<figured-bass><figure><figure-number>6</figure-number><suffix>natural</suffix></figure></figured-bass>"),
+            "6n must emit <figure-number>6</figure-number><suffix>natural</suffix>:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><figure-number>6</figure-number><suffix>sharp</suffix></figure></figured-bass>"),
+            "6# missing:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><figure-number>6</figure-number><suffix>flat</suffix></figure></figured-bass>"),
+            "6b missing:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><figure-number>6</figure-number><suffix>double-sharp</suffix></figure></figured-bass>"),
+            "6## missing:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><figure-number>6</figure-number><suffix>flat-flat</suffix></figure></figured-bass>"),
+            "6bb missing:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><prefix>sharp</prefix><figure-number>3</figure-number></figure></figured-bass>"),
+            "#3 missing:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><figure-number>6</figure-number></figure><figure><figure-number>5</figure-number></figure></figured-bass>"),
+            "6/5 missing:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><figure-number>4</figure-number></figure><figure><figure-number>3</figure-number></figure></figured-bass>"),
+            "4/3 missing:\n{xml}"
+        );
+
+        let re_evs = crate::musicxml_import::bekern_events(&xml).expect("reimport fb xml");
+        let re_fbs: Vec<String> = re_evs
+            .iter()
+            .filter_map(|ev| ev.full.as_deref())
+            .flat_map(|f| {
+                f.text_spans
+                    .iter()
+                    .filter(|(k, _)| k == "<fb>")
+                    .map(|(_, v)| v.clone())
+            })
+            .collect();
+        assert_eq!(
+            re_fbs,
+            cases.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn parse_chord_symbol_rejects_non_chord_sticking_and_preserves_valid_chords() {
+        assert!(parse_chord_symbol("R").is_none(), "snare sticking R must return None");
+        assert!(parse_chord_symbol("L").is_none(), "snare sticking L must return None");
+        assert!(parse_chord_symbol("").is_none(), "empty chord must return None");
+        assert!(parse_chord_symbol("   ").is_none(), "whitespace must return None");
+
+        let c = parse_chord_symbol("C").expect("C");
+        assert_eq!((c.root_step, c.root_alter, c.suffix.as_ref(), c.kind_enum, c.bass, c.no_chord), ('C', 0, "", "major", None, false));
+
+        let dm7 = parse_chord_symbol("Dm7").expect("Dm7");
+        assert_eq!((dm7.root_step, dm7.root_alter, dm7.suffix.as_ref(), dm7.kind_enum, dm7.bass, dm7.no_chord), ('D', 0, "m7", "minor-seventh", None, false));
+
+        let fshm7b5 = parse_chord_symbol("F#m7b5").expect("F#m7b5");
+        assert_eq!((fshm7b5.root_step, fshm7b5.root_alter, fshm7b5.suffix.as_ref(), fshm7b5.kind_enum, fshm7b5.bass, fshm7b5.no_chord), ('F', 1, "m7b5", "half-diminished", None, false));
+
+        let g7_b = parse_chord_symbol("G7/B").expect("G7/B");
+        assert_eq!((g7_b.root_step, g7_b.root_alter, g7_b.suffix.as_ref(), g7_b.kind_enum, g7_b.bass, g7_b.no_chord), ('G', 0, "7", "dominant", Some(('B', 0)), false));
+
+        let bb13s11 = parse_chord_symbol("Bb13#11").expect("Bb13#11");
+        assert_eq!((bb13s11.root_step, bb13s11.root_alter, bb13s11.suffix.as_ref(), bb13s11.kind_enum, bb13s11.bass, bb13s11.no_chord), ('B', -1, "13#11", "dominant-13th", None, false));
+
+        let nc = parse_chord_symbol("N.C.").expect("N.C.");
+        assert!(nc.no_chord);
+        assert_eq!(nc.kind_enum, "none");
+
+        // Exporting invalid harmony strings via MusicXML or MSCX must emit zero <harmony>/<Harmony>.
+        let input = ScoreInput {
+            title: Some("Snare Sticking No Harm".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            notes: vec![NoteInput::note("C4", 0.0, 4.0)],
+            measure_attrs: vec![MeasureAttr {
+                measure: 1,
+                timed_events: vec![
+                    TimedEvent { onset_beats: 0.0, kind: "harm".to_string(), value: "R".to_string() },
+                    TimedEvent { onset_beats: 1.0, kind: "harm".to_string(), value: "L".to_string() },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc, mut losses) = parse_score(&input).expect("parse");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(!xml.contains("<harmony"), "R/L must not fabricate <harmony>:\n{xml}");
+        let mscx = to_mscx(&sc, &mut LossTable::default());
+        assert!(!mscx.contains("<Harmony>"), "R/L must not fabricate <Harmony>:\n{mscx}");
     }
 }

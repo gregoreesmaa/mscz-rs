@@ -9521,6 +9521,37 @@ fn decode_inner(
 
     reconcile_tab_pitches(&mut parts, key_fifths);
 
+    fn is_unpitched_percussion_part(part: &PartInput) -> bool {
+        if part.clef_sign.is_some_and(|c| matches!(c, 'p' | 'P' | 'X')) {
+            return true;
+        }
+        if part.full.as_deref().and_then(|f| f.staff_lines) == Some(1) {
+            return true;
+        }
+        let non_rest: Vec<&NoteInput> = part.notes.iter().filter(|n| !n.rest).collect();
+        !non_rest.is_empty()
+            && non_rest.iter().all(|n| {
+                n.full
+                    .as_deref()
+                    .is_some_and(|f| f.unpitched && f.notehead.as_deref() != Some("nh-slash"))
+            })
+    }
+    let single_part_is_perc = parts.len() == 1 && is_unpitched_percussion_part(&parts[0]);
+    for part in &mut parts {
+        if is_unpitched_percussion_part(part) {
+            for ma in &mut part.measure_attrs {
+                ma.timed_events
+                    .retain(|te| !matches!(te.kind.as_str(), "harm" | "harmony"));
+            }
+        }
+    }
+    if single_part_is_perc {
+        for ma in &mut measure_attrs {
+            ma.timed_events
+                .retain(|te| !matches!(te.kind.as_str(), "harm" | "harmony"));
+        }
+    }
+
     // Compute exact LCM `<divisions>` from `SCORE_DIVISIONS` (480) and all
     // rational tuplet `actual` denominators present in the score so non-triplet
     // tuplets (e.g. 7:4, 9:8, 11:8, 13:8) convert to exact integer ticks
@@ -14680,6 +14711,55 @@ mod tests {
                 .any(|te| te.kind == "dir" && te.value == "@m1+2 literal"),
             "non-harm span should treat @m1+2 as literal text: {:?}",
             m1_dir.timed_events
+        );
+    }
+
+    #[test]
+    fn unpitched_percussion_staves_suppress_harm_emission() {
+        // 1. Single-staff lines-1 / percussion clef suppresses <harm>.
+        let stream_perc = "\
+            <schema:full> <part> <staff-def> lines-1 clef-p-2 key+0 time-4-4 \
+            voice-1 quarter B 4 quarter B 4 quarter B 4 quarter B 4 bar \
+            <harm> @0 C @1 G7 </text_span>";
+        let dec_perc = decode_bekern(stream_perc).expect("decode perc stream");
+        assert!(
+            dec_perc
+                .measure_attrs
+                .iter()
+                .flat_map(|a| a.timed_events.iter())
+                .all(|te| !matches!(te.kind.as_str(), "harm" | "harmony")),
+            "percussion staff must suppress <harm>: {:?}",
+            dec_perc.measure_attrs
+        );
+        let (sc_p, mut losses_p) = crate::parse_score(&dec_perc).expect("parse perc");
+        let xml_p = crate::to_musicxml(&sc_p, &mut losses_p);
+        assert!(!xml_p.contains("<harmony"), "percussion XML must not emit <harmony>:\n{xml_p}");
+
+        // 2. Multi-part: pitched Piano keeps <harm>, Snare (lines-1) suppresses <harm>.
+        let stream_multi = "\
+            <schema:full> \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Snare </text_span> <staff-def> lines-1 clef-p-2 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 unpitched whole B 4 bar \
+            <harm> @0 C @1 R </text_span>";
+        let dec_multi = super::decode_bekern_unmerged(stream_multi).expect("decode multi perc");
+        assert!(
+            dec_multi.parts[0]
+                .measure_attrs
+                .iter()
+                .flat_map(|a| a.timed_events.iter())
+                .any(|te| te.kind == "harm" && te.value == "C"),
+            "Piano must keep C harmony: {:?}",
+            dec_multi.parts[0].measure_attrs
+        );
+        assert!(
+            dec_multi.parts[1]
+                .measure_attrs
+                .iter()
+                .flat_map(|a| a.timed_events.iter())
+                .all(|te| !matches!(te.kind.as_str(), "harm" | "harmony")),
+            "Snare must suppress <harm>: {:?}",
+            dec_multi.parts[1].measure_attrs
         );
     }
 }
