@@ -67,6 +67,7 @@ pub mod lattice;
 pub mod mscx_import;
 pub mod musicxml_import;
 pub mod pitch;
+pub mod v5_canon;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
@@ -3699,6 +3700,17 @@ fn parse_chord_symbol(raw: &str) -> Option<ParsedHarmony<'_>> {
     })
 }
 
+fn write_mscx_harmony_event(out: &mut String, kind: &str, raw: &str) {
+    if kind == "harm_v5" {
+        let toks: Vec<&str> = raw.split_whitespace().collect();
+        if let Ok(parsed) = v5_canon::parse_harm_v5_tokens(&toks, true) {
+            v5_canon::write_harm_v5_mscx(out, &parsed);
+        }
+    } else {
+        write_mscx_harmony_xml(out, raw);
+    }
+}
+
 /// Write a MuseScore 4 `<Harmony>` element using tonal pitch classes (`<root>`,
 /// optional `<name>`, optional `<base>`).
 fn write_mscx_harmony_xml(out: &mut String, raw: &str) {
@@ -4035,6 +4047,12 @@ fn write_timed_event_xml(
             }
             out.push_str("</harmony>\n");
         }
+        "harm_v5" => {
+            let toks: Vec<&str> = ev.value.split_whitespace().collect();
+            if let Ok(parsed) = v5_canon::parse_harm_v5_tokens(&toks, true) {
+                v5_canon::write_harm_v5_musicxml(out, &parsed, offset_ticks, staff_num);
+            }
+        }
         "tempo" => {
             if let Some((unit, dots, pm_str, q_bpm, trailing)) = parse_metronome_tempo(&ev.value) {
                 let _ = write!(
@@ -4071,6 +4089,12 @@ fn write_timed_event_xml(
                     let _ = write!(out, "<staff>{st}</staff>");
                 }
                 out.push_str("</direction>\n");
+            }
+        }
+        "tempo_v5" => {
+            let toks: Vec<&str> = ev.value.split_whitespace().collect();
+            if let Ok(parsed) = v5_canon::parse_tempo_v5_tokens(&toks, true) {
+                v5_canon::write_tempo_v5_musicxml(out, &parsed, offset_ticks, staff_num);
             }
         }
         "dir" => {
@@ -4379,10 +4403,10 @@ fn dedup_timed_events<'a>(timed: &mut Vec<(i64, &'a TimedEvent)>) {
         std::collections::HashSet::new();
     timed.retain(|&(tick, te)| {
         let canon_kind: Option<&'static str> = match te.kind.as_str() {
-            "tempo" => Some("tempo"),
+            "tempo" | "tempo_v5" => Some("tempo"),
             "dir" => Some("dir"),
             "reh" => Some("reh"),
-            "harm" | "harmony" => Some("harm"),
+            "harm" | "harmony" | "harm_v5" => Some("harm"),
             "fret-grid" => Some("fret-grid"),
             "harp-pedal" => Some("harp-pedal"),
             "tempo-eq" => Some("tempo-eq"),
@@ -4428,7 +4452,7 @@ fn push_voice_with_timed_events(
             // Flush events at or before this note's onset right at `cur_off`.
             while ti < timed.len() && timed[ti].0 <= seg_off {
                 if !(is_percussion_clef(*active_clef_sign)
-                    && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony"))
+                    && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony" | "harm_v5"))
                 {
                     let delta = timed[ti].0 - cur_off;
                     let off = if delta > 0 { Some(delta) } else { None };
@@ -4467,9 +4491,11 @@ fn push_voice_with_timed_events(
                         | "pedal"
                         | "harm"
                         | "harmony"
+                        | "harm_v5"
                         | "fret-grid"
                         | "harp-pedal"
                         | "tempo"
+                        | "tempo_v5"
                         | "tempo-eq"
                         | "tempo-feel"
                         | "pvoice"
@@ -4481,7 +4507,7 @@ fn push_voice_with_timed_events(
                 )
             {
                 if !(is_percussion_clef(*active_clef_sign)
-                    && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony"))
+                    && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony" | "harm_v5"))
                 {
                     let delta = timed[ti].0 - cur_off;
                     let off = if delta > 0 { Some(delta) } else { None };
@@ -4513,7 +4539,7 @@ fn push_voice_with_timed_events(
     }
     while ti < timed.len() {
         if !(is_percussion_clef(*active_clef_sign)
-            && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony"))
+            && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony" | "harm_v5"))
         {
             write_timed_event_xml(out, timed[ti].1, staff_num, None);
         }
@@ -7235,6 +7261,12 @@ fn write_mscx_spanner_event(
 
 fn write_mscx_extra_event(out: &mut String, kind: &str, val: &str) {
     match kind {
+        "tempo_v5" => {
+            let toks: Vec<&str> = val.split_whitespace().collect();
+            if let Ok(parsed) = v5_canon::parse_tempo_v5_tokens(&toks, true) {
+                v5_canon::write_tempo_v5_mscx(out, &parsed);
+            }
+        }
         "tempo" => {
             if let Some((unit, dots, pm_str, q_bpm, trailing)) = parse_metronome_tempo(val) {
                 let bps = q_bpm / 60.0;
@@ -8255,7 +8287,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
 
                 // Collect measure-scoped harmony symbols, mid-bar instrument/transpose
                 // changes, deduplicated dynamics, and expressive/text timed events for voice 0.
-                let mut m_harms: Vec<(i64, &str)> = Vec::new();
+                let mut m_harms: Vec<(i64, &str, &str)> = Vec::new();
                 let mut m_inst_changes: Vec<(i64, Option<&str>, Option<(i32, i32)>)> = Vec::new();
                 let mut m_extra_events: Vec<(i64, &str, &str)> = Vec::new();
                 if vi == 0 {
@@ -8306,12 +8338,12 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         for te in &a.timed_events {
                             let tick = (te.onset_beats * score.divisions as f64).round() as i64;
                             match te.kind.as_str() {
-                                "harm" | "harmony" => {
+                                "harm" | "harmony" | "harm_v5" => {
                                     if !is_percussion_clef(cur_clef_sign)
                                         && part.full.as_deref().and_then(|f| f.staff_lines)
                                             != Some(1)
                                     {
-                                        m_harms.push((tick, te.value.as_str()));
+                                        m_harms.push((tick, te.kind.as_str(), te.value.as_str()));
                                     }
                                 }
                                 "inst-change" => {
@@ -8339,7 +8371,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                     "uc-close" => m_extra_events.push((tick, "dir", "tre corde")),
                                     _ => {}
                                 },
-                                "tempo" | "dir" | "reh" => {
+                                "tempo" | "tempo_v5" | "dir" | "reh" => {
                                     if !te.value.trim().is_empty() {
                                         m_extra_events.push((tick, te.kind.as_str(), te.value.as_str()));
                                     }
@@ -8348,13 +8380,13 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             }
                         }
                     }
-                    m_harms.sort_by_key(|&(off, _)| off);
+                    m_harms.sort_by_key(|&(off, _, _)| off);
                     {
-                        let mut seen_h: std::collections::HashSet<(i64, String)> =
+                        let mut seen_h: std::collections::HashSet<(i64, &str, String)> =
                             std::collections::HashSet::new();
-                        m_harms.retain(|&(off, val)| {
+                        m_harms.retain(|&(off, kind, val)| {
                             let norm = val.split_whitespace().collect::<Vec<_>>().join(" ");
-                            seen_h.insert((off, norm))
+                            seen_h.insert((off, kind, norm))
                         });
                     }
                     m_inst_changes.sort_by_key(|&(off, _, _)| off);
@@ -8385,7 +8417,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     && items.iter().all(|it| it.is_rest);
                 if is_mrep_bar {
                     while hi < m_harms.len() && m_harms[hi].0 <= 0 {
-                        write_mscx_harmony_xml(&mut out, m_harms[hi].1);
+                        write_mscx_harmony_event(&mut out, m_harms[hi].1, m_harms[hi].2);
                         hi += 1;
                     }
                     while ici < m_inst_changes.len() && m_inst_changes[ici].0 <= 0 {
@@ -8422,7 +8454,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     }
                     if vi == 0 {
                         while hi < m_harms.len() && m_harms[hi].0 <= item.off_ticks {
-                            write_mscx_harmony_xml(&mut out, m_harms[hi].1);
+                            write_mscx_harmony_event(&mut out, m_harms[hi].1, m_harms[hi].2);
                             hi += 1;
                         }
                         while ici < m_inst_changes.len() && m_inst_changes[ici].0 <= item.off_ticks {
@@ -8911,7 +8943,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
 
                 if vi == 0 {
                     while hi < m_harms.len() {
-                        write_mscx_harmony_xml(&mut out, m_harms[hi].1);
+                        write_mscx_harmony_event(&mut out, m_harms[hi].1, m_harms[hi].2);
                         hi += 1;
                     }
                     while ici < m_inst_changes.len() {

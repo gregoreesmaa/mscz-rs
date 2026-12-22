@@ -522,11 +522,15 @@ fn count_noteheads_in_slice(toks: &[String]) -> usize {
             }
             continue;
         }
-        if t == "<fret-grid>" || t == "<tempo-eq>" {
-            let closer = if t == "<fret-grid>" {
-                "</fret-grid>"
-            } else {
-                "</tempo-eq>"
+        if matches!(
+            t,
+            "<fret-grid>" | "<tempo-eq>" | "<harm-open>" | "<tempo-open>"
+        ) {
+            let closer = match t {
+                "<fret-grid>" => "</fret-grid>",
+                "<tempo-eq>" => "</tempo-eq>",
+                "<harm-open>" => "<harm-close>",
+                _ => "<tempo-close>",
             };
             i += 1;
             while i < toks.len() {
@@ -1637,10 +1641,19 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 }
                 continue;
             }
-            if tok == "<fret-grid>" || tok == "<tempo-eq>" || tok == "key-custom-open" {
+            if matches!(
+                tok,
+                "<fret-grid>"
+                    | "<tempo-eq>"
+                    | "key-custom-open"
+                    | "<harm-open>"
+                    | "<tempo-open>"
+            ) {
                 let closer = match tok {
                     "<fret-grid>" => "</fret-grid>",
                     "<tempo-eq>" => "</tempo-eq>",
+                    "<harm-open>" => "<harm-close>",
+                    "<tempo-open>" => "<tempo-close>",
                     _ => "key-custom-close",
                 };
                 idx += 1;
@@ -1887,6 +1900,7 @@ pub enum BekernDialect {
     V2,
     Full,
     FullV4,
+    FullV5,
 }
 
 fn emit_tuplet_start(out: &mut Vec<String>, ratio: (u32, u32), dialect: BekernDialect) {
@@ -1897,7 +1911,7 @@ fn emit_tuplet_start(out: &mut Vec<String>, ratio: (u32, u32), dialect: BekernDi
             out.push(ratio.0.to_string());
             out.push(ratio.1.to_string());
         }
-        BekernDialect::Full | BekernDialect::FullV4 => {
+        BekernDialect::Full | BekernDialect::FullV4 | BekernDialect::FullV5 => {
             out.push(format!("tup-open-{}:{}", ratio.0, ratio.1));
         }
     }
@@ -1907,7 +1921,10 @@ fn emit_tuplet_stop(out: &mut Vec<String>, dialect: BekernDialect) {
     out.push(
         match dialect {
             BekernDialect::V1 => "tuplet-stop",
-            BekernDialect::V2 | BekernDialect::Full | BekernDialect::FullV4 => "tup-close",
+            BekernDialect::V2
+            | BekernDialect::Full
+            | BekernDialect::FullV4
+            | BekernDialect::FullV5 => "tup-close",
         }
         .to_string(),
     );
@@ -2122,6 +2139,84 @@ fn emit_v4_inline_text_span(out: &mut Vec<String>, tag: &str, text: &str, v4: bo
     }
 }
 
+fn emit_full_text_spans(
+    out: &mut Vec<String>,
+    sys_text_spans: &mut Vec<(String, usize, String)>,
+    sys_note_idx: usize,
+    spans: &[(String, String, f64)],
+    v4: bool,
+    v5: bool,
+) {
+    if !v5 {
+        for (tag, text, _) in spans {
+            if !emit_v4_inline_text_span(out, tag, text, v4) {
+                sys_text_spans.push((tag.clone(), sys_note_idx, text.clone()));
+            }
+        }
+        return;
+    }
+
+    let mut tempo_items: Vec<&str> = Vec::new();
+    let mut harm_items: Vec<(f64, &str)> = Vec::new();
+    let mut other_items: Vec<(&str, &str)> = Vec::new();
+    for (tag, text, off) in spans {
+        match tag.as_str() {
+            "<tempo>" => tempo_items.push(text.as_str()),
+            "<harm>" => harm_items.push((*off, text.as_str())),
+            _ => other_items.push((tag.as_str(), text.as_str())),
+        }
+    }
+
+    if !tempo_items.is_empty() {
+        for route in super::v5_canon::canonicalize_tempo_items_v5(&tempo_items) {
+            match route {
+                super::v5_canon::TempoV5Routing::Native(p) => {
+                    out.push("<tempo-open>".to_string());
+                    out.extend(p.canonical_tokens());
+                    out.push("<tempo-close>".to_string());
+                }
+                super::v5_canon::TempoV5Routing::Split {
+                    native_met,
+                    prose_words,
+                } => {
+                    out.push("<tempo-open>".to_string());
+                    out.extend(native_met.canonical_tokens());
+                    out.push("<tempo-close>".to_string());
+                    sys_text_spans.push(("<tempo>".to_string(), sys_note_idx, prose_words));
+                }
+                super::v5_canon::TempoV5Routing::Prose(w) => {
+                    sys_text_spans.push(("<tempo>".to_string(), sys_note_idx, w));
+                }
+                super::v5_canon::TempoV5Routing::TempoEq(eq) => {
+                    out.push("<tempo-eq>".to_string());
+                    for w in eq.split_whitespace() {
+                        out.push(w.to_string());
+                    }
+                    out.push("</tempo-eq>".to_string());
+                }
+                super::v5_canon::TempoV5Routing::Drop => {}
+            }
+        }
+    }
+
+    if !harm_items.is_empty() {
+        harm_items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (off, text) in harm_items {
+            if let Some(p) = super::v5_canon::canonicalize_harmony_to_v5(text, off) {
+                out.push("<harm-open>".to_string());
+                out.extend(super::v5_canon::harm_v5_canonical_tokens(&p, true));
+                out.push("<harm-close>".to_string());
+            }
+        }
+    }
+
+    for (tag, text) in other_items {
+        if !emit_v4_inline_text_span(out, tag, text, v4) {
+            sys_text_spans.push((tag.to_string(), sys_note_idx, text.to_string()));
+        }
+    }
+}
+
 /// Flatten events + headers to bekern tokens. Returns the tokens and
 /// the skip count: grace rests (no engraved duration to steal) plus
 /// bar-overflow spacing rests (written rests starting at or past their
@@ -2163,6 +2258,14 @@ pub fn to_bekern_v4(
     to_bekern_inner(events, headers, BekernDialect::FullV4)
 }
 
+/// Flatten events + headers to `bekern_v5` tokens (native closed-set inline harmony and tempo/metronome).
+pub fn to_bekern_v5(
+    events: &[BekernNote],
+    headers: &[StaffHeader],
+) -> Result<(Vec<String>, usize), String> {
+    to_bekern_inner(events, headers, BekernDialect::FullV5)
+}
+
 /// Flatten events + headers using the selected [`BekernDialect`].
 pub fn to_bekern_with_dialect(
     events: &[BekernNote],
@@ -2179,10 +2282,17 @@ fn to_bekern_inner(
 ) -> Result<(Vec<String>, usize), String> {
     let v2 = matches!(
         dialect,
-        BekernDialect::V2 | BekernDialect::Full | BekernDialect::FullV4
+        BekernDialect::V2
+            | BekernDialect::Full
+            | BekernDialect::FullV4
+            | BekernDialect::FullV5
     );
-    let full = matches!(dialect, BekernDialect::Full | BekernDialect::FullV4);
-    let v4 = dialect == BekernDialect::FullV4;
+    let full = matches!(
+        dialect,
+        BekernDialect::Full | BekernDialect::FullV4 | BekernDialect::FullV5
+    );
+    let v4 = matches!(dialect, BekernDialect::FullV4 | BekernDialect::FullV5);
+    let v5 = dialect == BekernDialect::FullV5;
     let mut heads: Vec<&StaffHeader> = headers.iter().collect();
     heads.sort_by_key(|h| h.staff);
     let mut out = Vec::with_capacity(events.len() * 4 + heads.len() * 3 + 16);
@@ -2369,7 +2479,7 @@ fn to_bekern_inner(
         std::collections::HashMap::new();
     let mut skipped_v4_dirs: std::collections::HashMap<(u32, u32), Vec<String>> =
         std::collections::HashMap::new();
-    let mut skipped_text_spans: std::collections::HashMap<(u32, u32), Vec<(String, String)>> =
+    let mut skipped_text_spans: std::collections::HashMap<(u32, u32), Vec<(String, String, f64)>> =
         std::collections::HashMap::new();
     let mut stash_skipped = |e: &BekernNote| {
         let ms = (e.measure, e.staff);
@@ -2506,10 +2616,19 @@ fn to_bekern_inner(
                     }
                 }
                 if !ef.text_spans.is_empty() {
-                    skipped_text_spans
-                        .entry(ms)
-                        .or_default()
-                        .extend(ef.text_spans.iter().cloned());
+                    let entry = skipped_text_spans.entry(ms).or_default();
+                    for (si, (tag, text)) in ef.text_spans.iter().enumerate() {
+                        let off = if tag == "<harm>" {
+                            ef.harm_offsets
+                                .iter()
+                                .find(|&&(i, _)| i == si)
+                                .map(|&(_, d)| d)
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        entry.push((tag.clone(), text.clone(), off));
+                    }
                 }
             }
         }
@@ -2963,11 +3082,27 @@ fn to_bekern_inner(
                 }
             }
             if let Some(ef) = e.full.as_deref() {
-                for (tag, text) in &ef.text_spans {
-                    if !emit_v4_inline_text_span(&mut out, tag, text, v4) {
-                        sys_text_spans.push((tag.clone(), sys_note_idx, text.clone()));
-                    }
+                let mut collected: Vec<(String, String, f64)> = Vec::with_capacity(ef.text_spans.len());
+                for (si, (tag, text)) in ef.text_spans.iter().enumerate() {
+                    let off = if tag == "<harm>" {
+                        ef.harm_offsets
+                            .iter()
+                            .find(|&&(i, _)| i == si)
+                            .map(|&(_, d)| d)
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    collected.push((tag.clone(), text.clone(), off));
                 }
+                emit_full_text_spans(
+                    &mut out,
+                    &mut sys_text_spans,
+                    sys_note_idx,
+                    &collected,
+                    v4,
+                    v5,
+                );
             }
             prev = Some((e.measure, e.onset, e.staff, e.voice, false, false, 0));
             continue;
@@ -3421,8 +3556,9 @@ fn to_bekern_inner(
                         && e.full.as_deref().is_some_and(|f| {
                             f.v4_directions.iter().any(|d| d == "nav-to-double-coda")
                         });
+                    let mut pending_full_spans: Vec<(String, String, f64)> = Vec::new();
                     if let Some(sts) = skipped_text_spans.remove(&ms) {
-                        for (tag, text) in sts {
+                        for (tag, text, off) in sts {
                             if (suppress_to_coda_dir
                                 && tag == "<dir>"
                                 && text.trim().eq_ignore_ascii_case("to coda"))
@@ -3433,13 +3569,11 @@ fn to_bekern_inner(
                             {
                                 continue;
                             }
-                            if !emit_v4_inline_text_span(&mut out, &tag, &text, v4) {
-                                sys_text_spans.push((tag, sys_note_idx, text));
-                            }
+                            pending_full_spans.push((tag, text, off));
                         }
                     }
                     if let Some(ef) = e.full.as_deref() {
-                        for (tag, text) in &ef.text_spans {
+                        for (si, (tag, text)) in ef.text_spans.iter().enumerate() {
                             if (suppress_to_coda_dir
                                 && tag == "<dir>"
                                 && text.trim().eq_ignore_ascii_case("to coda"))
@@ -3450,10 +3584,27 @@ fn to_bekern_inner(
                             {
                                 continue;
                             }
-                            if !emit_v4_inline_text_span(&mut out, tag, text, v4) {
-                                sys_text_spans.push((tag.clone(), sys_note_idx, text.clone()));
-                            }
+                            let off = if tag == "<harm>" {
+                                ef.harm_offsets
+                                    .iter()
+                                    .find(|&&(i, _)| i == si)
+                                    .map(|&(_, d)| d)
+                                    .unwrap_or(0.0)
+                            } else {
+                                0.0
+                            };
+                            pending_full_spans.push((tag.clone(), text.clone(), off));
                         }
+                    }
+                    if !pending_full_spans.is_empty() {
+                        emit_full_text_spans(
+                            &mut out,
+                            &mut sys_text_spans,
+                            sys_note_idx,
+                            &pending_full_spans,
+                            v4,
+                            v5,
+                        );
                     }
                 }
             };

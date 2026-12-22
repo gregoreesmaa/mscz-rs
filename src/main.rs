@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use mscz::{
-    bekern::{to_bekern, to_bekern_full, to_bekern_v2, to_bekern_v4},
+    bekern::{to_bekern, to_bekern_full, to_bekern_v2, to_bekern_v4, to_bekern_v5},
     decode::{
         decode_bekern, decode_bekern_unmerged, decode_bekern_with_errata,
     },
@@ -167,6 +167,9 @@ struct BekernArgs {
     /// Emit `bekern_v4` (opt-in Phase-6..8 closed-set musical notation additions).
     #[arg(long = "v4", alias = "full-v4", default_value_t = false, conflicts_with = "v2")]
     full_v4: bool,
+    /// Emit `bekern_v5` (native closed-set inline harmony and tempo/metronome).
+    #[arg(long = "v5", alias = "full-v5", default_value_t = false, conflicts_with = "v2")]
+    full_v5: bool,
 }
 
 #[derive(Args, Debug)]
@@ -736,7 +739,9 @@ fn cmd_bekern(a: &BekernArgs) -> Result<(), Err> {
     } else {
         staff_headers(&xml).map_err(|e| format!("{}: {e}", a.input.display()))?
     };
-    let (toks, graces) = if a.full_v4 {
+    let (toks, graces) = if a.full_v5 {
+        to_bekern_v5(&events, &headers)
+    } else if a.full_v4 {
         to_bekern_v4(&events, &headers)
     } else if a.full {
         to_bekern_full(&events, &headers)
@@ -1243,10 +1248,75 @@ mod cli_tests {
             v2: false,
             full: false,
             full_v4: true,
+            full_v5: false,
         })
         .expect("cmd_bekern --v4 succeeds");
         let emitted = fs::read_to_string(out_dir.join("v4test-bekern.txt")).expect("read bekern");
         assert!(emitted.contains("dyn-sp"), "missing dyn-sp: {emitted}");
         assert!(emitted.contains("bar-rest-hidden"), "missing bar-rest-hidden: {emitted}");
+    }
+
+    #[test]
+    fn bekern_cli_accepts_v5_and_full_v5_flags_and_emits_v5_tokens() {
+        let cli_v5 = Cli::try_parse_from([
+            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s", "--v5",
+        ])
+        .expect("parse --v5");
+        match cli_v5.cmd {
+            Cmd::Bekern(a) => assert!(a.full_v5),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+        let cli_alias = Cli::try_parse_from([
+            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s", "--full-v5",
+        ])
+        .expect("parse --full-v5 alias");
+        match cli_alias.cmd {
+            Cmd::Bekern(a) => assert!(a.full_v5),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let dir = scratch_dir("cli-v5");
+        let xml_path = dir.join("score.musicxml");
+        fs::write(
+            &xml_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="above">
+        <direction-type><words>Med. Jazz</words></direction-type>
+        <direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>140</per-minute></metronome></direction-type>
+      </direction>
+      <harmony><root><root-step>A</root-step></root><kind text="-7">minor-seventh</kind></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice></note>
+    </measure>
+  </part>
+</score-partwise>"#,
+        )
+        .expect("write xml");
+        let out_dir = dir.join("out");
+        cmd_bekern(&BekernArgs {
+            input: xml_path,
+            out: out_dir.clone(),
+            page: Some(1),
+            measures: None,
+            stem: "v5test".to_string(),
+            v2: false,
+            full: false,
+            full_v4: false,
+            full_v5: true,
+        })
+        .expect("cmd_bekern --v5 succeeds");
+        let emitted = fs::read_to_string(out_dir.join("v5test-bekern.txt")).expect("read bekern");
+        assert!(emitted.contains("<tempo-open> tempo-med tempo-jazz tempo-unit-quarter bpm-1 bpm-4 bpm-0 <tempo-close>"), "missing v5 tempo: {emitted}");
+        assert!(emitted.contains("<harm-open> harm-root-A harm-qual-min harm-ext-7 <harm-close>"), "missing v5 harm: {emitted}");
+        assert!(!emitted.contains("<harm>"), "v5 must not emit legacy <harm>: {emitted}");
     }
 }

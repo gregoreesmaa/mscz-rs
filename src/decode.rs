@@ -1184,13 +1184,21 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
         }
         if matches!(
             tok,
-            "<fret-grid>" | "<tempo-eq>" | "key-custom-open" | "volta-open" | "time-open"
+            "<fret-grid>"
+                | "<tempo-eq>"
+                | "key-custom-open"
+                | "volta-open"
+                | "time-open"
+                | "<harm-open>"
+                | "<tempo-open>"
         ) {
             let closer = match tok {
                 "<fret-grid>" => "</fret-grid>",
                 "<tempo-eq>" => "</tempo-eq>",
                 "key-custom-open" => "key-custom-close",
                 "volta-open" => "volta-close",
+                "<harm-open>" => "<harm-close>",
+                "<tempo-open>" => "<tempo-close>",
                 _ => "time-close",
             };
             j += 1;
@@ -1343,7 +1351,9 @@ fn span_has_closer_before_boundary(toks: &[&str], start: usize) -> bool {
             || matches!(
                 tk,
                 "<harm>"
+                    | "<harm-open>"
                     | "<tempo>"
+                    | "<tempo-open>"
                     | "<dir>"
                     | "<reh>"
                     | "<fb>"
@@ -6917,6 +6927,124 @@ fn decode_inner(
             }
             continue;
         }
+        if t == "<harm-open>" {
+            i += 1;
+            let mut inner: Vec<&str> = Vec::new();
+            let mut closed = false;
+            while i < toks.len() {
+                let tk = toks[i];
+                if tk == "<harm-close>" {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                if matches!(
+                    tk,
+                    "<sys>" | "<page>" | "<eos>" | "<harm-open>" | "<tempo-open>" | "<staff>"
+                ) || is_barline_token(tk)
+                {
+                    break;
+                }
+                inner.push(tk);
+                i += 1;
+            }
+            if !closed {
+                if lenient {
+                    warnings.unclosed_spans += 1;
+                } else {
+                    return Err(format!("unclosed <harm-open> in measure {measure}"));
+                }
+            }
+            match crate::v5_canon::parse_harm_v5_tokens(&inner, lenient) {
+                Ok(parsed) => {
+                    let target_seg = resolve_target_seg(&toks, i, seg);
+                    let base_onset = voices.get(target_seg).copied().unwrap_or(0.0);
+                    let onset_beats = base_onset + parsed.offset_beats.unwrap_or(0.0);
+                    let eff_st = sys_staff_map
+                        .as_ref()
+                        .and_then(|m| m.get(cur_staff_idx).copied())
+                        .unwrap_or(cur_staff_idx);
+                    let explicit_st = stream_has_explicit_staff.then_some(eff_st);
+                    let val = crate::v5_canon::harm_v5_canonical_tokens(&parsed, false).join(" ");
+                    let te = TimedEvent {
+                        onset_beats,
+                        kind: "harm_v5".to_string(),
+                        value: val,
+                    };
+                    if !is_multistaff_stream {
+                        attr_for(&mut measure_attrs, measure + 1)
+                            .timed_events
+                            .push(te);
+                    } else {
+                        seg_timed.push((measure, explicit_st, target_seg, te));
+                    }
+                }
+                Err(e) if lenient => {
+                    warnings.skipped_tokens += inner.len().max(1);
+                    let _ = e;
+                }
+                Err(e) => {
+                    return Err(format!("invalid <harm-open> span in measure {measure}: {e}"));
+                }
+            }
+            continue;
+        }
+        if t == "<tempo-open>" {
+            i += 1;
+            let mut inner: Vec<&str> = Vec::new();
+            let mut closed = false;
+            while i < toks.len() {
+                let tk = toks[i];
+                if tk == "<tempo-close>" {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                if matches!(
+                    tk,
+                    "<sys>" | "<page>" | "<eos>" | "<harm-open>" | "<tempo-open>" | "<staff>"
+                ) || is_barline_token(tk)
+                {
+                    break;
+                }
+                inner.push(tk);
+                i += 1;
+            }
+            if !closed {
+                if lenient {
+                    warnings.unclosed_spans += 1;
+                } else {
+                    return Err(format!("unclosed <tempo-open> in measure {measure}"));
+                }
+            }
+            match crate::v5_canon::parse_tempo_v5_tokens(&inner, lenient) {
+                Ok(parsed) => {
+                    let target_seg = resolve_target_seg(&toks, i, seg);
+                    let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
+                    let val = parsed.canonical_tokens().join(" ");
+                    let te = TimedEvent {
+                        onset_beats,
+                        kind: "tempo_v5".to_string(),
+                        value: val,
+                    };
+                    if !is_multistaff_stream {
+                        attr_for(&mut measure_attrs, measure + 1)
+                            .timed_events
+                            .push(te);
+                    } else {
+                        seg_timed.push((measure, Some(0), 0, te));
+                    }
+                }
+                Err(e) if lenient => {
+                    warnings.skipped_tokens += inner.len().max(1);
+                    let _ = e;
+                }
+                Err(e) => {
+                    return Err(format!("invalid <tempo-open> span in measure {measure}: {e}"));
+                }
+            }
+            continue;
+        }
         if t == "<fret-grid>" || t == "<tempo-eq>" {
             let closer = if t == "<fret-grid>" {
                 "</fret-grid>"
@@ -6968,7 +7096,12 @@ fn decode_inner(
             }
             continue;
         }
-        if t == "</fret-grid>" || t == "</tempo-eq>" || t == "key-custom-close" || t == "volta-close"
+        if t == "</fret-grid>"
+            || t == "</tempo-eq>"
+            || t == "key-custom-close"
+            || t == "volta-close"
+            || t == "<harm-close>"
+            || t == "<tempo-close>"
         {
             if lenient {
                 warnings.orphan_closers += 1;
@@ -9842,7 +9975,9 @@ fn decode_inner(
             });
         }
         for (m, explicit_st, s_idx, te) in seg_timed {
-            let st = if te.kind == "fb" && explicit_st.is_none() {
+            let st = if te.kind == "tempo_v5" {
+                0
+            } else if te.kind == "fb" && explicit_st.is_none() {
                 fb_bass_staff.unwrap_or_else(|| map_staff_seg(m, explicit_st, s_idx))
             } else {
                 map_staff_seg(m, explicit_st, s_idx)
@@ -10050,7 +10185,9 @@ fn decode_inner(
             });
         }
         for (m, explicit_st, s_idx, te) in seg_timed {
-            let st = if te.kind == "fb" && explicit_st.is_none() {
+            let st = if te.kind == "tempo_v5" {
+                0
+            } else if te.kind == "fb" && explicit_st.is_none() {
                 fb_bass_staff.unwrap_or_else(|| staff_of(m, s_idx))
             } else {
                 explicit_st

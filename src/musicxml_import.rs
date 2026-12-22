@@ -1038,11 +1038,15 @@ pub struct FullBekernNoteExt {
     /// `bekern_v4` opt-in direction tokens (`hairpin-niente`, `dashes-*`, `pedal-line-*`, `perc-damp*`, `nav-*`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub v4_directions: Vec<String>,
-    // Layer 3
+    /// Layer 3
     /// `(verse, syllabic_token, text)`
     pub lyrics: Vec<(u32, String, String)>,
     /// `(block_tag, text)` e.g. `("<harm>", "Cmaj7")`
     pub text_spans: Vec<(String, String)>,
+    /// Relative beat offsets (`(text_spans_idx, delta_beats > 0)`) for `<harm>`
+    /// entries attached to a sustaining note or `bar-rest` (`beKern v5` `harm-off-*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harm_offsets: Vec<(usize, f64)>,
 }
 
 /// First-seen header per document-global staff: initial clef, key and
@@ -1854,6 +1858,52 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                 }
                 search(None)
             };
+            let find_harm_target_note_idx = |out: &[BekernNote],
+                                             start_len: usize,
+                                             target_beats: f64,
+                                             target_global_staff: Option<u32>|
+             -> Option<usize> {
+                if start_len >= out.len() {
+                    return None;
+                }
+                let search = |filter_staff: Option<u32>| -> Option<usize> {
+                    // 1. Exact onset match (prefer smallest voice).
+                    let mut exact: Option<(usize, u32)> = None;
+                    // 2. Sustaining note/rest containing `target_beats` (`ev.onset < target_beats < ev.onset + dur`).
+                    let mut containing: Option<(usize, f64, u32)> = None;
+                    for (k, ev) in out[start_len..].iter().enumerate() {
+                        if let Some(st) = filter_staff {
+                            if ev.staff != st {
+                                continue;
+                            }
+                        }
+                        let idx = start_len + k;
+                        if (ev.onset - target_beats).abs() <= 1e-3 {
+                            if exact.is_none_or(|(_, bv)| ev.voice < bv) {
+                                exact = Some((idx, ev.voice));
+                            }
+                        } else if ev.onset <= target_beats + 1e-3
+                            && (ev.measure_rest || target_beats < ev.onset + ev.dur_beats - 1e-3)
+                        {
+                            let delta = (target_beats - ev.onset).max(0.0);
+                            if containing.is_none_or(|(_, bd, bv)| {
+                                delta + 1e-6 < bd || ((delta - bd).abs() <= 1e-6 && ev.voice < bv)
+                            }) {
+                                containing = Some((idx, delta, ev.voice));
+                            }
+                        }
+                    }
+                    exact
+                        .map(|(i, _)| i)
+                        .or_else(|| containing.map(|(i, _, _)| i))
+                };
+                if let Some(st) = target_global_staff {
+                    if let Some(idx) = search(Some(st)) {
+                        return Some(idx);
+                    }
+                }
+                search(None)
+            };
             let push_dir_to_pend = |d: DirEv,
                                     pend_dyn: &mut Option<String>,
                                     pend_v2_dyn: &mut Option<String>,
@@ -2098,14 +2148,22 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         let gstaff = staff.map(|s| staff_base + s.max(1) - 1);
                         if offset < 0 {
                             let target_beats = round3((cursor + offset).max(0) as f64 / div);
-                            if let Some(idx) =
+                            let idx_opt = if tag == "<harm>" {
+                                find_harm_target_note_idx(&out, meas_start_len, target_beats, gstaff)
+                                    .or_else(|| find_target_note_idx(&out, meas_start_len, target_beats, gstaff))
+                            } else {
                                 find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
-                            {
-                                out[idx]
+                            };
+                            if let Some(idx) = idx_opt {
+                                let delta = round3((target_beats - out[idx].onset).max(0.0));
+                                let f = out[idx]
                                     .full
-                                    .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()))
-                                    .text_spans
-                                    .push((tag.to_string(), text));
+                                    .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()));
+                                let sp_idx = f.text_spans.len();
+                                f.text_spans.push((tag.to_string(), text));
+                                if tag == "<harm>" && delta > 1e-3 {
+                                    f.harm_offsets.push((sp_idx, delta));
+                                }
                             } else {
                                 pend_text_spans.push((tag.to_string(), text));
                             }
@@ -2556,14 +2614,22 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
             for (t_ticks, st_opt, tag, text) in deferred_text_spans.drain(..) {
                 let target_beats = round3(t_ticks.max(0) as f64 / div);
                 let gstaff = st_opt.map(|s| staff_base + s.max(1) - 1);
-                if let Some(idx) =
+                let idx_opt = if tag == "<harm>" {
+                    find_harm_target_note_idx(&out, meas_start_len, target_beats, gstaff)
+                        .or_else(|| find_target_note_idx(&out, meas_start_len, target_beats, gstaff))
+                } else {
                     find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
-                {
-                    out[idx]
+                };
+                if let Some(idx) = idx_opt {
+                    let delta = round3((target_beats - out[idx].onset).max(0.0));
+                    let f = out[idx]
                         .full
-                        .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()))
-                        .text_spans
-                        .push((tag, text));
+                        .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()));
+                    let sp_idx = f.text_spans.len();
+                    f.text_spans.push((tag.clone(), text));
+                    if tag == "<harm>" && delta > 1e-3 {
+                        f.harm_offsets.push((sp_idx, delta));
+                    }
                 } else {
                     pend_text_spans.push((tag, text));
                 }
@@ -2618,13 +2684,26 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                     let mut carry_bleft = prev_events.iter().find_map(|e| e.barline_left.clone()).or_else(|| pend_bleft.take());
                     let mut carry_bright = prev_events.iter().rev().find_map(|e| e.barline_right.clone());
                     let mut carry_volta = prev_events.iter().find_map(|e| e.volta.clone()).or_else(|| pend_volta.take());
-                    let mut carry_text_spans: Vec<(String, String)> = Vec::new();
+                    let mut carry_text_spans: Vec<(String, String, f64)> = Vec::new();
                     for pe in &prev_events {
                         if let Some(ef) = pe.full.as_deref() {
-                            carry_text_spans.extend(ef.text_spans.iter().cloned());
+                            for (si, (tag, txt)) in ef.text_spans.iter().enumerate() {
+                                let off = if tag == "<harm>" {
+                                    ef.harm_offsets
+                                        .iter()
+                                        .find(|&&(i, _)| i == si)
+                                        .map(|&(_, d)| d)
+                                        .unwrap_or(0.0)
+                                } else {
+                                    0.0
+                                };
+                                carry_text_spans.push((tag.clone(), txt.clone(), pe.onset + off));
+                            }
                         }
                     }
-                    carry_text_spans.append(&mut pend_text_spans);
+                    for (tag, txt) in pend_text_spans.drain(..) {
+                        carry_text_spans.push((tag, txt, 0.0));
+                    }
                     let mut carry_mrep = prev_events
                         .iter()
                         .find_map(|e| e.full.as_deref().and_then(|f| f.measure_repeat))
@@ -2650,7 +2729,17 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             f_ext.measure_repeat = carry_mrep.take();
                             f_ext.slash_style = carry_slash_style.take();
                             f_ext.slash_use_stems = carry_slash_use_stems;
-                            f_ext.text_spans = std::mem::take(&mut carry_text_spans);
+                        }
+                        for (tag, txt, abs_beats) in &carry_text_spans {
+                            let target_b = abs_beats.floor().clamp(0.0, (n_beats - 1) as f64) as usize;
+                            if target_b == beat_idx {
+                                let sp_i = f_ext.text_spans.len();
+                                f_ext.text_spans.push((tag.clone(), txt.clone()));
+                                let resid = round3((abs_beats - beat_idx as f64).max(0.0));
+                                if tag == "<harm>" && resid > 1e-3 {
+                                    f_ext.harm_offsets.push((sp_i, resid));
+                                }
+                            }
                         }
                         out.push(BekernNote {
                             measure,
@@ -3981,11 +4070,12 @@ fn normalize_harmony_accidentals(s: &str) -> String {
         .replace('♭', "b")
         .replace('♯', "#")
         .replace('♮', "n")
-        .replace(['Δ', '∆'], "maj")
+        .replace(['Δ', '∆', '△', '▵'], "maj")
         .replace("ø7", "m7b5")
         .replace("Ø7", "m7b5")
-        .replace(['ø', 'Ø'], "m7b5")
-        .replace(['°', 'º'], "dim")
+        .replace("⌀7", "m7b5")
+        .replace(['ø', 'Ø', '⌀'], "m7b5")
+        .replace(['°', 'º', '˚'], "dim")
         .replace(['−', '–', '—'], "-")
 }
 
@@ -4032,8 +4122,12 @@ fn strip_harmony_root<'a>(txt: &'a str, root_step: &str, root_alter: &str) -> &'
                                     | 'º'
                                     | 'ø'
                                     | 'Ø'
+                                    | '⌀'
+                                    | '˚'
                                     | 'Δ'
                                     | '∆'
+                                    | '△'
+                                    | '▵'
                                     | '('
                                     | '/'
                             )
@@ -4135,7 +4229,13 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
             "none" | "other" | _ => String::new(),
         }
     };
-    let suffix_norm = normalize_harmony_accidentals(&suffix);
+    let mut suffix_norm = normalize_harmony_accidentals(&suffix);
+    if kind_val.as_deref().map(str::trim) == Some("major-seventh")
+        && suffix_norm == "maj"
+        && suffix.contains(['Δ', '∆', '△', '▵'])
+    {
+        suffix_norm = "maj7".to_string();
+    }
     let mut out = format!("{root_str}{suffix_norm}");
     for deg in blocks_inclusive(s, "degree") {
         if is_hidden_element(deg) {
@@ -5805,6 +5905,7 @@ fn parse_direction(s: &str) -> DirEv {
         }
     }
     if !words_parts.is_empty() {
+        let has_metronome = !blocks_inclusive(s, "metronome").is_empty();
         let combined = words_parts.join(" ");
         let wt = combined.as_str();
         let wl = wt.to_ascii_lowercase();
@@ -5894,7 +5995,7 @@ fn parse_direction(s: &str) -> DirEv {
             if !navigation.iter().any(|n| n == "Fine") {
                 navigation.push("Fine".to_string());
             }
-        } else if wl == "swing" {
+        } else if wl == "swing" && !has_metronome {
             v4_directions.push("feel-swing".to_string());
         } else if wl == "straight" {
             v4_directions.push("feel-straight".to_string());
@@ -5916,22 +6017,55 @@ fn parse_direction(s: &str) -> DirEv {
             }
             text_spans.push(("<dir>".to_string(), wt.to_string()));
         } else if !wt.is_empty() {
-            let is_tempo = s.contains("<sound") && s.contains("tempo=")
+            let is_above = s.find('>').is_some_and(|q| {
+                attr_value(&s[..=q], "placement").as_deref() == Some("above")
+            });
+            let first_w = wl.split_whitespace().next().unwrap_or("");
+            let is_expr_only = matches!(
+                first_w,
+                "cresc." | "cresc" | "dim." | "dim" | "dolce" | "poco" | "espr." | "espressivo"
+                    | "legato" | "marcato" | "sotto" | "sempre" | "molto"
+            );
+            let is_tempo = has_metronome
+                || (s.contains("<sound") && s.contains("tempo="))
                 || matches!(
-                    wl.split_whitespace().next().unwrap_or(""),
+                    first_w,
                     "allegro"
                         | "andante"
                         | "adagio"
                         | "largo"
+                        | "larghetto"
                         | "presto"
+                        | "prestissimo"
                         | "moderato"
                         | "vivace"
+                        | "vivo"
                         | "lento"
                         | "allegretto"
                         | "andantino"
                         | "grave"
                         | "maestoso"
-                );
+                        | "rubato"
+                        | "langsam"
+                        | "massig"
+                        | "mäßig"
+                        | "mässig"
+                        | "lent"
+                )
+                || matches!(
+                    wl.trim_end_matches('.'),
+                    "tempo di marcia"
+                        | "tempo i"
+                        | "tempo 1"
+                        | "a tempo"
+                        | "in tempo"
+                        | "alla breve"
+                        | "med. jazz"
+                        | "medium swing"
+                        | "med. swing"
+                        | "molto tranquillo"
+                )
+                || (is_above && !is_expr_only);
             let tag = if is_tempo { "<tempo>" } else { "<dir>" };
             text_spans.push((tag.to_string(), wt.to_string()));
         }
