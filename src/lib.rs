@@ -2103,16 +2103,31 @@ fn write_notations_xml(
         }
     }
     if has_art {
+        let has_stacc = seg.note.articulations.iter().any(|a| a == "stacc");
+        let has_tenuto = seg.note.articulations.iter().any(|a| a == "tenuto");
+        let canonical_detached_legato = has_stacc && has_tenuto;
+        let mut emitted_detached_legato = false;
         out.push_str("<articulations>");
         for a in &seg.note.articulations {
             match a.as_str() {
+                "stacc" | "tenuto" if canonical_detached_legato => {
+                    if !emitted_detached_legato {
+                        out.push_str("<detached-legato/>");
+                        emitted_detached_legato = true;
+                    }
+                }
                 "stacc" => out.push_str("<staccato/>"),
                 "accent" => out.push_str("<accent/>"),
                 "marcato" => out.push_str("<strong-accent/>"),
                 "tenuto" => out.push_str("<tenuto/>"),
                 "art-staccatissimo" => out.push_str("<staccatissimo/>"),
                 "art-soft-accent" => out.push_str("<soft-accent/>"),
-                "art-detached-legato" => out.push_str("<detached-legato/>"),
+                "art-detached-legato" => {
+                    if !emitted_detached_legato {
+                        out.push_str("<detached-legato/>");
+                        emitted_detached_legato = true;
+                    }
+                }
                 "art-spiccato" => out.push_str("<spiccato/>"),
                 "art-scoop" => out.push_str("<scoop/>"),
                 "art-plop" => out.push_str("<plop/>"),
@@ -3744,6 +3759,7 @@ fn parse_metronome_tempo(val: &str) -> Option<(&'static str, usize, &str, f64, O
             "32nd" | "32" => ("32nd", 0.125),
             "64th" | "64" => ("64th", 0.0625),
             "128th" | "128" => ("128th", 0.03125),
+            "" if dots == 0 => ("quarter", 1.0),
             _ => return None,
         };
         let (pm_part, trailing) = match rhs.find(char::is_whitespace) {
@@ -3754,6 +3770,9 @@ fn parse_metronome_tempo(val: &str) -> Option<(&'static str, usize, &str, f64, O
             None => (rhs, None),
         };
         let pm = parse_metronome_bpm_str(pm_part)?;
+        if raw_unit.is_empty() && !(20.0..=300.0).contains(&pm) {
+            return None;
+        }
         let dot_mult = 2.0 - 0.5_f64.powi(dots as i32);
         return Some((unit, dots, pm_part, pm * unit_mult * dot_mult, trailing));
     }
@@ -12184,5 +12203,90 @@ mod tests {
         assert!(!xml.contains("<harmony"), "R/L must not fabricate <harmony>:\n{xml}");
         let mscx = to_mscx(&sc, &mut LossTable::default());
         assert!(!mscx.contains("<Harmony>"), "R/L must not fabricate <Harmony>:\n{mscx}");
+    }
+
+    #[test]
+    fn portato_staccato_tenuto_canonicalizes_to_detached_legato_in_musicxml() {
+        // 1. Co-occurring stacc + tenuto on the same note emits `<detached-legato/>`
+        //    instead of `<staccato/><tenuto/>`, while preserving other articulations
+        //    and leaving solo stacc / solo tenuto unchanged.
+        let mut n_portato = NoteInput::note("C4", 0.0, 1.0);
+        n_portato.articulations = vec!["stacc".to_string(), "tenuto".to_string()];
+        let mut n_portato_accent = NoteInput::note("D4", 1.0, 1.0);
+        n_portato_accent.articulations = vec![
+            "tenuto".to_string(),
+            "accent".to_string(),
+            "stacc".to_string(),
+            "art-detached-legato".to_string(),
+        ];
+        let mut n_stacc = NoteInput::note("E4", 2.0, 1.0);
+        n_stacc.articulations = vec!["stacc".to_string()];
+        let mut n_tenuto = NoteInput::note("F4", 3.0, 1.0);
+        n_tenuto.articulations = vec!["tenuto".to_string()];
+
+        let input = ScoreInput {
+            title: Some("Portato Canonicalization".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            notes: vec![n_portato, n_portato_accent, n_stacc, n_tenuto],
+            ..Default::default()
+        };
+        let (sc, mut losses) = parse_score(&input).expect("parse portato score");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert_eq!(xml.matches("<detached-legato/>").count(), 2, "expected 2 <detached-legato/>:\n{xml}");
+        assert_eq!(xml.matches("<staccato/>").count(), 1, "only E4 should emit <staccato/>:\n{xml}");
+        assert_eq!(xml.matches("<tenuto/>").count(), 1, "only F4 should emit <tenuto/>:\n{xml}");
+        assert_eq!(xml.matches("<accent/>").count(), 1, "D4 accent must survive:\n{xml}");
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+
+        // 2. Round-trip `musicxml -> bekern_v4 -> decode -> musicxml` preserves `<detached-legato/>`.
+        let evs = crate::musicxml_import::bekern_events(&xml).expect("reimport portato xml");
+        let hdrs = crate::musicxml_import::staff_headers(&xml).expect("reimport headers");
+        let (v4_toks, _) = crate::bekern::to_bekern_v4(&evs, &hdrs).expect("to_bekern_v4");
+        assert!(
+            v4_toks.iter().any(|t| t == "art-detached-legato"),
+            "expected art-detached-legato in v4 tokens: {v4_toks:?}"
+        );
+        let dec = crate::decode::decode_bekern_unmerged(&v4_toks.join(" ")).expect("decode v4");
+        let (sc2, mut l2) = parse_score(&dec).expect("parse roundtrip");
+        let xml2 = to_musicxml(&sc2, &mut l2);
+        assert_eq!(xml2.matches("<detached-legato/>").count(), 2, "roundtrip <detached-legato/>:\n{xml2}");
+        assert_eq!(xml2.matches("<staccato/>").count(), 1, "roundtrip <staccato/>:\n{xml2}");
+        assert_eq!(xml2.matches("<tenuto/>").count(), 1, "roundtrip <tenuto/>:\n{xml2}");
+    }
+
+    #[test]
+    fn metronome_tempo_missing_beat_unit_defaults_to_quarter_in_20_300_range() {
+        assert_eq!(parse_metronome_tempo("=189"), Some(("quarter", 0, "189", 189.0, None)));
+        assert_eq!(parse_metronome_tempo("= 20"), Some(("quarter", 0, "20", 20.0, None)));
+        assert_eq!(parse_metronome_tempo("=300"), Some(("quarter", 0, "300", 300.0, None)));
+        assert_eq!(
+            parse_metronome_tempo("=120 Vivace"),
+            Some(("quarter", 0, "120", 120.0, Some("Vivace")))
+        );
+        assert!(parse_metronome_tempo("=19").is_none());
+        assert!(parse_metronome_tempo("=301").is_none());
+        assert!(parse_metronome_tempo(".=120").is_none());
+
+        let bek = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-3-4 \
+            voice-1 quarter C 4 quarter D 4 quarter E 4 bar <tempo> @0 =189 </text_span>";
+        let (dec, _) = crate::decode::decode_bekern_unmerged_lenient(bek).expect("decode tempo =189");
+        let (sc, mut losses) = parse_score(&dec).expect("parse tempo =189");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(
+            xml.contains("<metronome><beat-unit>quarter</beat-unit><per-minute>189</per-minute></metronome>"),
+            "expected <metronome> for =189:\n{xml}"
+        );
+        assert!(
+            xml.contains("<sound tempo=\"189\"/>"),
+            "expected <sound tempo=\"189\"/>:\n{xml}"
+        );
+        assert!(
+            !xml.contains("<words>=189</words>"),
+            "must not fall back to <words>=189</words>:\n{xml}"
+        );
+        let issues = validate_musicxml(&xml);
+        assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
     }
 }

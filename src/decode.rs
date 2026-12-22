@@ -5496,7 +5496,12 @@ fn decode_inner(
             let mut saw_any_staff_def = false;
             while let Some(&tok) = toks.get(scan) {
                 let mut g = scan;
+                let prev_part_name = cur_grp_part_name.clone();
+                let prev_part_idx = cur_grp_part_idx;
+                let prev_group_sym = cur_grp_group_sym.clone();
                 let mut saw_part_or_staff_def = false;
+                let mut saw_staff_def = false;
+                let mut saw_part_name = false;
                 if tok == "<group>" {
                     saw_part_or_staff_def = true;
                     g += 1;
@@ -5520,6 +5525,7 @@ fn decode_inner(
                     cur_grp_part_name = None;
                     cur_grp_part_idx = Some(cur_grp_part_idx.map_or(0, |p| p + 1));
                     if toks.get(g) == Some(&"<part_name>") {
+                        saw_part_name = true;
                         g += 1;
                         let mut pwords: Vec<&str> = Vec::new();
                         while let Some(&ptk) = toks.get(g) {
@@ -5563,6 +5569,7 @@ fn decode_inner(
                 if toks.get(g) == Some(&"<staff-def>") {
                     saw_part_or_staff_def = true;
                     saw_any_staff_def = true;
+                    saw_staff_def = true;
                     g += 1;
                     if toks.get(g) == Some(&"<staff-ossia>") {
                         g += 1;
@@ -5597,11 +5604,17 @@ fn decode_inner(
                 {
                     g += 1;
                 }
+                let has_key_or_time_or_tr = toks.get(g).is_some_and(|s| {
+                    s.strip_prefix("key")
+                        .is_some_and(|r| r.parse::<i32>().is_ok())
+                        || s.starts_with("time-")
+                        || *s == "<transpose>"
+                });
                 let clef_tok: std::borrow::Cow<'_, str> =
                     if let Some(&ct) = toks.get(g).filter(|s| s.starts_with("clef-")) {
                         g += 1;
                         std::borrow::Cow::Borrowed(ct)
-                    } else if lenient && saw_part_or_staff_def {
+                    } else if lenient && (saw_staff_def || (saw_part_name && has_key_or_time_or_tr)) {
                         warnings.malformed_headers += 1;
                         let slot_idx = parsed_groups.len();
                         if let Some(&(sign, line, oct)) = leading_clefs.get(slot_idx) {
@@ -5616,6 +5629,19 @@ fn decode_inner(
                             std::borrow::Cow::Borrowed("clef-G-2")
                         }
                     } else {
+                        cur_grp_part_name = prev_part_name;
+                        cur_grp_part_idx = prev_part_idx;
+                        cur_grp_group_sym = prev_group_sym;
+                        if lenient && saw_part_or_staff_def {
+                            warnings.malformed_headers += 1;
+                            scan = g;
+                            if toks
+                                .get(scan)
+                                .is_some_and(|&s| matches!(s, "<group>" | "<part>" | "<staff-def>"))
+                            {
+                                continue;
+                            }
+                        }
                         break;
                     };
                 let key_tok = if let Some(&kt) = toks.get(g).filter(|s| {
@@ -6248,6 +6274,9 @@ fn decode_inner(
                         *bl = barlen;
                     }
                 }
+                i = scan;
+                continue;
+            } else if parsed_groups.is_empty() && scan > i {
                 i = scan;
                 continue;
             }
@@ -14761,5 +14790,61 @@ mod tests {
             "Snare must suppress <harm>: {:?}",
             dec_multi.parts[1].measure_attrs
         );
+    }
+
+    #[test]
+    fn orphan_part_token_without_staff_def_does_not_create_spurious_part() {
+        // 4-part string quartet where System 1 repeats the 4 `<part> <staff-def>` headers
+        // and then emits a stray `<part>` followed directly by `quarter F 4` (no `<staff-def>`).
+        let stream = "<schema:full> \
+            <part> <part_name> Violin I </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Violin II </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Viola </text_span> <staff-def> clef-C-3 key+0 time-4-4 \
+            <part> <part_name> Cello </text_span> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole E 4 <staff> voice-1 whole G 3 <staff> voice-1 whole C 3 bar \
+            <sys> \
+            <part> <part_name> Violin I </text_span> <staff-def> clef-G-2 key+0 \
+            <part> <part_name> Violin II </text_span> <staff-def> clef-G-2 key+0 \
+            <part> <part_name> Viola </text_span> <staff-def> clef-C-3 key+0 \
+            <part> <part_name> Cello </text_span> <staff-def> clef-F-4 key+0 \
+            <part> quarter F 4 quarter G 4 quarter A 4 quarter B 4 \
+            <staff> voice-1 whole D 4 <staff> voice-1 whole F 3 <staff> voice-1 whole G 2 bar";
+        let (dec, w) = super::decode_bekern_unmerged_lenient(stream)
+            .expect("orphan <part> without <staff-def> recovers in lenient mode");
+        assert!(w.malformed_headers >= 1, "expected malformed_headers warning: {w:?}");
+        assert_eq!(
+            dec.parts.len(),
+            4,
+            "orphan <part> must not create a spurious 5th part: {:?}",
+            dec.parts.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
+        let p0_pitches: Vec<&str> = dec.parts[0]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(p0_pitches, vec!["C5", "F4", "G4", "A4", "B4"]);
+
+        let (sc, mut losses) = crate::parse_score(&dec).expect("parse 4-part score");
+        assert_eq!(sc.parts.len(), 4, "MusicXML score must have exactly 4 parts");
+        let xml = crate::to_musicxml(&sc, &mut losses);
+        assert_eq!(xml.matches("<score-part ").count(), 4, "expected 4 <score-part>s:\n{xml}");
+
+        // Orphan `<part>` right after `<sys>` (before any `<staff-def>` in that header) also decodes cleanly.
+        let stream_leading_orphan = "<schema:full> \
+            <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            <sys> <part> quarter F 4 quarter G 4 half A 4 <staff> voice-1 whole D 3 bar";
+        let (dec2, w2) = super::decode_bekern_unmerged_lenient(stream_leading_orphan)
+            .expect("leading orphan <part> decodes");
+        assert!(w2.malformed_headers >= 1, "expected malformed_headers warning: {w2:?}");
+        assert_eq!(dec2.parts.len(), 2, "must stay 2 parts");
+        let p0_p2: Vec<&str> = dec2.parts[0]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(p0_p2, vec!["C5", "F4", "G4", "A4"]);
     }
 }
