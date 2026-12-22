@@ -2072,8 +2072,10 @@ fn align_named_cutaway_blocks(
                     cost += 50.0;
                 }
 
-                if !name_matches && canon_part_len[s] >= 2 {
+                if b_name.is_some() && !name_matches && canon_part_len[s] >= 2 {
                     cost += 40.0;
+                } else if b_name.is_none() && canon_part_len[s] >= 2 {
+                    cost += 2.0;
                 }
             }
 
@@ -2143,12 +2145,19 @@ fn align_named_cutaway_blocks(
                 if ps_min > ps_max {
                     continue;
                 }
+                let prev_unnamed = parsed_groups[vis_blocks[b - 1].0].part_name.is_none();
+                let cur_unnamed = parsed_groups[vis_blocks[b].0].part_name.is_none();
+                let gap_weight = if prev_unnamed && cur_unnamed { 5.0 } else { 0.0 };
                 let mut best_prev = ps_min;
                 let mut best_prev_val = inf;
                 for ps in ps_min..=ps_max {
-                    if dp[b - 1][ps] < best_prev_val {
-                        best_prev_val = dp[b - 1][ps];
-                        best_prev = ps;
+                    if dp[b - 1][ps].is_finite() {
+                        let gap = (s - (ps + prev_w)) as f64;
+                        let cand = dp[b - 1][ps] + gap_weight * gap;
+                        if cand < best_prev_val {
+                            best_prev_val = cand;
+                            best_prev = ps;
+                        }
                     }
                 }
                 if best_prev_val.is_finite() {
@@ -2191,6 +2200,576 @@ fn align_named_cutaway_blocks(
     run_dp(true)
         .or_else(|| run_dp(false))
         .unwrap_or_else(|| (0..n_vis).collect())
+}
+
+#[derive(Clone)]
+struct CanonStaffSpec {
+    clef: (char, u32, Option<i32>),
+    key: Option<i32>,
+    part_name: Option<String>,
+    part_idx: Option<u32>,
+    group_symbol: Option<String>,
+    staff_lines: Option<u32>,
+    staff_tuning: Option<String>,
+    transpose: Option<(i32, i32)>,
+}
+
+#[derive(Clone)]
+struct CanonPartBlock {
+    part_name: Option<String>,
+    staves: Vec<CanonStaffSpec>,
+}
+
+fn partition_canon_part_blocks(staves: &[CanonStaffSpec]) -> Vec<CanonPartBlock> {
+    let mut blocks = Vec::new();
+    let mut g = 0usize;
+    while g < staves.len() {
+        let mut end = g + 1;
+        if let Some(pi) = staves[g].part_idx {
+            while end < staves.len() && staves[end].part_idx == Some(pi) {
+                end += 1;
+            }
+        } else if staves[g].group_symbol.as_deref() == Some("brace")
+            && g + 1 < staves.len()
+            && staves[g + 1].part_idx.is_none()
+            && staves[g + 1].group_symbol.is_none()
+        {
+            end = g + 2;
+        }
+        let pname = staves[g..end]
+            .iter()
+            .find_map(|s| s.part_name.as_ref().cloned());
+        blocks.push(CanonPartBlock {
+            part_name: pname,
+            staves: staves[g..end].to_vec(),
+        });
+        g = end;
+    }
+    blocks
+}
+
+/// Parse a mid-piece / `<sys>` multi-staff header block starting at `start`.
+/// Returns `(parsed_groups, next_idx, malformed_count, saw_part_or_staff_def)`.
+fn parse_sys_header_groups<'a>(
+    toks: &[&'a str],
+    start: usize,
+    fallback_clefs: &[(char, u32, Option<i32>)],
+    lenient: bool,
+) -> (Vec<SysHeaderGroup<'a>>, usize, usize, bool) {
+    let mut scan = start;
+    let mut parsed_groups: Vec<SysHeaderGroup<'a>> = Vec::new();
+    let mut cur_grp_part_name: Option<String> = None;
+    let mut cur_grp_part_idx: Option<u32> = None;
+    let mut cur_grp_group_sym: Option<String> = None;
+    let mut saw_any_staff_def = false;
+    let mut saw_any_part_or_staff_def = false;
+    let mut malformed = 0usize;
+
+    while let Some(&tok) = toks.get(scan) {
+        let mut g = scan;
+        let prev_part_name = cur_grp_part_name.clone();
+        let prev_part_idx = cur_grp_part_idx;
+        let prev_group_sym = cur_grp_group_sym.clone();
+        let mut saw_part_or_staff_def = false;
+        let mut saw_staff_def = false;
+        let mut saw_part_name = false;
+
+        if tok == "<group>" {
+            saw_part_or_staff_def = true;
+            saw_any_part_or_staff_def = true;
+            g += 1;
+            if toks.get(g).is_some_and(|&s| {
+                matches!(
+                    s,
+                    "brace" | "bracket" | "barline" | "square" | "line" | "group-none"
+                )
+            }) {
+                cur_grp_group_sym = Some(if toks[g] == "group-none" {
+                    "none".to_string()
+                } else {
+                    toks[g].to_string()
+                });
+                g += 1;
+            }
+        }
+        if toks.get(g) == Some(&"<part>") {
+            saw_part_or_staff_def = true;
+            saw_any_part_or_staff_def = true;
+            g += 1;
+            cur_grp_part_name = None;
+            cur_grp_part_idx = Some(cur_grp_part_idx.map_or(0, |p| p + 1));
+        }
+        if toks.get(g) == Some(&"<part_name>") {
+            saw_part_name = true;
+            saw_part_or_staff_def = true;
+            saw_any_part_or_staff_def = true;
+            if cur_grp_part_idx.is_none() && prev_part_idx.is_some() {
+                cur_grp_part_idx = Some(prev_part_idx.unwrap_or(0) + 1);
+            }
+            g += 1;
+            let mut pwords: Vec<&str> = Vec::new();
+            while let Some(&ptk) = toks.get(g) {
+                g += 1;
+                if ptk == "</text_span>" {
+                    break;
+                }
+                if ptk.starts_with("clef-")
+                    || ptk.starts_with("time-")
+                    || ptk
+                        .strip_prefix("key")
+                        .is_some_and(|r| r.parse::<i32>().is_ok())
+                    || matches!(
+                        ptk,
+                        "<sys>"
+                            | "<page>"
+                            | "<eos>"
+                            | "<group>"
+                            | "<part>"
+                            | "<staff-def>"
+                            | "<transpose>"
+                            | "<part_name>"
+                            | "<sys_lyr>"
+                            | "<harm>"
+                            | "<tempo>"
+                            | "<dir>"
+                            | "<reh>"
+                            | "<fb>"
+                            | "<numeral>"
+                    )
+                {
+                    g -= 1;
+                    break;
+                }
+                pwords.push(ptk);
+            }
+            if !pwords.is_empty() {
+                cur_grp_part_name = Some(pwords.join(" "));
+            }
+        }
+        if toks.get(g) == Some(&"<group>") {
+            saw_part_or_staff_def = true;
+            saw_any_part_or_staff_def = true;
+            g += 1;
+            if toks.get(g).is_some_and(|&s| {
+                matches!(
+                    s,
+                    "brace" | "bracket" | "barline" | "square" | "line" | "group-none"
+                )
+            }) {
+                cur_grp_group_sym = Some(if toks[g] == "group-none" {
+                    "none".to_string()
+                } else {
+                    toks[g].to_string()
+                });
+                g += 1;
+            }
+        }
+        let mut staff_lines: Option<u32> = None;
+        let mut staff_tuning: Option<String> = None;
+        if toks.get(g) == Some(&"<staff-def>") {
+            saw_part_or_staff_def = true;
+            saw_any_part_or_staff_def = true;
+            saw_any_staff_def = true;
+            saw_staff_def = true;
+            g += 1;
+            if toks.get(g) == Some(&"<staff-ossia>") {
+                g += 1;
+            }
+            if let Some(&ls) = toks.get(g).filter(|s| {
+                s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
+            }) {
+                staff_lines = ls["lines-".len()..].parse::<u32>().ok().filter(|&n| n >= 1);
+                g += 1;
+            }
+            if let Some(&ts) = toks.get(g).filter(|s| is_tab_tuning_token(s)) {
+                staff_tuning = Some(ts.to_string());
+                g += 1;
+            }
+        }
+        if lenient
+            && saw_any_staff_def
+            && !parsed_groups.is_empty()
+            && !saw_part_or_staff_def
+            && toks.get(g) == Some(&"voice-1")
+            && toks.get(g + 1).is_some_and(|s| s.starts_with("clef-"))
+        {
+            malformed += 1;
+            g += 1;
+        }
+        if toks
+            .get(g)
+            .is_some_and(|&s| matches!(s, "clef-cue" | "clef-after-barline"))
+        {
+            g += 1;
+        }
+        let has_key_or_time_or_tr = toks.get(g).is_some_and(|s| {
+            s.strip_prefix("key")
+                .is_some_and(|r| r.parse::<i32>().is_ok())
+                || s.starts_with("time-")
+                || *s == "<transpose>"
+        });
+        let clef_tok: std::borrow::Cow<'_, str> =
+            if let Some(&ct) = toks.get(g).filter(|s| s.starts_with("clef-")) {
+                g += 1;
+                std::borrow::Cow::Borrowed(ct)
+            } else if lenient && (saw_staff_def || (saw_part_name && has_key_or_time_or_tr)) {
+                malformed += 1;
+                let slot_idx = parsed_groups.len();
+                if let Some(&(sign, line, oct)) = fallback_clefs.get(slot_idx) {
+                    std::borrow::Cow::Owned(format_clef_token(sign, line, oct))
+                } else if cur_grp_part_idx.is_some()
+                    && parsed_groups
+                        .last()
+                        .is_some_and(|prev| prev.part_idx == cur_grp_part_idx)
+                {
+                    std::borrow::Cow::Borrowed("clef-F-4")
+                } else {
+                    std::borrow::Cow::Borrowed("clef-G-2")
+                }
+            } else {
+                cur_grp_part_name = prev_part_name;
+                cur_grp_part_idx = prev_part_idx;
+                cur_grp_group_sym = prev_group_sym;
+                if lenient && saw_part_or_staff_def {
+                    malformed += 1;
+                    scan = g;
+                    if toks
+                        .get(scan)
+                        .is_some_and(|&s| matches!(s, "<group>" | "<part>" | "<staff-def>"))
+                    {
+                        continue;
+                    }
+                }
+                break;
+            };
+        let key_tok = if let Some(&kt) = toks.get(g).filter(|s| {
+            s.strip_prefix("key")
+                .is_some_and(|r| r.parse::<i32>().is_ok())
+        }) {
+            g += 1;
+            Some(kt)
+        } else {
+            None
+        };
+        let mut time_v4 = None;
+        let mut time_tok = None;
+        let mut time_tok2 = None;
+        if let Some((ts_v4, sym_v4, expr_v4, next_g)) = parse_time_v4_at(toks, g) {
+            time_v4 = Some((ts_v4, sym_v4, expr_v4));
+            g = next_g;
+        } else {
+            time_tok = if let Some(&tt) = toks.get(g).filter(|s| s.starts_with("time-")) {
+                g += 1;
+                Some(tt)
+            } else {
+                None
+            };
+            time_tok2 = if let (Some(tt1), Some(&tt2)) = (
+                time_tok,
+                toks.get(g).filter(|s| s.starts_with("time-")),
+            ) {
+                if tt2 != tt1 {
+                    g += 1;
+                    Some(tt2)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        }
+        let tr_tok = if toks.get(g) == Some(&"<transpose>") {
+            if let (Some(dia), Some(chr)) = (
+                toks.get(g + 1).and_then(|s| s.parse::<i32>().ok()),
+                toks.get(g + 2).and_then(|s| s.parse::<i32>().ok()),
+            ) {
+                g += 3;
+                Some((dia, chr))
+            } else {
+                g += 1;
+                None
+            }
+        } else {
+            None
+        };
+        if toks.get(g) == Some(&"<group-stop>") {
+            g += 1;
+        }
+        parsed_groups.push(SysHeaderGroup {
+            clef_tok,
+            key_tok,
+            time_tok,
+            time_tok2,
+            time_v4,
+            tr_tok,
+            part_name: cur_grp_part_name.clone(),
+            part_idx: cur_grp_part_idx,
+            group_symbol: cur_grp_group_sym.take(),
+            staff_lines,
+            staff_tuning,
+        });
+        scan = g;
+    }
+
+    (parsed_groups, scan, malformed, saw_any_part_or_staff_def)
+}
+
+fn sys_groups_to_canon_specs(groups: &[SysHeaderGroup<'_>]) -> Vec<CanonStaffSpec> {
+    groups
+        .iter()
+        .map(|g| CanonStaffSpec {
+            clef: parse_clef_token(g.clef_tok.as_ref()).unwrap_or(('G', 2, None)),
+            key: g
+                .key_tok
+                .and_then(|k| k.strip_prefix("key"))
+                .and_then(|r| r.parse::<i32>().ok()),
+            part_name: g.part_name.clone(),
+            part_idx: g.part_idx,
+            group_symbol: g.group_symbol.clone(),
+            staff_lines: g.staff_lines,
+            staff_tuning: g.staff_tuning.clone(),
+            transpose: g.tr_tok,
+        })
+        .collect()
+}
+
+/// Build the canonical ordered union of parts/staves across `Sys 0` and all
+/// subsequent `<sys>`/`<page>` headers so expanding cutaways (e.g. `Sys 0 = [Piano (2st)]`
+/// -> `Sys 1 = [Solo (1st), Piano (2st)]`) and shrinking cutaways (`7 -> 3`) both
+/// map against the full canonical part list from measure 0 onward.
+fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaffSpec>, bool) {
+    if systems.len() <= 1 || systems[0].is_empty() {
+        return (systems.first().cloned().unwrap_or_default(), false);
+    }
+    let blocks_per_sys: Vec<Vec<CanonPartBlock>> = systems
+        .iter()
+        .map(|s| partition_canon_part_blocks(s))
+        .collect();
+    let (anchor_idx, _) = systems
+        .iter()
+        .enumerate()
+        .max_by_key(|&(idx, sys)| {
+            let n_staves = sys.len();
+            let n_blocks = blocks_per_sys[idx].len();
+            let has_names = sys.iter().any(|s| s.part_name.is_some());
+            (n_staves, n_blocks, has_names, std::cmp::Reverse(idx))
+        })
+        .unwrap();
+
+    let mut canon_blocks = blocks_per_sys[anchor_idx].clone();
+    let anchor_staves = systems[anchor_idx].len();
+    let sys0_staves = systems[0].len();
+    let sys0_blocks = blocks_per_sys[0].len();
+
+    let part_names_similar = |an: &str, bn: &str| -> bool {
+        let na = normalize_part_name(an);
+        let nb = normalize_part_name(bn);
+        if na == nb {
+            return true;
+        }
+        let pa: Vec<&str> = na.split_whitespace().collect();
+        let pb: Vec<&str> = nb.split_whitespace().collect();
+        if let (Some(fa), Some(fb)) = (pa.first(), pb.first()) {
+            if fa.len() >= 4 && fb.len() >= 4 && (fa.starts_with(fb) || fb.starts_with(fa)) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let block_matches = |a: &CanonPartBlock, b: &CanonPartBlock, same_shape_sys: bool, same_slot: bool| -> bool {
+        if a.staves.len() != b.staves.len() {
+            return false;
+        }
+        match (a.part_name.as_deref(), b.part_name.as_deref()) {
+            (Some(an), Some(bn)) => {
+                if part_names_match(an, bn) {
+                    return true;
+                }
+                if a.staves.len() == 1
+                    && is_vocal_part_name(an)
+                    && is_vocal_part_name(bn)
+                    && a.staves[0].clef.0 == b.staves[0].clef.0
+                {
+                    return true;
+                }
+                same_shape_sys
+                    && same_slot
+                    && a.staves[0].clef.0 == b.staves[0].clef.0
+                    && part_names_similar(an, bn)
+            }
+            _ => true,
+        }
+    };
+
+    for (sys_idx, s_blocks) in blocks_per_sys.iter().enumerate() {
+        if sys_idx == anchor_idx || s_blocks.is_empty() {
+            continue;
+        }
+        let s_staves: usize = s_blocks.iter().map(|b| b.staves.len()).sum();
+        let same_shape_sys =
+            s_blocks.len() == canon_blocks.len() && s_staves == anchor_staves;
+        // Find monotonic matches for named blocks of `s_blocks` into `canon_blocks`.
+        let mut matched_canon_idx: Vec<Option<usize>> = vec![None; s_blocks.len()];
+        let mut min_c = 0usize;
+        for (bi, blk) in s_blocks.iter().enumerate() {
+            let Some(bn) = blk.part_name.as_deref() else {
+                continue;
+            };
+            if let Some(ci) = (min_c..canon_blocks.len()).find(|&c| {
+                block_matches(blk, &canon_blocks[c], same_shape_sys, c == bi)
+            }) {
+                matched_canon_idx[bi] = Some(ci);
+                min_c = ci + 1;
+                continue;
+            }
+            // Check anywhere in `canon_blocks` (in case `bn` is a cover-all vocal alias).
+            if let Some(ci) = (0..canon_blocks.len()).find(|&c| {
+                canon_blocks[c].staves.len() == blk.staves.len()
+                    && canon_blocks[c]
+                        .part_name
+                        .as_deref()
+                        .is_some_and(|cn| {
+                            part_names_match(bn, cn)
+                                || (blk.staves.len() == 1
+                                    && is_vocal_part_name(bn)
+                                    && is_vocal_part_name(cn))
+                        })
+            }) {
+                matched_canon_idx[bi] = Some(ci);
+            }
+        }
+        // Insert any genuinely distinct named blocks absent from `canon_blocks`
+        // (e.g. `Sys 0 = [Flute, Piano]`, `Sys 1 = [Oboe, Piano]` -> `[Flute, Oboe, Piano]`).
+        for (bi, blk) in s_blocks.iter().enumerate() {
+            if blk.part_name.is_none() || matched_canon_idx[bi].is_some() {
+                continue;
+            }
+            // Never split a vocal/choir cover label into a phantom extra staff.
+            if blk.staves.len() == 1
+                && blk.part_name.as_deref().is_some_and(is_vocal_part_name)
+                && canon_blocks.iter().any(|cb| {
+                    cb.staves.len() == 1
+                        && cb.part_name.as_deref().is_some_and(is_vocal_part_name)
+                })
+            {
+                continue;
+            }
+            let insert_at = matched_canon_idx[bi + 1..]
+                .iter()
+                .flatten()
+                .copied()
+                .next()
+                .unwrap_or(canon_blocks.len());
+            canon_blocks.insert(insert_at, blk.clone());
+            for slot in &mut matched_canon_idx[bi + 1..] {
+                if let Some(ci) = slot {
+                    if *ci >= insert_at {
+                        *ci += 1;
+                    }
+                }
+            }
+            matched_canon_idx[bi] = Some(insert_at);
+        }
+    }
+
+    let any_part_idx = systems
+        .iter()
+        .flatten()
+        .any(|s| s.part_idx.is_some());
+    let mut out = Vec::new();
+    for (bidx, blk) in canon_blocks.iter().enumerate() {
+        for st in &blk.staves {
+            let mut spec = st.clone();
+            if any_part_idx {
+                spec.part_idx = Some(bidx as u32);
+            }
+            out.push(spec);
+        }
+    }
+    let expanded = out.len() > sys0_staves
+        || (out.len() == sys0_staves && canon_blocks.len() > sys0_blocks);
+    (out, expanded)
+}
+
+/// Rank and select the continuo / bass staff index for unscoped figured-bass
+/// (`<fb>`) spans in multi-staff scores (`k >= 2`), preventing flat `@k` offsets
+/// from teleporting figures onto upper melody/violin staves.
+fn select_continuo_bass_staff(
+    clefs: &[(char, u32, Option<i32>)],
+    part_names: &[Option<String>],
+    part_ext: &[Option<Box<FullPartExt>>],
+    seg_clefs: &[(u32, Option<usize>, usize, char, u32, Option<i32>)],
+) -> Option<usize> {
+    let k = clefs.len();
+    if k <= 1 {
+        return None;
+    }
+    let is_pitched_non_tab = |st: usize| -> bool {
+        let sign = clefs[st].0;
+        if matches!(sign, 'p' | 'P' | 'X' | 'T') {
+            return false;
+        }
+        let ext = part_ext.get(st).and_then(|e| e.as_deref());
+        if ext.is_some_and(|f| f.staff_lines == Some(1) || f.staff_tuning.is_some()) {
+            return false;
+        }
+        true
+    };
+    let has_f_clef = |st: usize| -> bool {
+        clefs[st].0 == 'F'
+            || seg_clefs
+                .iter()
+                .any(|&(_, est, _, s, _, _)| est == Some(st) && s == 'F')
+    };
+    let name_tier = |name: &str| -> u8 {
+        let low = name.to_ascii_lowercase();
+        if low.contains("continuo")
+            || low.contains("generalbass")
+            || low.contains("figured bass")
+            || low.contains("fig. bass")
+            || low.contains("cembalo")
+            || low.contains("harpsichord")
+            || low.contains("clavicembalo")
+            || low.contains("organ")
+            || low.contains("theorbo")
+            || low.contains("chitarrone")
+            || low.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                .any(|w| matches!(w, "b.c." | "b.c" | "bc" | "basso"))
+        {
+            return 3;
+        }
+        if low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| {
+                matches!(
+                    w,
+                    "bass" | "violoncello" | "cello" | "violone" | "contrabass" | "bassoon" | "fagotto"
+                )
+            })
+        {
+            return 2;
+        }
+        0
+    };
+
+    (0..k)
+        .filter(|&st| is_pitched_non_tab(st))
+        .max_by_key(|&st| {
+            let f_flag = u8::from(has_f_clef(st));
+            let tier = part_names
+                .get(st)
+                .and_then(|o| o.as_deref())
+                .map_or(0, name_tier);
+            let rank = match (f_flag, tier) {
+                (1, 3) => 4u8,
+                (1, 2) => 3u8,
+                (1, _) => 2u8,
+                (0, 3) => 1u8,
+                _ => 0u8,
+            };
+            (rank, st)
+        })
 }
 
 /// Promote a Bar-0 measure that contains ONLY rests (zero pitched/unpitched notes
@@ -3528,6 +4107,132 @@ fn decode_inner(
         &toks
     };
 
+    // Pre-scan all `<sys>` / `<page>` headers to compute the canonical ordered
+    // union of parts/staves BEFORE decoding System 0, so expanding cutaways
+    // (e.g. `Sys 0 = [Piano (2st)]` -> `Sys 1 = [Solo (1st), Piano (2st)]`)
+    // and shrinking cutaways (`7 -> 3`) both map cleanly from measure 0.
+    let mut sys0_groups_owned: Vec<SysHeaderGroup<'static>> = Vec::with_capacity(leading_clefs.len());
+    let mut sys0_specs: Vec<CanonStaffSpec> = Vec::with_capacity(leading_clefs.len());
+    for s in 0..leading_clefs.len() {
+        let c = leading_clefs[s];
+        let pext = leading_part_ext.get(s).and_then(|e| e.as_deref());
+        let pname = leading_part_names.get(s).cloned().flatten();
+        let tr = pext.and_then(|e| e.transpose);
+        let pi = pext.and_then(|e| e.part_index);
+        let gs = pext.and_then(|e| e.group_symbol.clone());
+        let sl = pext.and_then(|e| e.staff_lines);
+        let st = pext.and_then(|e| e.staff_tuning.clone());
+        sys0_specs.push(CanonStaffSpec {
+            clef: c,
+            key: leading_keys.get(s).copied().flatten(),
+            part_name: pname.clone(),
+            part_idx: pi,
+            group_symbol: gs.clone(),
+            staff_lines: sl,
+            staff_tuning: st.clone(),
+            transpose: tr,
+        });
+        sys0_groups_owned.push(SysHeaderGroup {
+            clef_tok: std::borrow::Cow::Owned(format_clef_token(c.0, c.1, c.2)),
+            key_tok: None,
+            time_tok: None,
+            time_tok2: None,
+            time_v4: None,
+            tr_tok: tr,
+            part_name: pname,
+            part_idx: pi,
+            group_symbol: gs,
+            staff_lines: sl,
+            staff_tuning: st,
+        });
+    }
+
+    let mut all_sys_specs: Vec<Vec<CanonStaffSpec>> = Vec::new();
+    let mut canon_expanded = false;
+    let mut initial_sys_staff_map: Option<Vec<usize>> = None;
+    if !sys0_specs.is_empty() {
+        all_sys_specs.push(sys0_specs.clone());
+        let mut scan_pos = i;
+        while scan_pos < toks.len() {
+            let tk = toks[scan_pos];
+            if lenient && tk == "<eos>" {
+                break;
+            }
+            if tk == "<sys>" || tk == "<page>" {
+                let mut hdr_start = scan_pos + 1;
+                while hdr_start < toks.len()
+                    && matches!(toks[hdr_start], "bar-repeat-left" | "<pickup>")
+                {
+                    hdr_start += 1;
+                }
+                if toks.get(hdr_start).is_some_and(|&nt| {
+                    nt.starts_with("clef-")
+                        || matches!(nt, "<group>" | "<part>" | "<staff-def>" | "<part_name>")
+                }) {
+                    let (groups, next_idx, _, saw_part_or_sd) =
+                        parse_sys_header_groups(toks, hdr_start, &leading_clefs, lenient);
+                    if !groups.is_empty() && (saw_part_or_sd || groups.len() >= 2) {
+                        all_sys_specs.push(sys_groups_to_canon_specs(&groups));
+                    }
+                    scan_pos = next_idx.max(scan_pos + 1);
+                    continue;
+                }
+            }
+            scan_pos += 1;
+        }
+        if all_sys_specs.len() > 1 {
+            let (canon_specs, expanded) = build_canonical_part_union(&all_sys_specs);
+            if expanded && !canon_specs.is_empty() {
+                canon_expanded = true;
+                leading_clefs = canon_specs.iter().map(|s| s.clef).collect();
+                leading_keys = canon_specs.iter().map(|s| s.key).collect();
+                leading_part_names = canon_specs.iter().map(|s| s.part_name.clone()).collect();
+                leading_part_ext = canon_specs
+                    .iter()
+                    .map(|s| {
+                        if s.part_idx.is_some()
+                            || s.staff_lines.is_some()
+                            || s.staff_tuning.is_some()
+                            || s.group_symbol.is_some()
+                            || s.transpose.is_some()
+                        {
+                            Some(Box::new(FullPartExt {
+                                part_index: s.part_idx,
+                                staff_lines: s.staff_lines,
+                                staff_tuning: s.staff_tuning.clone(),
+                                group_symbol: s.group_symbol.clone(),
+                                transpose: s.transpose,
+                                ..Default::default()
+                            }))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if let Some(first_k) = leading_keys.first().copied().flatten() {
+                    key_fifths = first_k;
+                }
+                if sys0_groups_owned.len() < leading_clefs.len() {
+                    let active_none = vec![false; leading_clefs.len()];
+                    let active_tr: Vec<Option<(i32, i32)>> = leading_part_ext
+                        .iter()
+                        .map(|e| e.as_deref().and_then(|ext| ext.transpose))
+                        .collect();
+                    let sys0_map = align_named_cutaway_blocks(
+                        &sys0_groups_owned,
+                        &leading_clefs,
+                        &leading_keys,
+                        &active_tr,
+                        &leading_part_names,
+                        &leading_part_ext,
+                        &active_none,
+                    );
+                    initial_sys_staff_map = Some(sys0_map);
+                }
+            }
+        }
+    }
+
     let mut tagged_notes: Vec<(u32, usize, usize, NoteInput)> = Vec::new();
     let mut max_header_staves: usize = leading_clefs.len();
     let mut measure_attrs: Vec<MeasureAttr> = Vec::new();
@@ -3566,12 +4271,13 @@ fn decode_inner(
         .iter()
         .take_while(|&&t| !lenient || t != "<eos>")
         .any(|&t| t == "<staff>" || t == "<brest>");
-    let mut has_explicit_staff = false;
+    let mut has_explicit_staff = canon_expanded && leading_clefs.len() >= 2;
     let mut cur_staff_idx: usize = 0;
     let mut max_staff_idx: usize = 0;
     let mut measure_staff_counts: Vec<usize> = vec![1];
     let mut sys_break_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut page_break_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut tacet_fill_measures: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
         if let Some((sign, line, oct)) = leading_clef_oct {
             let a = attr_for(&mut measure_attrs, 1);
@@ -3600,8 +4306,11 @@ fn decode_inner(
     let mut cur_measure_has_mrep = false;
     let mut cur_measure_had_overflow_wrap = false;
     let mut partial_bar_measure = false;
-    let mut sys_staff_map: Option<Vec<usize>> = None;
+    let mut sys_staff_map: Option<Vec<usize>> = initial_sys_staff_map;
     let mut sys_mapped_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    if sys_staff_map.is_some() {
+        sys_mapped_measures.insert(0);
+    }
     let mut seg = 0usize;
     // Last placed note onset per segment (for `chord` tones).
     let mut last_onset: Vec<Option<f64>> = vec![None];
@@ -3906,6 +4615,10 @@ fn decode_inner(
                     barlen
                 };
                 bar_start += step_beats;
+                if canon_expanded && sys_staff_map.is_some() {
+                    tacet_fill_measures.insert(measure);
+                    sys_mapped_measures.insert(measure);
+                }
                 measure += 1;
                 if let Some((ts0, ts1)) = alt_time_pair {
                     alt_meter_parity ^= 1;
@@ -4275,6 +4988,10 @@ fn decode_inner(
                 barlen
             };
             partial_bar_measure = cadenza_active;
+            if canon_expanded && sys_staff_map.is_some() {
+                tacet_fill_measures.insert(measure);
+                sys_mapped_measures.insert(measure);
+            }
             bar_start += step_beats;
             measure += 1;
             if let Some((ts0, ts1)) = alt_time_pair {
@@ -5448,10 +6165,16 @@ fn decode_inner(
                     kind: kind.to_string(),
                     value: te_val,
                 };
-                if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+                let is_unscoped_fb = kind == "fb" && (!is_inline_span || anchor.is_some());
+                if leading_clefs.len() <= 1 && !stream_has_explicit_staff && !canon_expanded {
                     attr_for(&mut measure_attrs, m + 1).timed_events.push(te);
                 } else {
-                    seg_timed.push((m, stream_has_explicit_staff.then_some(st_idx), orig_seg, te));
+                    let st_opt = if is_unscoped_fb {
+                        None
+                    } else {
+                        stream_has_explicit_staff.then_some(st_idx)
+                    };
+                    seg_timed.push((m, st_opt, orig_seg, te));
                 }
             }
             continue;
@@ -5488,230 +6211,9 @@ fn decode_inner(
             && cur_staff_idx == 0
             && voices.iter().all(|&v| v <= 1e-6)
         {
-            let mut scan = i;
-            let mut parsed_groups: Vec<SysHeaderGroup<'_>> = Vec::new();
-            let mut cur_grp_part_name: Option<String> = None;
-            let mut cur_grp_part_idx: Option<u32> = None;
-            let mut cur_grp_group_sym: Option<String> = None;
-            let mut saw_any_staff_def = false;
-            while let Some(&tok) = toks.get(scan) {
-                let mut g = scan;
-                let prev_part_name = cur_grp_part_name.clone();
-                let prev_part_idx = cur_grp_part_idx;
-                let prev_group_sym = cur_grp_group_sym.clone();
-                let mut saw_part_or_staff_def = false;
-                let mut saw_staff_def = false;
-                let mut saw_part_name = false;
-                if tok == "<group>" {
-                    saw_part_or_staff_def = true;
-                    g += 1;
-                    if toks.get(g).is_some_and(|&s| {
-                        matches!(
-                            s,
-                            "brace" | "bracket" | "barline" | "square" | "line" | "group-none"
-                        )
-                    }) {
-                        cur_grp_group_sym = Some(if toks[g] == "group-none" {
-                            "none".to_string()
-                        } else {
-                            toks[g].to_string()
-                        });
-                        g += 1;
-                    }
-                }
-                if toks.get(g) == Some(&"<part>") {
-                    saw_part_or_staff_def = true;
-                    g += 1;
-                    cur_grp_part_name = None;
-                    cur_grp_part_idx = Some(cur_grp_part_idx.map_or(0, |p| p + 1));
-                    if toks.get(g) == Some(&"<part_name>") {
-                        saw_part_name = true;
-                        g += 1;
-                        let mut pwords: Vec<&str> = Vec::new();
-                        while let Some(&ptk) = toks.get(g) {
-                            g += 1;
-                            if ptk == "</text_span>" {
-                                break;
-                            }
-                            if matches!(
-                                ptk,
-                                "<sys>" | "<page>" | "<eos>" | "<group>" | "<part>" | "<staff-def>"
-                            ) {
-                                g -= 1;
-                                break;
-                            }
-                            pwords.push(ptk);
-                        }
-                        if !pwords.is_empty() {
-                            cur_grp_part_name = Some(pwords.join(" "));
-                        }
-                    }
-                }
-                if toks.get(g) == Some(&"<group>") {
-                    saw_part_or_staff_def = true;
-                    g += 1;
-                    if toks.get(g).is_some_and(|&s| {
-                        matches!(
-                            s,
-                            "brace" | "bracket" | "barline" | "square" | "line" | "group-none"
-                        )
-                    }) {
-                        cur_grp_group_sym = Some(if toks[g] == "group-none" {
-                            "none".to_string()
-                        } else {
-                            toks[g].to_string()
-                        });
-                        g += 1;
-                    }
-                }
-                let mut staff_lines: Option<u32> = None;
-                let mut staff_tuning: Option<String> = None;
-                if toks.get(g) == Some(&"<staff-def>") {
-                    saw_part_or_staff_def = true;
-                    saw_any_staff_def = true;
-                    saw_staff_def = true;
-                    g += 1;
-                    if toks.get(g) == Some(&"<staff-ossia>") {
-                        g += 1;
-                    }
-                    if let Some(&ls) = toks.get(g).filter(|s| {
-                        s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
-                    }) {
-                        staff_lines = ls["lines-".len()..].parse::<u32>().ok().filter(|&n| n >= 1);
-                        g += 1;
-                    }
-                    if let Some(&ts) = toks
-                        .get(g)
-                        .filter(|s| is_tab_tuning_token(s))
-                    {
-                        staff_tuning = Some(ts.to_string());
-                        g += 1;
-                    }
-                }
-                if lenient
-                    && saw_any_staff_def
-                    && !parsed_groups.is_empty()
-                    && !saw_part_or_staff_def
-                    && toks.get(g) == Some(&"voice-1")
-                    && toks.get(g + 1).is_some_and(|s| s.starts_with("clef-"))
-                {
-                    warnings.malformed_headers += 1;
-                    g += 1;
-                }
-                if toks
-                    .get(g)
-                    .is_some_and(|&s| matches!(s, "clef-cue" | "clef-after-barline"))
-                {
-                    g += 1;
-                }
-                let has_key_or_time_or_tr = toks.get(g).is_some_and(|s| {
-                    s.strip_prefix("key")
-                        .is_some_and(|r| r.parse::<i32>().is_ok())
-                        || s.starts_with("time-")
-                        || *s == "<transpose>"
-                });
-                let clef_tok: std::borrow::Cow<'_, str> =
-                    if let Some(&ct) = toks.get(g).filter(|s| s.starts_with("clef-")) {
-                        g += 1;
-                        std::borrow::Cow::Borrowed(ct)
-                    } else if lenient && (saw_staff_def || (saw_part_name && has_key_or_time_or_tr)) {
-                        warnings.malformed_headers += 1;
-                        let slot_idx = parsed_groups.len();
-                        if let Some(&(sign, line, oct)) = leading_clefs.get(slot_idx) {
-                            std::borrow::Cow::Owned(format_clef_token(sign, line, oct))
-                        } else if cur_grp_part_idx.is_some()
-                            && parsed_groups
-                                .last()
-                                .is_some_and(|prev| prev.part_idx == cur_grp_part_idx)
-                        {
-                            std::borrow::Cow::Borrowed("clef-F-4")
-                        } else {
-                            std::borrow::Cow::Borrowed("clef-G-2")
-                        }
-                    } else {
-                        cur_grp_part_name = prev_part_name;
-                        cur_grp_part_idx = prev_part_idx;
-                        cur_grp_group_sym = prev_group_sym;
-                        if lenient && saw_part_or_staff_def {
-                            warnings.malformed_headers += 1;
-                            scan = g;
-                            if toks
-                                .get(scan)
-                                .is_some_and(|&s| matches!(s, "<group>" | "<part>" | "<staff-def>"))
-                            {
-                                continue;
-                            }
-                        }
-                        break;
-                    };
-                let key_tok = if let Some(&kt) = toks.get(g).filter(|s| {
-                    s.strip_prefix("key")
-                        .is_some_and(|r| r.parse::<i32>().is_ok())
-                }) {
-                    g += 1;
-                    Some(kt)
-                } else {
-                    None
-                };
-                let mut time_v4 = None;
-                let mut time_tok = None;
-                let mut time_tok2 = None;
-                if let Some((ts_v4, sym_v4, expr_v4, next_g)) = parse_time_v4_at(&toks, g) {
-                    time_v4 = Some((ts_v4, sym_v4, expr_v4));
-                    g = next_g;
-                } else {
-                    time_tok = if let Some(&tt) = toks.get(g).filter(|s| s.starts_with("time-")) {
-                        g += 1;
-                        Some(tt)
-                    } else {
-                        None
-                    };
-                    time_tok2 = if let (Some(tt1), Some(&tt2)) = (
-                        time_tok,
-                        toks.get(g).filter(|s| s.starts_with("time-")),
-                    ) {
-                        if tt2 != tt1 {
-                            g += 1;
-                            Some(tt2)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                }
-                let tr_tok = if toks.get(g) == Some(&"<transpose>") {
-                    if let (Some(dia), Some(chr)) = (
-                        toks.get(g + 1).and_then(|s| s.parse::<i32>().ok()),
-                        toks.get(g + 2).and_then(|s| s.parse::<i32>().ok()),
-                    ) {
-                        g += 3;
-                        Some((dia, chr))
-                    } else {
-                        g += 1;
-                        None
-                    }
-                } else {
-                    None
-                };
-                if toks.get(g) == Some(&"<group-stop>") {
-                    g += 1;
-                }
-                parsed_groups.push(SysHeaderGroup {
-                    clef_tok,
-                    key_tok,
-                    time_tok,
-                    time_tok2,
-                    time_v4,
-                    tr_tok,
-                    part_name: cur_grp_part_name.clone(),
-                    part_idx: cur_grp_part_idx,
-                    group_symbol: cur_grp_group_sym.take(),
-                    staff_lines,
-                    staff_tuning,
-                });
-                scan = g;
-            }
+            let (parsed_groups, scan, hdr_malformed, _) =
+                parse_sys_header_groups(&toks, i, &leading_clefs, lenient);
+            warnings.malformed_headers += hdr_malformed;
             let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
             if parsed_groups.len() >= 1
                 && (seen_part_tok || parsed_groups.len() >= 2)
@@ -8365,6 +8867,10 @@ fn decode_inner(
                 *bl = actual;
             }
         }
+        if canon_expanded && sys_staff_map.is_some() {
+            tacet_fill_measures.insert(measure);
+            sys_mapped_measures.insert(measure);
+        }
     }
     for ((s, o, a), stack) in pending_tie {
         for pt in stack {
@@ -8404,6 +8910,82 @@ fn decode_inner(
     }
 
     if !tagged_notes.is_empty() {
+        if !tacet_fill_measures.is_empty() && leading_clefs.len() >= 2 {
+            let n_canon = leading_clefs.len();
+            let mut present_per_m: std::collections::BTreeMap<u32, Vec<bool>> =
+                std::collections::BTreeMap::new();
+            for &(m, st_idx, _, _) in &tagged_notes {
+                if tacet_fill_measures.contains(&m) && st_idx < n_canon {
+                    present_per_m
+                        .entry(m)
+                        .or_insert_with(|| vec![false; n_canon])[st_idx] = true;
+                }
+            }
+            for &m in &tacet_fill_measures {
+                let present = present_per_m
+                    .get(&m)
+                    .cloned()
+                    .unwrap_or_else(|| vec![false; n_canon]);
+                if !present.iter().any(|&p| p) {
+                    continue;
+                }
+                let m_onset = measure_bar_starts.get(m as usize).copied().unwrap_or(0.0);
+                let m_dur = measure_attrs
+                    .iter()
+                    .rev()
+                    .find(|a| a.measure == m + 1)
+                    .and_then(|a| a.full.as_deref())
+                    .and_then(|f| {
+                        if f.pickup {
+                            f.pickup_beats
+                        } else {
+                            f.actual_beats
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        measure_barlens
+                            .get(m as usize)
+                            .copied()
+                            .unwrap_or(initial_barlen)
+                    })
+                    .max(1e-6);
+                for (st, &is_present) in present.iter().enumerate() {
+                    if !is_present {
+                        tagged_notes.push((
+                            m,
+                            st,
+                            0,
+                            NoteInput {
+                                pitch: None,
+                                rest: true,
+                                onset: m_onset,
+                                dur: m_dur,
+                                voice: 1,
+                                lyric: None,
+                                grace: false,
+                                grace_group: None,
+                                slur_start: false,
+                                slur_stop: false,
+                                articulations: Vec::new(),
+                                tie_start: false,
+                                tie_stop: false,
+                                tuplet: None,
+                                cue: false,
+                                xstaff: None,
+                                full: Some(Box::new(FullNoteExt {
+                                    measure_rest: true,
+                                    ..Default::default()
+                                })),
+                            },
+                        ));
+                        seg_staff_hidden.push((m, Some(st), 0));
+                    }
+                }
+                if let Some(cnt) = measure_staff_counts.get_mut(m as usize) {
+                    *cnt = (*cnt).max(n_canon);
+                }
+            }
+        }
         for &m in &sys_break_measures {
             if m > 0 {
                 attr_for(&mut measure_attrs, m + 1).new_system = true;
@@ -9221,6 +9803,12 @@ fn decode_inner(
             }
             map_staff_seg(m, explicit_st, s_idx)
         };
+        let fb_bass_staff = select_continuo_bass_staff(
+            &clefs,
+            &leading_part_names,
+            &leading_part_ext,
+            &seg_clefs,
+        );
         let mut part_measure_attrs: Vec<Vec<MeasureAttr>> = vec![Vec::new(); k];
         for (m, explicit_st, s_idx, sign, line, oct) in seg_clefs {
             let st = map_header_seg(m, explicit_st, s_idx);
@@ -9254,7 +9842,11 @@ fn decode_inner(
             });
         }
         for (m, explicit_st, s_idx, te) in seg_timed {
-            let st = map_staff_seg(m, explicit_st, s_idx);
+            let st = if te.kind == "fb" && explicit_st.is_none() {
+                fb_bass_staff.unwrap_or_else(|| map_staff_seg(m, explicit_st, s_idx))
+            } else {
+                map_staff_seg(m, explicit_st, s_idx)
+            };
             attr_for(&mut part_measure_attrs[st], m + 1)
                 .timed_events
                 .push(te);
@@ -9404,6 +9996,12 @@ fn decode_inner(
             part_notes[staff_idx].push(n);
         }
 
+        let fb_bass_staff = select_continuo_bass_staff(
+            &leading_clefs,
+            &leading_part_names,
+            &leading_part_ext,
+            &seg_clefs,
+        );
         let mut part_measure_attrs: Vec<Vec<MeasureAttr>> = vec![Vec::new(); k];
         let staff_of = |m: u32, seg_idx: usize| -> usize {
             measure_maps
@@ -9452,9 +10050,13 @@ fn decode_inner(
             });
         }
         for (m, explicit_st, s_idx, te) in seg_timed {
-            let st = explicit_st
-                .map(|e| e.min(k - 1))
-                .unwrap_or_else(|| staff_of(m, s_idx));
+            let st = if te.kind == "fb" && explicit_st.is_none() {
+                fb_bass_staff.unwrap_or_else(|| staff_of(m, s_idx))
+            } else {
+                explicit_st
+                    .map(|e| e.min(k - 1))
+                    .unwrap_or_else(|| staff_of(m, s_idx))
+            };
             attr_for(&mut part_measure_attrs[st], m + 1)
                 .timed_events
                 .push(te);
@@ -14846,5 +15448,225 @@ mod tests {
             .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
             .collect();
         assert_eq!(p0_p2, vec!["C5", "F4", "G4", "A4"]);
+    }
+
+    #[test]
+    fn expanding_cutaway_pre_union_handles_multistage_disjoint_and_unnamed_grand_staff() {
+        use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
+
+        // 1. Multi-stage expansion (2 -> 3 -> 7):
+        //    Sys 0 = [Piano (2st)]
+        //    Sys 1 = [Solo (1st), Piano (2st)]
+        //    Sys 2 = [Soprano, Alto, Tenor, Bass, Solo, Piano (2st)]
+        //    Pre-scan union must compute all 7 canonical staves before mapping Sys 0,
+        //    keeping Piano on staves [5, 6] across all 3 systems and inserting hidden tacet
+        //    bar-rests for absent staves in Sys 0 & Sys 1.
+        let s_2_3_7 = "<schema:full> \
+            <group> brace <part> <part_name> Piano </text_span> \
+            <staff-def> clef-G-2 key+1 time-4-4 <staff-def> clef-F-4 key+1 time-4-4 <group-stop> \
+            voice-1 whole E 4 <staff> voice-1 whole G 2 bar \
+            <sys> \
+            <part> <part_name> Solo </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <group> brace <part> <part_name> Piano </text_span> \
+            <staff-def> clef-G-2 key+1 time-4-4 <staff-def> clef-F-4 key+1 time-4-4 <group-stop> \
+            voice-1 whole B 4 <staff> voice-1 whole D 4 <staff> voice-1 whole C 2 bar \
+            <sys> \
+            <group> bracket \
+            <part> <part_name> Soprano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Alto </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Tenor </text_span> <staff-def> clef-G-2-8vb key+1 time-4-4 \
+            <part> <part_name> Bass </text_span> <staff-def> clef-F-4 key+1 time-4-4 <group-stop> \
+            <part> <part_name> Solo </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <group> brace <part> <part_name> Piano </text_span> \
+            <staff-def> clef-G-2 key+1 time-4-4 <staff-def> clef-F-4 key+1 time-4-4 <group-stop> \
+            voice-1 whole C 5 <staff> voice-1 whole A 4 <staff> voice-1 whole E 4 <staff> voice-1 whole A 2 \
+            <staff> voice-1 whole D 5 <staff> voice-1 whole F 4 <staff> voice-1 whole D 2 bar";
+        let (dec, _) =
+            super::decode_bekern_unmerged_lenient(s_2_3_7).expect("decode 2->3->7 cutaway");
+        assert_eq!(dec.parts.len(), 7);
+        assert_eq!(dec.parts[0].name, "Soprano");
+        assert_eq!(dec.parts[4].name, "Solo");
+        assert_eq!(dec.parts[5].name, "Piano");
+        assert_eq!(dec.parts[6].name, "Piano");
+        let pitches_of = |st: usize| -> Vec<&str> {
+            dec.parts[st]
+                .notes
+                .iter()
+                .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+                .collect()
+        };
+        assert_eq!(pitches_of(0), vec!["C5"]);
+        assert_eq!(pitches_of(3), vec!["A2"]);
+        assert_eq!(pitches_of(4), vec!["B4", "D5"]);
+        assert_eq!(pitches_of(5), vec!["E4", "D4", "F4"]);
+        assert_eq!(pitches_of(6), vec!["G2", "C2", "D2"]);
+        let (sc, mut losses) = parse_score(&dec).expect("parse 2->3->7");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(!has_errors(&validate_musicxml(&xml)), "XML errors:\n{xml}");
+
+        // 2. Disjoint cutaway union (`Sys 0 = [Flute, Piano(2st)]`, `Sys 1 = [Oboe, Piano(2st)]`):
+        //    neither system shows all 3 parts, so pre-scan union forms [Flute, Oboe, Piano(2st)]
+        //    (4 staves) without scrambling Flute and Oboe into the same part.
+        let disjoint = "<schema:full> \
+            <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole G 5 <staff> voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            <sys> \
+            <part> <part_name> Oboe </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole A 5 <staff> voice-1 whole D 5 <staff> voice-1 whole D 3 bar";
+        let (dec_dj, _) =
+            super::decode_bekern_unmerged_lenient(disjoint).expect("decode disjoint cutaway");
+        assert_eq!(dec_dj.parts.len(), 4);
+        assert_eq!(dec_dj.parts[0].name, "Flute");
+        assert_eq!(dec_dj.parts[1].name, "Oboe");
+        assert_eq!(dec_dj.parts[2].name, "Piano");
+        assert_eq!(dec_dj.parts[3].name, "Piano");
+        let dj_pitches = |st: usize| -> Vec<&str> {
+            dec_dj.parts[st]
+                .notes
+                .iter()
+                .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+                .collect()
+        };
+        assert_eq!(dj_pitches(0), vec!["G5"]);
+        assert_eq!(dj_pitches(1), vec!["A5"]);
+        assert_eq!(dj_pitches(2), vec!["C5", "D5"]);
+        assert_eq!(dj_pitches(3), vec!["C3", "D3"]);
+
+        // 3. Unnamed flat-clef Sys 0 (`clef-G-2 ... clef-F-4`) -> Sys 1 = [Solo (1st), Piano (2st)]:
+        //    must align Sys 0's [G2, F4] contiguously onto Piano [1, 2], never scrambling G2 into Solo.
+        let unnamed_flat = "<schema:full> \
+            clef-G-2 key+1 time-4-4 clef-F-4 key+1 time-4-4 \
+            voice-1 whole E 4 <staff> voice-1 whole G 2 bar \
+            <sys> \
+            <part> <part_name> Solo </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 <staff-def> clef-F-4 key+1 time-4-4 \
+            voice-1 whole B 4 <staff> voice-1 whole D 4 <staff> voice-1 whole C 2 bar";
+        let (dec_uf, _) =
+            super::decode_bekern_unmerged_lenient(unnamed_flat).expect("decode unnamed flat Sys 0");
+        assert_eq!(dec_uf.parts.len(), 3);
+        let uf_pitches = |st: usize| -> Vec<&str> {
+            dec_uf.parts[st]
+                .notes
+                .iter()
+                .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+                .collect()
+        };
+        assert_eq!(uf_pitches(0), vec!["B4"]);
+        assert_eq!(uf_pitches(1), vec!["E4", "D4"]);
+        assert_eq!(uf_pitches(2), vec!["G2", "C2"]);
+    }
+
+    #[test]
+    fn figured_bass_unscoped_routes_to_continuo_bass_staff() {
+        use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
+
+        // 1. 2-part Baroque Violin + Continuo (`sarabande-contin` pattern):
+        //    Unscoped system-end `<fb> @1 6 @3 6/5 </text_span>` whose `@k` resolves
+        //    onto Part 1 (Violin) notes MUST attach to Part 2 (Continuo, clef-F-4),
+        //    never onto Part 1 (Violin).
+        let duo = "<schema:full> \
+            <part> <part_name> Violin </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Continuo </text_span> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 quarter D 5 quarter E 5 quarter F 5 quarter G 5 \
+            <staff> voice-1 half D 3 half G 2 bar \
+            <fb> @1 6 @3 6/5 </text_span>";
+        let (dec_duo, _) =
+            super::decode_bekern_unmerged_lenient(duo).expect("decode Violin+Continuo");
+        assert_eq!(dec_duo.parts.len(), 2);
+        assert!(
+            dec_duo.parts[0]
+                .measure_attrs
+                .iter()
+                .flat_map(|a| a.timed_events.iter())
+                .all(|te| te.kind != "fb"),
+            "Part 1 (Violin) must NEVER receive unscoped <fb>: {:?}",
+            dec_duo.parts[0].measure_attrs
+        );
+        let p1_fbs: Vec<&str> = dec_duo.parts[1]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .filter(|te| te.kind == "fb")
+            .map(|te| te.value.as_str())
+            .collect();
+        assert_eq!(p1_fbs, vec!["6", "6/5"], "Part 2 (Continuo) must receive all <fb>");
+
+        let (sc_duo, mut losses_duo) = parse_score(&dec_duo).expect("parse Violin+Continuo");
+        let xml_duo = to_musicxml(&sc_duo, &mut losses_duo);
+        assert!(!has_errors(&validate_musicxml(&xml_duo)), "XML errors:\n{xml_duo}");
+        let p1_end = xml_duo.find("<part id=\"P2\">").expect("P2 in XML");
+        assert!(
+            !xml_duo[..p1_end].contains("<figured-bass>"),
+            "P1 XML must contain zero <figured-bass>:\n{xml_duo}"
+        );
+        assert_eq!(
+            xml_duo[p1_end..].matches("<figured-bass>").count(),
+            2,
+            "P2 XML must contain both <figured-bass> elements:\n{xml_duo}"
+        );
+
+        // 2. 3-part Trio Sonata (`Violin I`, `Violin II`, `Basso Continuo`) + anchorless `<fb>`:
+        //    @0 (Violin I), @2 (Violin II), and anchorless `<fb> 4/3` all route to Part 3.
+        let trio = "<schema:full> \
+            <part> <part_name> Violin I </text_span> <staff-def> clef-G-2 key+0 time-3-4 \
+            <part> <part_name> Violin II </text_span> <staff-def> clef-G-2 key+0 time-3-4 \
+            <part> <part_name> Basso Continuo </text_span> <staff-def> clef-F-4 key+0 time-3-4 \
+            voice-1 quarter A 4 quarter B 4 quarter C 5 \
+            <staff> voice-1 quarter F 4 quarter G 4 quarter A 4 \
+            <staff> voice-1 dotted-half D 3 bar \
+            <fb> @0 6 @2 # </text_span> <fb> 4/3 </text_span>";
+        let (dec_trio, _) =
+            super::decode_bekern_unmerged_lenient(trio).expect("decode Trio Sonata");
+        assert_eq!(dec_trio.parts.len(), 3);
+        for st in 0..2 {
+            assert!(
+                dec_trio.parts[st]
+                    .measure_attrs
+                    .iter()
+                    .flat_map(|a| a.timed_events.iter())
+                    .all(|te| te.kind != "fb"),
+                "Upper melody part {st} must have zero <fb>"
+            );
+        }
+        let trio_fbs: Vec<&str> = dec_trio.parts[2]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .filter(|te| te.kind == "fb")
+            .map(|te| te.value.as_str())
+            .collect();
+        assert_eq!(trio_fbs, vec!["6", "#", "4/3"]);
+
+        // 3. Two F-clef parts (`Cello Solo` + `Basso Continuo`) + trailing Percussion (`lines-1`):
+        //    Unscoped `<fb>` routes to `Basso Continuo` (staff 1), NOT Cello Solo (0) or Percussion (2).
+        let cello_bc_perc = "<schema:full> \
+            <part> <part_name> Cello Solo </text_span> <staff-def> clef-F-4 key+0 time-4-4 \
+            <part> <part_name> Basso Continuo </text_span> <staff-def> clef-F-4 key+0 time-4-4 \
+            <part> <part_name> Tambourine </text_span> <staff-def> lines-1 clef-p-2 key+0 time-4-4 \
+            voice-1 whole G 3 <staff> voice-1 whole C 3 <staff> voice-1 unpitched whole B 4 bar \
+            <fb> @0 #6/4 </text_span>";
+        let (dec_cbp, _) =
+            super::decode_bekern_unmerged_lenient(cello_bc_perc).expect("decode Cello+BC+Perc");
+        assert!(dec_cbp.parts[0].measure_attrs.iter().flat_map(|a| a.timed_events.iter()).all(|te| te.kind != "fb"));
+        assert!(dec_cbp.parts[2].measure_attrs.iter().flat_map(|a| a.timed_events.iter()).all(|te| te.kind != "fb"));
+        assert!(dec_cbp.parts[1].measure_attrs.iter().flat_map(|a| a.timed_events.iter()).any(|te| te.kind == "fb" && te.value == "#6/4"));
+
+        // 4. Inline anchorless `<fb>` explicitly placed inside a specific staff preserves its inline staff.
+        let inline_fb = "<schema:full> \
+            <part> <part_name> Harpsichord </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <fb> 6/4 </text_span> <staff> voice-1 whole C 3 bar";
+        let (dec_in, _) =
+            super::decode_bekern_unmerged_lenient(inline_fb).expect("decode inline anchorless fb");
+        assert!(
+            dec_in.parts[0]
+                .measure_attrs
+                .iter()
+                .flat_map(|a| a.timed_events.iter())
+                .any(|te| te.kind == "fb" && te.value == "6/4"),
+            "explicit inline anchorless <fb> on staff 0 must stay on staff 0"
+        );
     }
 }
