@@ -282,7 +282,7 @@ fn v5_metronomes_and_tempo_words_and_prose_fallback() {
     let r_eq = canonicalize_tempo_items_v5(&["♪ = ♪"]);
     assert_eq!(r_eq, vec![TempoV5Routing::TempoEq("eighth eq-equals eighth".to_string())]);
 
-    // 8. Strict tempo FSA rejects invalid spans
+    // 8. Strict tempo FSA accepts 420..500 and rejects invalid spans (> 500 BPM)
     assert!(parse_tempo_v5_tokens(&[], false).is_err());
     assert!(parse_tempo_v5_tokens(&["tempo-unit-quarter", "bpm-0", "bpm-9", "bpm-0"], false).is_err());
     assert!(
@@ -293,12 +293,79 @@ fn v5_metronomes_and_tempo_words_and_prose_fallback() {
         .is_err()
     );
     assert!(
+        parse_tempo_v5_tokens(&["tempo-unit-eighth", "bpm-4", "bpm-4", "bpm-0"], false).is_ok()
+    );
+    assert!(
+        parse_tempo_v5_tokens(&["tempo-unit-eighth", "bpm-5", "bpm-0", "bpm-0"], false).is_ok()
+    );
+    assert!(
         parse_tempo_v5_tokens(
-            &["tempo-unit-quarter", "bpm-4", "bpm-0", "bpm-1"],
+            &["tempo-unit-quarter", "bpm-5", "bpm-0", "bpm-1"],
             false
         )
         .is_err()
     );
+
+    // 9. TEMPO-999 multi-language expansion, 40 zero-cost normalization aliases, and BPM 420..500
+    let r_de = canonicalize_tempo_items_v5(&["Mäßig bewegt, doch nicht zu schnell"]);
+    assert_eq!(
+        r_de,
+        vec![TempoV5Routing::Native(mscz::v5_canon::ParsedTempoV5 {
+            word_tokens: vec![
+                "tempo-massig",
+                "tempo-bewegt",
+                "tempo-doch",
+                "tempo-nicht",
+                "tempo-zu",
+                "tempo-schnell",
+            ],
+            metronome: None,
+        })]
+    );
+    let r_fr = canonicalize_tempo_items_v5(&["Très modéré, sans lenteur"]);
+    assert_eq!(
+        r_fr,
+        vec![TempoV5Routing::Native(mscz::v5_canon::ParsedTempoV5 {
+            word_tokens: vec![
+                "tempo-tres",
+                "tempo-modere",
+                "tempo-sans",
+                "tempo-lenteur",
+            ],
+            metronome: None,
+        })]
+    );
+    let r_alias = canonicalize_tempo_items_v5(&["L’istesso tempo, commodo, appassionata, fröhlich"]);
+    assert_eq!(
+        r_alias,
+        vec![TempoV5Routing::Native(mscz::v5_canon::ParsedTempoV5 {
+            word_tokens: vec![
+                "tempo-l-istesso",
+                "tempo-tempo",
+                "tempo-comodo",
+                "tempo-appassionato",
+                "tempo-frohlich",
+            ],
+            metronome: None,
+        })]
+    );
+    let r_sub = canonicalize_tempo_items_v5(&["eighth=approx. 460"]);
+    assert_eq!(
+        r_sub,
+        vec![TempoV5Routing::Native(mscz::v5_canon::ParsedTempoV5 {
+            word_tokens: vec![],
+            metronome: Some(mscz::v5_canon::ParsedMetronomeV5 {
+                unit: mscz::v5_canon::TempoUnit::Eighth,
+                circa: true,
+                bpm1: 460,
+                bpm2: None,
+            }),
+        })]
+    );
+    let r_about = canonicalize_tempo_items_v5(&["Medium-Up Swing quarter=about 240"]);
+    assert!(matches!(r_about.as_slice(), [TempoV5Routing::Native(p)] if p.word_tokens == ["tempo-medium-up", "tempo-swing"] && p.metronome.is_some_and(|m| m.circa && m.bpm1 == 240)));
+    let r_around = canonicalize_tempo_items_v5(&["quarter=around 132"]);
+    assert!(matches!(r_around.as_slice(), [TempoV5Routing::Native(p)] if p.metronome.is_some_and(|m| m.circa && m.bpm1 == 132)));
 }
 
 #[test]

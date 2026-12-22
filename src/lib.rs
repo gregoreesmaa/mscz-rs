@@ -3747,7 +3747,7 @@ fn parse_metronome_bpm_str(pm_part: &str) -> Option<f64> {
         return None;
     }
     let pm: f64 = pm_part.parse().ok()?;
-    (pm.is_finite() && (10.0..=400.0).contains(&pm)).then_some(pm)
+    (pm.is_finite() && (10.0..=500.0).contains(&pm)).then_some(pm)
 }
 
 fn parse_metronome_tempo(val: &str) -> Option<(&'static str, usize, &str, f64, Option<&str>)> {
@@ -11134,11 +11134,13 @@ mod tests {
         assert!(parse_metronome_tempo("quarter.=60").is_some());
         assert!(parse_metronome_tempo("eighth=10").is_some());
         assert!(parse_metronome_tempo("half=400").is_some());
+        assert!(parse_metronome_tempo("eighth=480").is_some());
+        assert!(parse_metronome_tempo("half=500").is_some());
 
         // Invalid beat-unit, out-of-range BPM, excessive dots, or scientific notation must fail.
         assert!(parse_metronome_tempo("qiarter=120").is_none());
         assert!(parse_metronome_tempo("quarter=9").is_none());
-        assert!(parse_metronome_tempo("quarter=401").is_none());
+        assert!(parse_metronome_tempo("quarter=501").is_none());
         assert!(parse_metronome_tempo("quarter=0").is_none());
         assert!(parse_metronome_tempo("quarter=-60").is_none());
         assert!(parse_metronome_tempo("quarter=1e2").is_none());

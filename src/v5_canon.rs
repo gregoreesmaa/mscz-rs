@@ -1297,7 +1297,7 @@ fn parse_harm_prefix(mid: &str) -> Option<(HarmQuality, Option<HarmExt>, &str, V
 }
 
 // ---------------------------------------------------------------------------
-// 2. Native beKern v5 Metronome & Tempo (`TEMPO-1`, 96 tokens)
+// 2. Native beKern v5 Metronome & Tempo (`TEMPO-1`, 355 tokens)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1464,6 +1464,269 @@ pub const TEMPO_WORD_TOKENS: &[&str] = &[
     "tempo-bewegt",
     "tempo-ruhig",
     "tempo-lent",
+    // (F) TEMPO-999 German Expansion (74)
+    "tempo-und",
+    "tempo-nicht",
+    "tempo-sehr",
+    "tempo-etwas",
+    "tempo-ziemlich",
+    "tempo-zu",
+    "tempo-geschwind",
+    "tempo-lebhaft",
+    "tempo-schnell",
+    "tempo-mit",
+    "tempo-doch",
+    "tempo-zart",
+    "tempo-rasch",
+    "tempo-munter",
+    "tempo-bewegung",
+    "tempo-leise",
+    "tempo-innig",
+    "tempo-frisch",
+    "tempo-ausdrucksvoll",
+    "tempo-sanft",
+    "tempo-lieblich",
+    "tempo-leidenschaftlich",
+    "tempo-feierlich",
+    "tempo-getragen",
+    "tempo-angenehm",
+    "tempo-drangend",
+    "tempo-frohlich",
+    "tempo-leicht",
+    "tempo-fliessend",
+    "tempo-zuruckhaltend",
+    "tempo-marschtempo",
+    "tempo-feurig",
+    "tempo-gehalten",
+    "tempo-kraftig",
+    "tempo-schleppend",
+    "tempo-breit",
+    "tempo-einfach",
+    "tempo-lebendig",
+    "tempo-unruhig",
+    "tempo-langsamer",
+    "tempo-lebhafter",
+    "tempo-breiter",
+    "tempo-bewegter",
+    "tempo-immer",
+    "tempo-aber",
+    "tempo-zartlich",
+    "tempo-sturmisch",
+    "tempo-wiegend",
+    "tempo-heiter",
+    "tempo-anmutig",
+    "tempo-klagend",
+    "tempo-ruhevoll",
+    "tempo-ausserst",
+    "tempo-ruhiger",
+    "tempo-zierlich",
+    "tempo-schwebend",
+    "tempo-belebt",
+    "tempo-still",
+    "tempo-heimlich",
+    "tempo-schwer",
+    "tempo-sanfter",
+    "tempo-sanfte",
+    "tempo-gehende",
+    "tempo-warnend",
+    "tempo-inniger",
+    "tempo-empfindung",
+    "tempo-leidenschaft",
+    "tempo-traumend",
+    "tempo-schwarmerisch",
+    "tempo-schwermutig",
+    "tempo-wehmutig",
+    "tempo-lassig",
+    "tempo-majestatisch",
+    "tempo-erhaben",
+    // (G) TEMPO-999 French Expansion (48)
+    "tempo-et",
+    "tempo-un",
+    "tempo-tres",
+    "tempo-assez",
+    "tempo-peu",
+    "tempo-plus",
+    "tempo-moins",
+    "tempo-modere",
+    "tempo-moderement",
+    "tempo-anime",
+    "tempo-animez",
+    "tempo-vite",
+    "tempo-lentement",
+    "tempo-sans",
+    "tempo-lenteur",
+    "tempo-soutenu",
+    "tempo-calme",
+    "tempo-vif",
+    "tempo-decide",
+    "tempo-leger",
+    "tempo-gracieux",
+    "tempo-gracieusement",
+    "tempo-de",
+    "tempo-pas",
+    "tempo-trop",
+    "tempo-retenu",
+    "tempo-cedez",
+    "tempo-mouvement",
+    "tempo-mouvemente",
+    "tempo-largement",
+    "tempo-avec",
+    "tempo-doux",
+    "tempo-bien",
+    "tempo-simplement",
+    "tempo-charme",
+    "tempo-souplesse",
+    "tempo-marche",
+    "tempo-valse",
+    "tempo-prelude",
+    "tempo-menuet",
+    "tempo-rondeau",
+    "tempo-hate",
+    "tempo-reveur",
+    "tempo-libre",
+    "tempo-toujours",
+    "tempo-souplement",
+    "tempo-infiniment",
+    "tempo-caressant",
+    // (H) TEMPO-999 Italian & Classical Expansion (82)
+    "tempo-tempo",
+    "tempo-espressione",
+    "tempo-ed",
+    "tempo-di",
+    "tempo-a",
+    "tempo-in",
+    "tempo-spiritoso",
+    "tempo-leggiero",
+    "tempo-grazia",
+    "tempo-grazie",
+    "tempo-pesante",
+    "tempo-anima",
+    "tempo-teneramente",
+    "tempo-ritenuto",
+    "tempo-allargando",
+    "tempo-energico",
+    "tempo-tardante",
+    "tempo-l-istesso",
+    "tempo-scherzando",
+    "tempo-marcato",
+    "tempo-doloroso",
+    "tempo-deciso",
+    "tempo-semplice",
+    "tempo-calando",
+    "tempo-marziale",
+    "tempo-mesto",
+    "tempo-sempre",
+    "tempo-ben",
+    "tempo-risoluto",
+    "tempo-giocoso",
+    "tempo-stringendo",
+    "tempo-lirico",
+    "tempo-stretto",
+    "tempo-stretta",
+    "tempo-lusinghando",
+    "tempo-tenerezza",
+    "tempo-placido",
+    "tempo-amore",
+    "tempo-misterioso",
+    "tempo-legato",
+    "tempo-stentate",
+    "tempo-piacere",
+    "tempo-furioso",
+    "tempo-brillante",
+    "tempo-nobilmente",
+    "tempo-grandioso",
+    "tempo-gusto",
+    "tempo-capriccioso",
+    "tempo-amoroso",
+    "tempo-senza",
+    "tempo-calmo",
+    "tempo-calmato",
+    "tempo-primo",
+    "tempo-tosto",
+    "tempo-tenuto",
+    "tempo-affettuoso",
+    "tempo-affetto",
+    "tempo-tristezza",
+    "tempo-triste",
+    "tempo-funebre",
+    "tempo-melancolico",
+    "tempo-delicatissimo",
+    "tempo-rigore",
+    "tempo-bizarro",
+    "tempo-vita",
+    "tempo-minore",
+    "tempo-aria",
+    "tempo-marcia",
+    "tempo-alla",
+    "tempo-ad",
+    "tempo-libitum",
+    "tempo-lentezza",
+    "tempo-duolo",
+    "tempo-disperando",
+    "tempo-mistico",
+    "tempo-posato",
+    "tempo-ritmico",
+    "tempo-courante",
+    "tempo-sarabande",
+    "tempo-gigue",
+    "tempo-trio",
+    "tempo-dim",
+    // (I) TEMPO-999 English / BigBand / Jazz / Pop Expansion (55)
+    "tempo-medium-up",
+    "tempo-up-tempo",
+    "tempo-laid-back",
+    "tempo-blues",
+    "tempo-bebop",
+    "tempo-samba",
+    "tempo-groove",
+    "tempo-groovy",
+    "tempo-relaxed",
+    "tempo-straight",
+    "tempo-even",
+    "tempo-driving",
+    "tempo-steady",
+    "tempo-lively",
+    "tempo-with",
+    "tempo-slowly",
+    "tempo-slower",
+    "tempo-faster",
+    "tempo-freely",
+    "tempo-free",
+    "tempo-lightly",
+    "tempo-light",
+    "tempo-brisk",
+    "tempo-briskly",
+    "tempo-broadly",
+    "tempo-gently",
+    "tempo-flowing",
+    "tempo-solemnly",
+    "tempo-majestically",
+    "tempo-boldly",
+    "tempo-gracefully",
+    "tempo-animation",
+    "tempo-energetic",
+    "tempo-moderate",
+    "tempo-moderately",
+    "tempo-very",
+    "tempo-around",
+    "tempo-about",
+    "tempo-crisply",
+    "tempo-regally",
+    "tempo-cheerfully",
+    "tempo-mysterious",
+    "tempo-fanfare",
+    "tempo-air",
+    "tempo-expression",
+    "tempo-and",
+    "tempo-the",
+    "tempo-time",
+    "tempo-soft",
+    "tempo-jolly",
+    "tempo-deliberate",
+    "tempo-romantic",
+    "tempo-walking",
+    "tempo-bpm",
+    "tempo-hip-hop",
 ];
 
 fn lookup_tempo_word_token(tok: &str) -> Option<&'static str> {
@@ -1584,6 +1847,15 @@ fn render_tempo_word(tok: &str, is_first: bool) -> String {
         "tempo-med" => "Med.".to_string(),
         "tempo-piu" => "più".to_string(),
         "tempo-massig" => "Mässig".to_string(),
+        "tempo-l-istesso" => {
+            if is_first {
+                "L'istesso".to_string()
+            } else {
+                "l'istesso".to_string()
+            }
+        }
+        "tempo-dim" => "dim.".to_string(),
+        "tempo-bpm" => "BPM".to_string(),
         "tempo-swing" | "tempo-jazz" | "tempo-ballad" | "tempo-bossa" | "tempo-latin"
         | "tempo-waltz" | "tempo-funk" | "tempo-rock" | "tempo-shuffle" | "tempo-march" => {
             let base = tok.strip_prefix("tempo-").unwrap_or(tok);
@@ -1625,8 +1897,8 @@ fn parse_bpm_digits(toks: &[&str], idx: &mut usize) -> Result<u32, String> {
         val = val * 10 + d3;
         *idx += 1;
     }
-    if !(10..=400).contains(&val) {
-        return Err(format!("BPM {val} outside [10, 400]"));
+    if !(10..=500).contains(&val) {
+        return Err(format!("BPM {val} outside [10, 500]"));
     }
     Ok(val)
 }
@@ -1820,8 +2092,12 @@ fn unit_to_tempo_eq_tokens(u: TempoUnit) -> &'static [&'static str] {
 fn parse_bpm_rhs(rhs: &str) -> Option<(bool, u32, Option<u32>)> {
     let mut s = rhs.trim();
     let mut circa = false;
-    for pfx in ["circa ", "ca.", "ca ", "c."] {
-        if s.len() >= pfx.len() && s[..pfx.len()].eq_ignore_ascii_case(pfx) {
+    for pfx in [
+        "circa.", "circa ", "approx.", "approx ", "about ", "around ", "ca.", "ca ", "c.",
+    ] {
+        if s.get(..pfx.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(pfx))
+        {
             circa = true;
             s = s[pfx.len()..].trim();
             break;
@@ -1854,7 +2130,7 @@ fn parse_exact_bpm_int(s: &str) -> Option<u32> {
         return None;
     }
     let v: u32 = clean.parse().ok()?;
-    (10..=400).contains(&v).then_some(v)
+    (10..=500).contains(&v).then_some(v)
 }
 
 fn parse_metronome_rhs_or_paren(s: &str) -> Option<ParsedMetronomeV5> {
@@ -1897,10 +2173,14 @@ fn match_tempo_words(raw: &str) -> Option<Vec<&'static str>> {
     while idx < raw_words.len() {
         let clean = |w: &str| -> String {
             w.trim_end_matches([',', ';'])
-                .replace(['ù', 'ú', 'û'], "u")
-                .replace("ä", "a")
-                .replace("Ä", "A")
-                .replace("ß", "ss")
+                .replace('’', "'")
+                .replace(['ä', 'Ä', 'à', 'â', 'á', 'À', 'Â', 'Á'], "a")
+                .replace(['ö', 'Ö', 'ô', 'ò', 'ó', 'Ô', 'Ò', 'Ó'], "o")
+                .replace(['ü', 'Ü', 'ù', 'ú', 'û', 'Ù', 'Ú', 'Û'], "u")
+                .replace(['é', 'è', 'ê', 'ë', 'É', 'È', 'Ê', 'Ë'], "e")
+                .replace(['î', 'ï', 'ì', 'í', 'Î', 'Ï', 'Ì', 'Í'], "i")
+                .replace(['ç', 'Ç'], "c")
+                .replace(['ß', 'ẞ'], "ss")
                 .to_ascii_lowercase()
         };
         let w0 = clean(raw_words[idx]);
@@ -1929,6 +2209,10 @@ fn match_tempo_words(raw: &str) -> Option<Vec<&'static str>> {
                 "in tempo" => Some("tempo-in-tempo"),
                 "alla breve" => Some("tempo-alla-breve"),
                 "di marcia" => Some("tempo-di-marcia"),
+                "medium up" => Some("tempo-medium-up"),
+                "up tempo" => Some("tempo-up-tempo"),
+                "laid back" => Some("tempo-laid-back"),
+                "hip hop" => Some("tempo-hip-hop"),
                 _ => None,
             };
             if let Some(mtok) = multi {
@@ -1939,12 +2223,52 @@ fn match_tempo_words(raw: &str) -> Option<Vec<&'static str>> {
         }
         let w0_no_dot = w0.trim_end_matches('.');
         let single = match w0.as_str() {
+            // Zero-cost spelling, umlaut-digraph, apostrophe & musical abbreviation aliases
             "piu" => Some("tempo-piu"),
             "massig" | "maessig" => Some("tempo-massig"),
+            "froehlich" => Some("tempo-frohlich"),
+            "draengend" => Some("tempo-drangend"),
+            "zurueckhaltend" => Some("tempo-zuruckhaltend"),
+            "kraeftig" => Some("tempo-kraftig"),
+            "zaertlich" => Some("tempo-zartlich"),
+            "stuermisch" => Some("tempo-sturmisch"),
+            "aeusserst" => Some("tempo-ausserst"),
+            "traeumend" => Some("tempo-traumend"),
+            "schwaermerisch" => Some("tempo-schwarmerisch"),
+            "schwermuetig" => Some("tempo-schwermutig"),
+            "wehmuetig" => Some("tempo-wehmutig"),
+            "laessig" => Some("tempo-lassig"),
+            "majestaetisch" => Some("tempo-majestatisch"),
+            "commodo" => Some("tempo-comodo"),
+            "appassionata" => Some("tempo-appassionato"),
+            "l'istesso" | "listesso" => Some("tempo-l-istesso"),
+            "leggero" | "legg." | "legg" => Some("tempo-leggiero"),
+            "espress." | "espress" | "espr." | "espr" => Some("tempo-espressivo"),
+            "sost." | "sost" => Some("tempo-sostenuto"),
+            "tranq." | "tranq" => Some("tempo-tranquillo"),
+            "graz." | "graz" => Some("tempo-grazioso"),
+            "allarg." | "allarg" => Some("tempo-allargando"),
+            "string." | "string" => Some("tempo-stringendo"),
+            "riten." | "riten" => Some("tempo-ritenuto"),
+            "marc." | "marc" => Some("tempo-marcato"),
+            "ten." => Some("tempo-tenuto"),
+            "mod." => Some("tempo-moderato"),
+            "dimin." | "dimin" | "diminuendo" => Some("tempo-dim"),
+            "stentato" => Some("tempo-stentate"),
+            "bizzarro" => Some("tempo-bizarro"),
+            "cal." => Some("tempo-calando"),
+            "rub." => Some("tempo-rubato"),
+            "anim." => Some("tempo-animato"),
+            "dol." => Some("tempo-dolce"),
+            "lib." => Some("tempo-libitum"),
             "med." | "med" => Some("tempo-med"),
             "rit." | "rit" | "ritard." | "ritard" | "ritardando" => Some("tempo-rit"),
             "rall." | "rall" | "rallentando" => Some("tempo-rall"),
             "accel." | "accel" | "accelerando" => Some("tempo-accel"),
+            "laidback" => Some("tempo-laid-back"),
+            "uptempo" => Some("tempo-up-tempo"),
+            "hiphop" => Some("tempo-hip-hop"),
+            "mediumup" => Some("tempo-medium-up"),
             _ => {
                 // Only strip trailing `.` on exact dictionary matches if not a typo like `allrgretto.`
                 let cand = format!("tempo-{w0_no_dot}");
