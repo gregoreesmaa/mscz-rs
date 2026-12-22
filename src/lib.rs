@@ -4397,7 +4397,7 @@ fn write_timed_event_xml(
 }
 
 /// Deduplicate identical Layer-3 / direction events at the same `(tick, kind, normalized_value)`
-/// within a single `(measure, staff)` bucket, preserving first-seen order.
+/// Within a single `(measure, staff)` bucket, preserving first-seen order.
 fn dedup_timed_events<'a>(timed: &mut Vec<(i64, &'a TimedEvent)>) {
     let mut seen: std::collections::HashSet<(i64, &'static str, String)> =
         std::collections::HashSet::new();
@@ -4425,6 +4425,313 @@ fn dedup_timed_events<'a>(timed: &mut Vec<(i64, &'a TimedEvent)>) {
             true
         }
     });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenOttavaSize {
+    Size8,
+    Size15,
+}
+
+#[derive(Default)]
+struct CrossStaffOttavaResolution {
+    skip_s_attr_events: std::collections::BTreeSet<(usize, usize)>,
+    skip_p_attr_events: std::collections::BTreeSet<(usize, usize, usize)>,
+    injected_stops_pre: BTreeMap<(usize, usize), Vec<TimedEvent>>,
+    injected_stops_post: BTreeMap<(usize, usize), Vec<TimedEvent>>,
+}
+
+/// Resolve cross-staff octave-shift (`ottava` / `ottava-15`) stops within one multi-staff
+/// `<part>` group (`group_parts.len() >= 2`).
+///
+/// When a stop arrives on a staff that has NO open octave-shift spanner AND **exactly one**
+/// sibling staff in the same multi-staff `<part>` currently has an open octave-shift spanner,
+/// the orphan stop is retargeted to that sole open sibling staff so it closes cleanly instead
+/// of leaking `ottava` across the remainder of the piece. Normal same-staff stops and
+/// ambiguous multi-open-staff cases are left untouched.
+fn resolve_group_cross_staff_ottava_stops(
+    score: &Score,
+    group_parts: &[Part],
+    n_measures: usize,
+    include_score_attrs_on_staff0: bool,
+    losses: &mut LossTable,
+) -> CrossStaffOttavaResolution {
+    let mut res = CrossStaffOttavaResolution::default();
+    let len = group_parts.len();
+    if len < 2 || n_measures == 0 {
+        return res;
+    }
+
+    #[derive(Clone)]
+    struct OttavaEvRef {
+        si: usize,
+        is_s_attr: bool,
+        te_idx: usize,
+        onset_beats: f64,
+        is_start: bool,
+        size: OpenOttavaSize,
+    }
+
+    let mut open: Vec<Option<OpenOttavaSize>> = vec![None; len];
+
+    for m in 0..n_measures {
+        let m1 = m as u32 + 1;
+        let mut by_tick: BTreeMap<i64, Vec<OttavaEvRef>> = BTreeMap::new();
+
+        if include_score_attrs_on_staff0 {
+            if let Some(a) = measure_attr(score, m1) {
+                for (te_idx, te) in a.timed_events.iter().enumerate() {
+                    if matches!(te.kind.as_str(), "ottava" | "ottava-15") {
+                        let tick = ((te.onset_beats * score.divisions as f64).round() as i64).max(0);
+                        let is_start =
+                            matches!(te.value.as_str(), "8va" | "8vb" | "15ma" | "15mb");
+                        let size = if te.kind == "ottava-15"
+                            || matches!(te.value.as_str(), "15ma" | "15mb")
+                        {
+                            OpenOttavaSize::Size15
+                        } else {
+                            OpenOttavaSize::Size8
+                        };
+                        by_tick.entry(tick).or_default().push(OttavaEvRef {
+                            si: 0,
+                            is_s_attr: true,
+                            te_idx,
+                            onset_beats: te.onset_beats,
+                            is_start,
+                            size,
+                        });
+                    }
+                }
+            }
+        }
+
+        for (si, sp) in group_parts.iter().enumerate() {
+            if let Some(a) = part_measure_attr(sp, m1) {
+                for (te_idx, te) in a.timed_events.iter().enumerate() {
+                    if matches!(te.kind.as_str(), "ottava" | "ottava-15") {
+                        let tick = ((te.onset_beats * score.divisions as f64).round() as i64).max(0);
+                        let is_start =
+                            matches!(te.value.as_str(), "8va" | "8vb" | "15ma" | "15mb");
+                        let size = if te.kind == "ottava-15"
+                            || matches!(te.value.as_str(), "15ma" | "15mb")
+                        {
+                            OpenOttavaSize::Size15
+                        } else {
+                            OpenOttavaSize::Size8
+                        };
+                        by_tick.entry(tick).or_default().push(OttavaEvRef {
+                            si,
+                            is_s_attr: false,
+                            te_idx,
+                            onset_beats: te.onset_beats,
+                            is_start,
+                            size,
+                        });
+                    }
+                }
+            }
+        }
+
+        for (_tick, evs) in by_tick {
+            let mut handled = vec![false; evs.len()];
+
+            // Phase 1a: Same-staff stops close an already-open spanner on the same staff.
+            for (ei, ev) in evs.iter().enumerate() {
+                if !ev.is_start && open[ev.si].is_some() {
+                    open[ev.si] = None;
+                    handled[ei] = true;
+                }
+            }
+
+            // Phase 1b: Cross-staff stops closing a sibling already open BEFORE this tick
+            // (so the retargeted stop precedes any new start at this same tick).
+            for (ei, ev) in evs.iter().enumerate() {
+                if handled[ei] || ev.is_start || open[ev.si].is_some() {
+                    continue;
+                }
+                let mut sole_target: Option<usize> = None;
+                let mut open_count = 0usize;
+                for (other, st) in open.iter().enumerate() {
+                    if other != ev.si && st.is_some() {
+                        sole_target = Some(other);
+                        open_count += 1;
+                    }
+                }
+                if open_count == 1 {
+                    let target_si = sole_target.unwrap();
+                    let open_size = open[target_si].take().unwrap();
+                    let stop_kind = match open_size {
+                        OpenOttavaSize::Size8 => "ottava",
+                        OpenOttavaSize::Size15 => "ottava-15",
+                    };
+                    if ev.is_s_attr {
+                        res.skip_s_attr_events.insert((m, ev.te_idx));
+                    } else {
+                        res.skip_p_attr_events.insert((m, ev.si, ev.te_idx));
+                    }
+                    res.injected_stops_pre
+                        .entry((m, target_si))
+                        .or_default()
+                        .push(TimedEvent {
+                            onset_beats: ev.onset_beats,
+                            kind: stop_kind.to_string(),
+                            value: "stop".to_string(),
+                        });
+                    losses.push(
+                        "info",
+                        "cross-staff-ottava-stop-retargeted",
+                        format!(
+                            "measure {}: retargeted orphan {} stop from staff {} to open sibling staff {}",
+                            m + 1,
+                            stop_kind,
+                            ev.si + 1,
+                            target_si + 1
+                        ),
+                        Some(group_parts[target_si].name.clone()),
+                        None,
+                    );
+                    handled[ei] = true;
+                }
+            }
+
+            // Phase 2: Process starts at this tick.
+            for (ei, ev) in evs.iter().enumerate() {
+                if ev.is_start {
+                    open[ev.si] = Some(ev.size);
+                    handled[ei] = true;
+                }
+            }
+
+            // Phase 3: Remaining stops at this tick (same-staff zero-span stop, or cross-staff
+            // stop closing a sole sibling that opened at this same tick).
+            for (ei, ev) in evs.iter().enumerate() {
+                if handled[ei] || ev.is_start {
+                    continue;
+                }
+                if open[ev.si].is_some() {
+                    open[ev.si] = None;
+                    continue;
+                }
+                let mut sole_target: Option<usize> = None;
+                let mut open_count = 0usize;
+                for (other, st) in open.iter().enumerate() {
+                    if other != ev.si && st.is_some() {
+                        sole_target = Some(other);
+                        open_count += 1;
+                    }
+                }
+                if open_count == 1 {
+                    let target_si = sole_target.unwrap();
+                    let open_size = open[target_si].take().unwrap();
+                    let stop_kind = match open_size {
+                        OpenOttavaSize::Size8 => "ottava",
+                        OpenOttavaSize::Size15 => "ottava-15",
+                    };
+                    if ev.is_s_attr {
+                        res.skip_s_attr_events.insert((m, ev.te_idx));
+                    } else {
+                        res.skip_p_attr_events.insert((m, ev.si, ev.te_idx));
+                    }
+                    res.injected_stops_post
+                        .entry((m, target_si))
+                        .or_default()
+                        .push(TimedEvent {
+                            onset_beats: ev.onset_beats,
+                            kind: stop_kind.to_string(),
+                            value: "stop".to_string(),
+                        });
+                    losses.push(
+                        "info",
+                        "cross-staff-ottava-stop-retargeted",
+                        format!(
+                            "measure {}: retargeted orphan {} stop from staff {} to open sibling staff {}",
+                            m + 1,
+                            stop_kind,
+                            ev.si + 1,
+                            target_si + 1
+                        ),
+                        Some(group_parts[target_si].name.clone()),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    res
+}
+
+/// Collect cursor-anchored `TimedEvent`s for one staff `si` in measure `m`, applying
+/// any cross-staff octave-shift overrides and deduplication.
+fn collect_staff_timed_events<'a>(
+    divisions: u32,
+    m: usize,
+    si: usize,
+    s_attrs: Option<&'a MeasureAttr>,
+    p_attrs: Option<&'a MeasureAttr>,
+    ottava_res: Option<&'a CrossStaffOttavaResolution>,
+) -> (Vec<(i64, &'a TimedEvent)>, bool, bool, bool, bool) {
+    let mut timed: Vec<(i64, &'a TimedEvent)> = Vec::new();
+    let mut s_has_timed_dyn = false;
+    let mut s_has_timed_hp = false;
+    let mut p_has_timed_dyn = false;
+    let mut p_has_timed_hp = false;
+
+    if let Some(res) = ottava_res {
+        if let Some(pre) = res.injected_stops_pre.get(&(m, si)) {
+            for te in pre {
+                let tick = (te.onset_beats * divisions as f64).round() as i64;
+                timed.push((tick.max(0), te));
+            }
+        }
+    }
+    if si == 0 {
+        if let Some(a) = s_attrs {
+            for (te_idx, te) in a.timed_events.iter().enumerate() {
+                if te.kind == "dynamic" {
+                    s_has_timed_dyn = true;
+                } else if matches!(te.kind.as_str(), "hairpin" | "hairpin-num") {
+                    s_has_timed_hp = true;
+                }
+                if ottava_res.is_some_and(|r| r.skip_s_attr_events.contains(&(m, te_idx))) {
+                    continue;
+                }
+                let tick = (te.onset_beats * divisions as f64).round() as i64;
+                timed.push((tick.max(0), te));
+            }
+        }
+    }
+    if let Some(a) = p_attrs {
+        for (te_idx, te) in a.timed_events.iter().enumerate() {
+            if te.kind == "dynamic" {
+                p_has_timed_dyn = true;
+            } else if matches!(te.kind.as_str(), "hairpin" | "hairpin-num") {
+                p_has_timed_hp = true;
+            }
+            if ottava_res.is_some_and(|r| r.skip_p_attr_events.contains(&(m, si, te_idx))) {
+                continue;
+            }
+            let tick = (te.onset_beats * divisions as f64).round() as i64;
+            timed.push((tick.max(0), te));
+        }
+    }
+    if let Some(res) = ottava_res {
+        if let Some(post) = res.injected_stops_post.get(&(m, si)) {
+            for te in post {
+                let tick = (te.onset_beats * divisions as f64).round() as i64;
+                timed.push((tick.max(0), te));
+            }
+        }
+    }
+    timed.sort_by_key(|(tick, _)| *tick);
+    dedup_timed_events(&mut timed);
+    (
+        timed,
+        s_has_timed_dyn,
+        s_has_timed_hp,
+        p_has_timed_dyn,
+        p_has_timed_hp,
+    )
 }
 
 /// Emit a voice's segments while interleaving cursor-anchored `timed_events` at their
@@ -5268,8 +5575,15 @@ pub fn to_musicxml_version(
             let m0 = windows.get(m).map(|&(a, _)| a).unwrap_or(0);
             let measure_start_clef = active_clef_sign;
             if voices.is_empty() {
+                let is_perc_staff_lines =
+                    part.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
                 for &(_, te) in &timed {
-                    write_timed_event_xml(&mut out, te, None, None);
+                    let suppress_harm = (is_percussion_clef(active_clef_sign)
+                        || is_perc_staff_lines)
+                        && matches!(te.kind.as_str(), "harm" | "harmony" | "harm_v5");
+                    if !suppress_harm {
+                        write_timed_event_xml(&mut out, te, None, None);
+                    }
                     if te.kind == "clef" {
                         if let Some(sign) = te.value.split('-').next().and_then(|s| s.chars().next()) {
                             active_clef_sign = sign;
@@ -5363,6 +5677,13 @@ pub fn to_musicxml_version(
         let layout_hi = layout_part(score, part_hi, &windows, losses);
         let layout_lo = layout_part(score, part_lo, &windows, losses);
         let n_measures = layout_hi.len().max(layout_lo.len());
+        let ottava_res = resolve_group_cross_staff_ottava_stops(
+            score,
+            &score.parts[start..start + 2],
+            n_measures,
+            true,
+            losses,
+        );
 
         let _ = writeln!(out, "  <part id=\"P{p_id}\">");
         let mut measure_repeat_open = false;
@@ -5623,35 +5944,15 @@ pub fn to_musicxml_version(
             }
             write_left_barline_xml(&mut out, barline_left, volta);
             let m0 = windows.get(m).map(|&(a, _)| a).unwrap_or(0);
-            let mut timed1: Vec<(i64, &TimedEvent)> = Vec::new();
-            let mut s_has_timed_dyn = false;
-            let mut s_has_timed_hp = false;
-            let mut p1_has_timed_dyn = false;
-            let mut p1_has_timed_hp = false;
-            if let Some(a) = s_attrs {
-                for te in &a.timed_events {
-                    if te.kind == "dynamic" {
-                        s_has_timed_dyn = true;
-                    } else if matches!(te.kind.as_str(), "hairpin" | "hairpin-num") {
-                        s_has_timed_hp = true;
-                    }
-                    let tick = (te.onset_beats * score.divisions as f64).round() as i64;
-                    timed1.push((tick.max(0), te));
-                }
-            }
-            if let Some(a) = p1_attrs {
-                for te in &a.timed_events {
-                    if te.kind == "dynamic" {
-                        p1_has_timed_dyn = true;
-                    } else if matches!(te.kind.as_str(), "hairpin" | "hairpin-num") {
-                        p1_has_timed_hp = true;
-                    }
-                    let tick = (te.onset_beats * score.divisions as f64).round() as i64;
-                    timed1.push((tick.max(0), te));
-                }
-            }
-            timed1.sort_by_key(|(tick, _)| *tick);
-            dedup_timed_events(&mut timed1);
+            let (timed1, s_has_timed_dyn, s_has_timed_hp, p1_has_timed_dyn, p1_has_timed_hp) =
+                collect_staff_timed_events(
+                    score.divisions,
+                    m,
+                    0,
+                    s_attrs,
+                    p1_attrs,
+                    Some(&ottava_res),
+                );
             if let Some(a) = s_attrs {
                 if !s_has_timed_dyn {
                     for d in a.all_dynamics() {
@@ -5679,8 +5980,14 @@ pub fn to_musicxml_version(
             let voices1 = layout_hi.get(m).map(Vec::as_slice).unwrap_or(&[]);
             let measure_start_clef_hi = active_clef_hi;
             if voices1.is_empty() {
+                let is_perc_hi_lines =
+                    part_hi.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
                 for &(_, te) in &timed1 {
-                    write_timed_event_xml(&mut out, te, Some(1), None);
+                    let suppress_harm = (is_percussion_clef(active_clef_hi) || is_perc_hi_lines)
+                        && matches!(te.kind.as_str(), "harm" | "harmony" | "harm_v5");
+                    if !suppress_harm {
+                        write_timed_event_xml(&mut out, te, Some(1), None);
+                    }
                     if te.kind == "clef" {
                         if let Some(sign) = te.value.split('-').next().and_then(|s| s.chars().next()) {
                             active_clef_hi = sign;
@@ -5732,22 +6039,14 @@ pub fn to_musicxml_version(
             if !voices1.is_empty() && !voices2.is_empty() {
                 let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
             }
-            let mut timed2: Vec<(i64, &TimedEvent)> = Vec::new();
-            let mut p2_has_timed_dyn = false;
-            let mut p2_has_timed_hp = false;
-            if let Some(a) = p2_attrs {
-                for te in &a.timed_events {
-                    if te.kind == "dynamic" {
-                        p2_has_timed_dyn = true;
-                    } else if matches!(te.kind.as_str(), "hairpin" | "hairpin-num") {
-                        p2_has_timed_hp = true;
-                    }
-                    let tick = (te.onset_beats * score.divisions as f64).round() as i64;
-                    timed2.push((tick.max(0), te));
-                }
-            }
-            timed2.sort_by_key(|(tick, _)| *tick);
-            dedup_timed_events(&mut timed2);
+            let (timed2, _, _, p2_has_timed_dyn, p2_has_timed_hp) = collect_staff_timed_events(
+                score.divisions,
+                m,
+                1,
+                None,
+                p2_attrs,
+                Some(&ottava_res),
+            );
             if let Some(a) = p2_attrs {
                 if !p2_has_timed_dyn {
                     for d in a.all_dynamics() {
@@ -5762,8 +6061,14 @@ pub fn to_musicxml_version(
             }
             let measure_start_clef_lo = active_clef_lo;
             if voices2.is_empty() {
+                let is_perc_lo_lines =
+                    part_lo.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
                 for &(_, te) in &timed2 {
-                    write_timed_event_xml(&mut out, te, Some(2), None);
+                    let suppress_harm = (is_percussion_clef(active_clef_lo) || is_perc_lo_lines)
+                        && matches!(te.kind.as_str(), "harm" | "harmony" | "harm_v5");
+                    if !suppress_harm {
+                        write_timed_event_xml(&mut out, te, Some(2), None);
+                    }
                     if te.kind == "clef" {
                         if let Some(sign) = te.value.split('-').next().and_then(|s| s.chars().next()) {
                             active_clef_lo = sign;
@@ -5856,6 +6161,13 @@ pub fn to_musicxml_version(
                 .map(|p| layout_part(score, p, &windows, losses))
                 .collect();
             let n_measures = layouts.iter().map(Vec::len).max().unwrap_or(0);
+            let ottava_res = resolve_group_cross_staff_ottava_stops(
+                score,
+                group_parts,
+                n_measures,
+                true,
+                losses,
+            );
             let _ = writeln!(out, "  <part id=\"P{p_id}\">");
             let mut active_clefs: Vec<char> = group_parts
                 .iter()
@@ -6098,37 +6410,15 @@ pub fn to_musicxml_version(
                         active_keys[si] = k;
                     }
                     acc_states[si].reset_for_measure(active_keys[si]);
-                    let mut timed_si: Vec<(i64, &TimedEvent)> = Vec::new();
-                    let mut s_has_timed_dyn = false;
-                    let mut s_has_timed_hp = false;
-                    let mut p_has_timed_dyn = false;
-                    let mut p_has_timed_hp = false;
-                    if si == 0 {
-                        if let Some(a) = s_attrs {
-                            for te in &a.timed_events {
-                                if te.kind == "dynamic" {
-                                    s_has_timed_dyn = true;
-                                } else if matches!(te.kind.as_str(), "hairpin" | "hairpin-num") {
-                                    s_has_timed_hp = true;
-                                }
-                                let tick = (te.onset_beats * score.divisions as f64).round() as i64;
-                                timed_si.push((tick.max(0), te));
-                            }
-                        }
-                    }
-                    if let Some(a) = p_attrs {
-                        for te in &a.timed_events {
-                            if te.kind == "dynamic" {
-                                p_has_timed_dyn = true;
-                            } else if matches!(te.kind.as_str(), "hairpin" | "hairpin-num") {
-                                p_has_timed_hp = true;
-                            }
-                            let tick = (te.onset_beats * score.divisions as f64).round() as i64;
-                            timed_si.push((tick.max(0), te));
-                        }
-                    }
-                    timed_si.sort_by_key(|(tick, _)| *tick);
-                    dedup_timed_events(&mut timed_si);
+                    let (timed_si, s_has_timed_dyn, s_has_timed_hp, p_has_timed_dyn, p_has_timed_hp) =
+                        collect_staff_timed_events(
+                            score.divisions,
+                            m,
+                            si,
+                            s_attrs,
+                            p_attrs,
+                            Some(&ottava_res),
+                        );
                     let voices = layouts[si].get(m).map(Vec::as_slice).unwrap_or(&[]);
                     if emitted_any_staff && !voices.is_empty() {
                         let _ = writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
@@ -6160,8 +6450,22 @@ pub fn to_musicxml_version(
                         }
                     }
                     if voices.is_empty() {
+                        let is_perc_si_lines =
+                            sp.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
                         for &(_, te) in &timed_si {
-                            write_timed_event_xml(&mut out, te, Some(st_num), None);
+                            let suppress_harm = (is_percussion_clef(active_clefs[si])
+                                || is_perc_si_lines)
+                                && matches!(te.kind.as_str(), "harm" | "harmony" | "harm_v5");
+                            if !suppress_harm {
+                                write_timed_event_xml(&mut out, te, Some(st_num), None);
+                            }
+                            if te.kind == "clef" {
+                                if let Some(sign) =
+                                    te.value.split('-').next().and_then(|s| s.chars().next())
+                                {
+                                    active_clefs[si] = sign;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -7401,10 +7705,12 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     }
     let part_groups = group_musicxml_parts(&score.parts);
     let mut staff_group_start = vec![0usize; score.parts.len()];
+    let mut staff_group_idx = vec![0usize; score.parts.len()];
     for (g_idx, &(start, len)) in part_groups.iter().enumerate() {
         for off in 0..len {
             if start + off < staff_group_start.len() {
                 staff_group_start[start + off] = start;
+                staff_group_idx[start + off] = g_idx;
             }
         }
         let lead_part = &score.parts[start];
@@ -7578,9 +7884,25 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     }
 
     let windows = score.measure_windows();
+    let group_ottava_resolutions: Vec<Option<CrossStaffOttavaResolution>> = part_groups
+        .iter()
+        .map(|&(start, len)| {
+            (len >= 2).then(|| {
+                resolve_group_cross_staff_ottava_stops(
+                    score,
+                    &score.parts[start..start + len],
+                    windows.len(),
+                    false,
+                    losses,
+                )
+            })
+        })
+        .collect();
 
     for (i, part) in score.parts.iter().enumerate() {
         let local_staff_num = (i - staff_group_start[i] + 1) as i32;
+        let group_si = i - staff_group_start[i];
+        let ottava_res = group_ottava_resolutions[staff_group_idx[i]].as_ref();
         let _ = writeln!(out, "    <Staff id=\"{}\">", i + 1);
         if i == 0 {
             let has_explicit_title = !score.title.trim().is_empty() && score.title != "Untitled";
@@ -7741,6 +8063,15 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
             let mut m_hps: Vec<(i64, u32, &str)> = Vec::new();
             let mut m_otts: Vec<(i64, &str)> = Vec::new();
             let mut m_peds: Vec<(i64, &str)> = Vec::new();
+            if let Some(res) = ottava_res {
+                if let Some(pre) = res.injected_stops_pre.get(&(m, group_si)) {
+                    for te in pre {
+                        let tick =
+                            ((te.onset_beats * score.divisions as f64).round() as i64).max(0);
+                        m_otts.push((tick, te.value.as_str()));
+                    }
+                }
+            }
             if let Some(a) = s_attrs {
                 if !s_has_timed_hp {
                     for h in a.all_hairpins() {
@@ -7769,7 +8100,7 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         m_hps.push((0, 0, h));
                     }
                 }
-                for te in &a.timed_events {
+                for (te_idx, te) in a.timed_events.iter().enumerate() {
                     let tick = ((te.onset_beats * score.divisions as f64).round() as i64).max(0);
                     match te.kind.as_str() {
                         "hairpin" => m_hps.push((tick, 0, te.value.as_str())),
@@ -7779,9 +8110,24 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                 m_hps.push((tick, n, spec));
                             }
                         }
-                        "ottava" | "ottava-15" => m_otts.push((tick, te.value.as_str())),
+                        "ottava" | "ottava-15" => {
+                            if ottava_res
+                                .is_none_or(|r| !r.skip_p_attr_events.contains(&(m, group_si, te_idx)))
+                            {
+                                m_otts.push((tick, te.value.as_str()));
+                            }
+                        }
                         "pedal" => m_peds.push((tick, te.value.as_str())),
                         _ => {}
+                    }
+                }
+            }
+            if let Some(res) = ottava_res {
+                if let Some(post) = res.injected_stops_post.get(&(m, group_si)) {
+                    for te in post {
+                        let tick =
+                            ((te.onset_beats * score.divisions as f64).round() as i64).max(0);
+                        m_otts.push((tick, te.value.as_str()));
                     }
                 }
             }
@@ -8409,6 +8755,8 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 let planned_tuplets = plan_mscx_tuplets(items, score.divisions, mlen);
                 let mut active_tuplet_end: Option<usize> = None;
                 let mut emitted_frac = MscxFrac::ZERO;
+                let mut tuplet_cursor_frac = MscxFrac::ZERO;
+                let mut active_tuplet_ratio: Option<(u32, u32)> = None;
 
                 let is_mrep_bar = vi == 0
                     && m_full
@@ -8452,10 +8800,65 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     if is_mrep_bar {
                         break;
                     }
+                    let rem = measure_len_frac.sub(emitted_frac);
+                    let was_in_tuplet = active_tuplet_end.is_some();
+                    let open_tuplet = if active_tuplet_end.is_none() {
+                        planned_tuplets.get(&ii).filter(|pt| pt.actual_frac <= rem)
+                    } else {
+                        None
+                    };
+                    let in_tuplet = was_in_tuplet || open_tuplet.is_some();
+                    let is_measure_rest = !in_tuplet
+                        && emitted_frac.is_zero()
+                        && item.is_rest
+                        && !item.grace
+                        && !item.forward
+                        && ((items.len() == 1 && item.dur_ticks == mlen)
+                            || (vi == 0
+                                && items.len() == 2
+                                && items[0]
+                                    .members
+                                    .first()
+                                    .is_some_and(|s| s.note.measure_rest)
+                                && items[1].forward));
+                    let item_will_drop = (item.grace && item.is_rest)
+                        || (!in_tuplet && !is_measure_rest && !rem.is_positive());
+
                     if vi == 0 {
-                        while hi < m_harms.len() && m_harms[hi].0 <= item.off_ticks {
-                            write_mscx_harmony_event(&mut out, m_harms[hi].1, m_harms[hi].2);
-                            hi += 1;
+                        if !item_will_drop {
+                            let cursor_frac = if was_in_tuplet {
+                                tuplet_cursor_frac
+                            } else {
+                                emitted_frac
+                            };
+                            let actual_cursor = ((cursor_frac.num * (score.divisions as i128 * 4))
+                                / cursor_frac.den.max(1)) as i64;
+                            let mut harm_cursor = actual_cursor;
+                            while hi < m_harms.len() && m_harms[hi].0 <= item.off_ticks {
+                                let target_tick = m_harms[hi].0.max(0);
+                                let df = target_tick - harm_cursor;
+                                if df != 0 {
+                                    write_mscx_location_xml(
+                                        &mut out,
+                                        "          ",
+                                        0,
+                                        df,
+                                        score.divisions,
+                                    );
+                                    harm_cursor = target_tick;
+                                }
+                                write_mscx_harmony_event(&mut out, m_harms[hi].1, m_harms[hi].2);
+                                hi += 1;
+                            }
+                            if harm_cursor != actual_cursor {
+                                write_mscx_location_xml(
+                                    &mut out,
+                                    "          ",
+                                    0,
+                                    actual_cursor - harm_cursor,
+                                    score.divisions,
+                                );
+                            }
                         }
                         while ici < m_inst_changes.len() && m_inst_changes[ici].0 <= item.off_ticks {
                             let (_, nm, tr) = m_inst_changes[ici];
@@ -8474,38 +8877,19 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         }
                     }
 
-                    let rem = measure_len_frac.sub(emitted_frac);
-
                     // Open a pre-validated `<Tuplet>` only if its full musical duration fits
                     // cleanly within the remaining measure budget.
-                    if active_tuplet_end.is_none() {
-                        if let Some(pt) = planned_tuplets.get(&ii) {
-                            if pt.actual_frac <= rem {
-                                out.push_str("          <Tuplet>\n");
-                                let _ = writeln!(out, "            <normalNotes>{}</normalNotes>", pt.normal);
-                                let _ = writeln!(out, "            <actualNotes>{}</actualNotes>", pt.actual);
-                                let _ = writeln!(out, "            <baseNote>{}</baseNote>", pt.base_name);
-                                out.push_str("            </Tuplet>\n");
-                                active_tuplet_end = Some(pt.end_idx);
-                                emitted_frac = emitted_frac.add(pt.actual_frac);
-                            }
-                        }
+                    if let Some(pt) = open_tuplet {
+                        out.push_str("          <Tuplet>\n");
+                        let _ = writeln!(out, "            <normalNotes>{}</normalNotes>", pt.normal);
+                        let _ = writeln!(out, "            <actualNotes>{}</actualNotes>", pt.actual);
+                        let _ = writeln!(out, "            <baseNote>{}</baseNote>", pt.base_name);
+                        out.push_str("            </Tuplet>\n");
+                        active_tuplet_end = Some(pt.end_idx);
+                        tuplet_cursor_frac = emitted_frac;
+                        active_tuplet_ratio = Some((pt.normal, pt.actual));
+                        emitted_frac = emitted_frac.add(pt.actual_frac);
                     }
-
-                    let in_tuplet = active_tuplet_end.is_some();
-                    let is_measure_rest = !in_tuplet
-                        && emitted_frac.is_zero()
-                        && item.is_rest
-                        && !item.grace
-                        && !item.forward
-                        && ((items.len() == 1 && item.dur_ticks == mlen)
-                            || (vi == 0
-                                && items.len() == 2
-                                && items[0]
-                                    .members
-                                    .first()
-                                    .is_some_and(|s| s.note.measure_rest)
-                                && items[1].forward));
 
                     if item.grace {
                         if item.is_rest {
@@ -8634,9 +9018,16 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                                 writeln!(out, "            <durationType>{dtype}</durationType>");
                         }
                         out.push_str("            </Rest>\n");
+                        if !item.grace {
+                            if let Some((tn, ta)) = active_tuplet_ratio {
+                                tuplet_cursor_frac = tuplet_cursor_frac
+                                    .add(mscx_type_frac(dtype, dots).mul_u32(tn).div_u32(ta));
+                            }
+                        }
                         if active_tuplet_end == Some(ii) {
                             out.push_str("          <endTuplet/>\n");
                             active_tuplet_end = None;
+                            active_tuplet_ratio = None;
                         }
                         continue;
                     }
@@ -8878,9 +9269,16 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         out.push_str("              </Note>\n");
                     }
                     out.push_str("            </Chord>\n");
+                    if !item.grace {
+                        if let Some((tn, ta)) = active_tuplet_ratio {
+                            tuplet_cursor_frac = tuplet_cursor_frac
+                                .add(mscx_type_frac(dtype, dots).mul_u32(tn).div_u32(ta));
+                        }
+                    }
                     if active_tuplet_end == Some(ii) {
                         out.push_str("          <endTuplet/>\n");
                         active_tuplet_end = None;
+                        active_tuplet_ratio = None;
                     }
                     let mut emitted_breath = false;
                     let mut emitted_caesura = false;
@@ -8904,8 +9302,9 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                         }
                     }
                 }
-                if active_tuplet_end.is_some() {
+                if active_tuplet_end.take().is_some() {
                     out.push_str("          <endTuplet/>\n");
+                    let _ = active_tuplet_ratio.take();
                 }
                 if vi == 0 || !items.is_empty() {
                     let rem = measure_len_frac.sub(emitted_frac);
@@ -8942,9 +9341,36 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 }
 
                 if vi == 0 {
-                    while hi < m_harms.len() {
-                        write_mscx_harmony_event(&mut out, m_harms[hi].1, m_harms[hi].2);
-                        hi += 1;
+                    if hi < m_harms.len() {
+                        let end_frac = emitted_frac.max(measure_len_frac);
+                        let end_ticks = ((end_frac.num * (score.divisions as i128 * 4))
+                            / end_frac.den.max(1)) as i64;
+                        let mut harm_cursor = end_ticks;
+                        while hi < m_harms.len() {
+                            let target_tick = m_harms[hi].0.clamp(0, end_ticks);
+                            let df = target_tick - harm_cursor;
+                            if df != 0 {
+                                write_mscx_location_xml(
+                                    &mut out,
+                                    "          ",
+                                    0,
+                                    df,
+                                    score.divisions,
+                                );
+                                harm_cursor = target_tick;
+                            }
+                            write_mscx_harmony_event(&mut out, m_harms[hi].1, m_harms[hi].2);
+                            hi += 1;
+                        }
+                        if harm_cursor != end_ticks {
+                            write_mscx_location_xml(
+                                &mut out,
+                                "          ",
+                                0,
+                                end_ticks - harm_cursor,
+                                score.divisions,
+                            );
+                        }
                     }
                     while ici < m_inst_changes.len() {
                         let (_, nm, tr) = m_inst_changes[ici];
@@ -12322,5 +12748,434 @@ mod tests {
         );
         let issues = validate_musicxml(&xml);
         assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
+    }
+
+    #[test]
+    fn cross_staff_ottava_stop_closes_sole_open_sibling_and_preserves_normal_and_multi_open() {
+        // 1. Cross-staff stop in P2 (2-staff Piano): P2 m1 emits 8va on staff=1 and stop on staff=2.
+        //    Must retarget stop to staff=1 so staff=1 closes in m1 and remains ottava=0 in m2..m3.
+        let input_cross = ScoreInput {
+            title: Some("Cross-Staff 8va Stop".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            parts: vec![
+                PartInput {
+                    name: "Violin".to_string(),
+                    clef_sign: Some('G'),
+                    clef_line: Some(2),
+                    notes: vec![
+                        NoteInput::note("A4", 0.0, 4.0),
+                        NoteInput::note("B4", 4.0, 4.0),
+                        NoteInput::note("C5", 8.0, 4.0),
+                    ],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Piano RH".to_string(),
+                    clef_sign: Some('G'),
+                    clef_line: Some(2),
+                    notes: vec![
+                        NoteInput::note("C5", 0.0, 2.0),
+                        NoteInput::note("D5", 2.0, 2.0),
+                        NoteInput::note("E5", 4.0, 4.0),
+                        NoteInput::note("F5", 8.0, 4.0),
+                    ],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        timed_events: vec![TimedEvent {
+                            onset_beats: 0.0,
+                            kind: "ottava".to_string(),
+                            value: "8va".to_string(),
+                        }],
+                        ..Default::default()
+                    }],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(1),
+                        group_symbol: Some("brace".to_string()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Piano LH".to_string(),
+                    clef_sign: Some('F'),
+                    clef_line: Some(4),
+                    notes: vec![
+                        NoteInput::note("C3", 0.0, 2.0),
+                        NoteInput::note("G3", 2.0, 2.0),
+                        NoteInput::note("A3", 4.0, 4.0),
+                        NoteInput::note("B3", 8.0, 4.0),
+                    ],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        timed_events: vec![TimedEvent {
+                            onset_beats: 2.0,
+                            kind: "ottava".to_string(),
+                            value: "stop".to_string(),
+                        }],
+                        ..Default::default()
+                    }],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(1),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (sc_cross, mut l_cross) = parse_score(&input_cross).expect("parse cross-staff");
+        let xml_cross = to_musicxml(&sc_cross, &mut l_cross);
+        assert!(l_cross.is_lossless(), "retargeting must remain lossless: {l_cross:?}");
+        assert!(!has_errors(&validate_musicxml(&xml_cross)));
+        let p2_start = xml_cross.find("<part id=\"P2\">").expect("P2 present");
+        let p2_xml = &xml_cross[p2_start..];
+        let p2_m2_start = p2_xml.find("<measure number=\"2\">").expect("P2 m2 present");
+        let p2_m1 = &p2_xml[..p2_m2_start];
+        let p2_m2_m3 = &p2_xml[p2_m2_start..];
+        assert!(
+            p2_m1.contains("<octave-shift type=\"down\" size=\"8\"/></direction-type><staff>1</staff>"),
+            "expected 8va start on staff 1 in P2 m1:\n{p2_m1}"
+        );
+        assert!(
+            p2_m1.contains("<octave-shift type=\"stop\" size=\"8\"/></direction-type><staff>1</staff>"),
+            "expected retargeted 8va stop on staff 1 in P2 m1:\n{p2_m1}"
+        );
+        let pos_c5 = p2_m1.find("<step>C</step><octave>5</octave>").unwrap();
+        let pos_stop = p2_m1
+            .find("<octave-shift type=\"stop\" size=\"8\"/></direction-type><staff>1</staff>")
+            .unwrap();
+        let pos_d5 = p2_m1.find("<step>D</step><octave>5</octave>").unwrap();
+        assert!(pos_c5 < pos_stop && pos_stop < pos_d5, "stop must sit between C5 and D5:\n{p2_m1}");
+        assert!(
+            !p2_m1.contains("<octave-shift type=\"stop\" size=\"8\"/></direction-type><staff>2</staff>"),
+            "orphan stop must not remain on staff 2:\n{p2_m1}"
+        );
+        assert!(
+            !p2_m2_m3.contains("<octave-shift"),
+            "subsequent measures must have no lingering octave-shift (ottava=0):\n{p2_m2_m3}"
+        );
+
+        // Verify .mscx export also pairs and closes the Ottava spanner inside m1 (dm=0, not leaked to m3).
+        let mut l_mscx = LossTable::default();
+        let mscx_cross = to_mscx(&sc_cross, &mut l_mscx);
+        assert_eq!(mscx_cross.matches("<Spanner type=\"Ottava\">").count(), 2);
+        assert!(!mscx_cross.contains("<measures>2</measures>"), "Ottava must not leak to m3:\n{mscx_cross}");
+
+        // 2. Normal same-staff 8va-start / 8va-stop behaves unchanged.
+        let input_same = ScoreInput {
+            title: Some("Same-Staff 8va Stop".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            parts: vec![
+                PartInput {
+                    name: "Piano RH".to_string(),
+                    clef_sign: Some('G'),
+                    clef_line: Some(2),
+                    notes: vec![NoteInput::note("C5", 0.0, 4.0), NoteInput::note("D5", 4.0, 4.0)],
+                    measure_attrs: vec![
+                        MeasureAttr {
+                            measure: 1,
+                            timed_events: vec![TimedEvent {
+                                onset_beats: 0.0,
+                                kind: "ottava".to_string(),
+                                value: "8va".to_string(),
+                            }],
+                            ..Default::default()
+                        },
+                        MeasureAttr {
+                            measure: 2,
+                            timed_events: vec![TimedEvent {
+                                onset_beats: 2.0,
+                                kind: "ottava".to_string(),
+                                value: "stop".to_string(),
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Piano LH".to_string(),
+                    clef_sign: Some('F'),
+                    clef_line: Some(4),
+                    notes: vec![NoteInput::note("C3", 0.0, 4.0), NoteInput::note("G2", 4.0, 4.0)],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (sc_same, mut l_same) = parse_score(&input_same).expect("parse same-staff");
+        let xml_same = to_musicxml(&sc_same, &mut l_same);
+        assert!(l_same.entries.is_empty(), "same-staff must emit no retarget info: {l_same:?}");
+        assert!(xml_same.contains("<octave-shift type=\"down\" size=\"8\"/></direction-type><staff>1</staff>"));
+        assert!(xml_same.contains("<octave-shift type=\"stop\" size=\"8\"/></direction-type><offset>960</offset><staff>1</staff>"));
+
+        // 3. Multi-open-staff case (3-staff <part> with staff=1 8va AND staff=2 8vb open when staff=3 stops):
+        //    ambiguous -> must NOT retarget to either sibling!
+        let input_multi = ScoreInput {
+            title: Some("Multi-Open-Staff Ambiguous".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            parts: vec![
+                PartInput {
+                    name: "Organ 1".to_string(),
+                    clef_sign: Some('G'),
+                    clef_line: Some(2),
+                    notes: vec![NoteInput::note("C5", 0.0, 4.0)],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        timed_events: vec![TimedEvent {
+                            onset_beats: 0.0,
+                            kind: "ottava".to_string(),
+                            value: "8va".to_string(),
+                        }],
+                        ..Default::default()
+                    }],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Organ 2".to_string(),
+                    clef_sign: Some('G'),
+                    clef_line: Some(2),
+                    notes: vec![NoteInput::note("C4", 0.0, 4.0)],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        timed_events: vec![TimedEvent {
+                            onset_beats: 0.0,
+                            kind: "ottava".to_string(),
+                            value: "8vb".to_string(),
+                        }],
+                        ..Default::default()
+                    }],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Organ Ped".to_string(),
+                    clef_sign: Some('F'),
+                    clef_line: Some(4),
+                    notes: vec![NoteInput::note("C2", 0.0, 4.0)],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        timed_events: vec![TimedEvent {
+                            onset_beats: 2.0,
+                            kind: "ottava".to_string(),
+                            value: "stop".to_string(),
+                        }],
+                        ..Default::default()
+                    }],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (sc_multi, mut l_multi) = parse_score(&input_multi).expect("parse multi-open");
+        let xml_multi = to_musicxml(&sc_multi, &mut l_multi);
+        assert!(l_multi.entries.is_empty(), "ambiguous multi-open must not retarget: {l_multi:?}");
+        assert!(
+            xml_multi.contains("<octave-shift type=\"stop\" size=\"8\"/></direction-type><offset>960</offset><staff>3</staff>"),
+            "stop must remain on staff 3 when 2 siblings are open:\n{xml_multi}"
+        );
+
+        // 4. End-to-end bekern-full decode -> MusicXML export with cross-staff ottava-stop.
+        #[cfg(feature = "bekern")]
+        {
+            let bek = "<schema:full> <part> <staff-def> lines-5 clef-G-2 key+2 time-4-4 \
+                <staff-def> lines-5 clef-F-4 key+2 time-4-4 \
+                ottava-8va half C# 5 half D 5 <staff> half C# 3 ottava-stop half D 3 bar \
+                whole E 5 <staff> whole E 3 bar";
+            let (dec, _) = crate::decode::decode_bekern_unmerged_lenient(bek).expect("decode bekern");
+            let (sc_bek, mut l_bek) = parse_score(&dec).expect("parse bekern");
+            let xml_bek = to_musicxml(&sc_bek, &mut l_bek);
+            let m2_pos = xml_bek.find("<measure number=\"2\">").expect("m2");
+            assert!(
+                xml_bek[..m2_pos].contains("<octave-shift type=\"stop\" size=\"8\"/></direction-type><staff>1</staff>"),
+                "expected bekern cross-staff ottava-stop retargeted to staff 1 in m1:\n{xml_bek}"
+            );
+            assert!(
+                !xml_bek[m2_pos..].contains("<octave-shift"),
+                "m2 must have no leaked octave-shift:\n{xml_bek}"
+            );
+        }
+    }
+
+    #[test]
+    fn mscx_harmony_locations_stay_aligned_across_snapped_durations_and_dropped_overflow() {
+        // 1. Snapped duration: Note 1 has irregular 1.25-beat duration (600 ticks at div=480),
+        //    which to_mscx snaps to quarter (480 ticks). Note 2 starts at off_ticks=600,
+        //    while MuseScore's actual voice cursor is 480. A harmony at 1.25 beats (600 ticks)
+        //    must emit +1/16 before <Harmony> and -1/16 after <Harmony> so round-trip onset is 1.25.
+        let snapped_input = ScoreInput {
+            title: Some("Snapped Harmony Cursor".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            notes: vec![
+                NoteInput::note("C4", 0.0, 1.25),
+                NoteInput::note("D4", 1.25, 3.0),
+            ],
+            measure_attrs: vec![MeasureAttr {
+                measure: 1,
+                timed_events: vec![TimedEvent {
+                    onset_beats: 1.25,
+                    kind: "harmony".to_string(),
+                    value: "Am7".to_string(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_snap, _) = parse_score(&snapped_input).expect("parse snapped");
+        let mut l_snap = LossTable::default();
+        let mscx_snap = to_mscx(&sc_snap, &mut l_snap);
+        assert!(
+            mscx_snap.contains("<location>\n            <fractions>1/16</fractions>\n            </location>\n          <Harmony>"),
+            "expected +1/16 location before Am7 at 600 ticks when voice cursor is 480:\n{mscx_snap}"
+        );
+        assert!(
+            mscx_snap.contains("</Harmony>\n          <location>\n            <fractions>-1/16</fractions>\n            </location>"),
+            "expected -1/16 restore location after Am7:\n{mscx_snap}"
+        );
+        let re_snap = crate::mscx_import::import_mscx(&mscx_snap).expect("import snapped mscx");
+        let am7_onset = re_snap.parts[0]
+            .measure_attrs
+            .iter()
+            .flat_map(|ma| ma.timed_events.iter())
+            .find(|te| te.kind == "harmony" && te.value == "Am7")
+            .expect("Am7 preserved")
+            .onset_beats;
+        assert!(
+            (am7_onset - 1.25).abs() < 1e-3,
+            "expected Am7 at onset 1.25 beats after round-trip, got {am7_onset}"
+        );
+
+        // 2. Overflowing trailing item: measure 1 is already full (4/4 = 1920 ticks) before
+        //    the trailing note at 3.5 beats (1680 ticks), which to_mscx drops. A harmony at
+        //    3.5 beats must NOT flush relative to the dropped item's off_ticks (df=0 at cursor 1920);
+        //    instead it must defer to end-of-measure flush and emit -1/8 from 1920 to 1680.
+        let overflow_input = ScoreInput {
+            title: Some("Overflow Harmony Cursor".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            notes: vec![
+                NoteInput::note("C4", 0.0, 1.0),
+                NoteInput::note("D4", 1.0, 1.0),
+                NoteInput::note("E4", 2.0, 2.0),
+                NoteInput::note("F4", 3.5, 0.5),
+            ],
+            measure_attrs: vec![MeasureAttr {
+                measure: 1,
+                timed_events: vec![TimedEvent {
+                    onset_beats: 3.5,
+                    kind: "harmony".to_string(),
+                    value: "G7".to_string(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_ov, _) = parse_score(&overflow_input).expect("parse overflow");
+        let mut l_ov = LossTable::default();
+        let mscx_ov = to_mscx(&sc_ov, &mut l_ov);
+        assert!(
+            mscx_ov.contains("<location>\n            <fractions>-1/8</fractions>\n            </location>\n          <Harmony>"),
+            "expected -1/8 location before G7 in end-of-measure flush:\n{mscx_ov}"
+        );
+        assert!(
+            mscx_ov.contains("</Harmony>\n          <location>\n            <fractions>1/8</fractions>\n            </location>"),
+            "expected +1/8 restore location after G7:\n{mscx_ov}"
+        );
+        let re_ov = crate::mscx_import::import_mscx(&mscx_ov).expect("import overflow mscx");
+        let g7_onset = re_ov.parts[0]
+            .measure_attrs
+            .iter()
+            .flat_map(|ma| ma.timed_events.iter())
+            .find(|te| te.kind == "harmony" && te.value == "G7")
+            .expect("G7 preserved")
+            .onset_beats;
+        assert!(
+            (g7_onset - 3.5).abs() < 1e-3,
+            "expected G7 at onset 3.5 beats after round-trip, got {g7_onset}"
+        );
+    }
+
+    #[test]
+    fn mscx_tuplet_harmony_location_tracks_actual_cursor_after_snapped_prefix() {
+        // Note 0 has irregular 1.25-beat duration (600 ticks at div=480), snapped to
+        // quarter (480 ticks). A (3,2) eighth triplet follows at 1.25 beats, so in
+        // MuseScore's voice stream the triplet starts at 480 ticks and its 2nd note
+        // starts at 480 + 160 = 640 ticks (not item.off_ticks = 760).
+        // Harmony "Am" at 1.5 beats (720 ticks) must emit relative to 640 (+80 = +1/24),
+        // so import_mscx round-trips "Am" at 1.5 beats (not 1.25 beats).
+        let mut t1 = NoteInput::note("D4", 1.25, 1.0 / 3.0);
+        t1.tuplet = Some((3, 2));
+        let mut t2 = NoteInput::note("E4", 1.25 + 1.0 / 3.0, 1.0 / 3.0);
+        t2.tuplet = Some((3, 2));
+        let mut t3 = NoteInput::note("F4", 1.25 + 2.0 / 3.0, 1.0 / 3.0);
+        t3.tuplet = Some((3, 2));
+        let input = ScoreInput {
+            title: Some("Snapped Prefix Tuplet Harmony".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            notes: vec![
+                NoteInput::note("C4", 0.0, 1.25),
+                t1,
+                t2,
+                t3,
+                NoteInput::note("G4", 2.25, 1.75),
+            ],
+            measure_attrs: vec![MeasureAttr {
+                measure: 1,
+                timed_events: vec![TimedEvent {
+                    onset_beats: 1.5,
+                    kind: "harmony".to_string(),
+                    value: "Am".to_string(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc, _) = parse_score(&input).expect("parse score");
+        let mut loss = LossTable::default();
+        let mscx = to_mscx(&sc, &mut loss);
+        assert!(
+            mscx.contains("<fractions>1/24</fractions>\n            </location>\n          <Harmony>"),
+            "expected +1/24 location before Am inside triplet after snapped prefix:\n{mscx}"
+        );
+        let re = crate::mscx_import::import_mscx(&mscx).expect("import mscx");
+        let am_onset = re.parts[0]
+            .measure_attrs
+            .iter()
+            .flat_map(|ma| ma.timed_events.iter())
+            .find(|te| te.kind == "harmony" && te.value == "Am")
+            .expect("Am preserved")
+            .onset_beats;
+        assert!(
+            (am_onset - 1.5).abs() < 1e-3,
+            "expected Am at onset 1.5 beats after round-trip, got {am_onset}"
+        );
     }
 }

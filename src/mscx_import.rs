@@ -1299,6 +1299,41 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 cursor += performed;
                             }
                         }
+                        "MeasureRepeat" => {
+                            let sub = child_text(vc.inner, "subtype")
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or(1);
+                            let dur = child_text(vc.inner, "duration")
+                                .and_then(|s| parse_fraction_beats(&s))
+                                .unwrap_or(barlen);
+                            let mf = attr_for(&mut p_measure_attrs, m_idx)
+                                .full
+                                .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                            mf.measure_repeat = Some(sub);
+                            notes.push(NoteInput {
+                                pitch: None,
+                                rest: true,
+                                onset: bar_start + cursor,
+                                dur,
+                                voice: voice_num,
+                                lyric: None,
+                                grace: false,
+                                grace_group: None,
+                                slur_start: false,
+                                slur_stop: false,
+                                articulations: Vec::new(),
+                                tie_start: false,
+                                tie_stop: false,
+                                tuplet: None,
+                                cue: false,
+                                xstaff: None,
+                                full: Some(Box::new(crate::FullNoteExt {
+                                    measure_rest: true,
+                                    ..Default::default()
+                                })),
+                            });
+                            cursor += dur;
+                        }
                         _ => {}
                     }
                 }

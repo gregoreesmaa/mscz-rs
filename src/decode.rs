@@ -2555,6 +2555,36 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
         .iter()
         .map(|s| partition_canon_part_blocks(s))
         .collect();
+    let min_parts = blocks_per_sys
+        .iter()
+        .filter(|b| !b.is_empty())
+        .map(|b| b.len())
+        .min()
+        .unwrap_or(0);
+    let max_parts = blocks_per_sys
+        .iter()
+        .map(|b| b.len())
+        .max()
+        .unwrap_or(0);
+    let min_staves = systems
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.len())
+        .min()
+        .unwrap_or(0);
+    let max_staves = systems
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0);
+
+    // Non-cutaway invariant: when all systems share identical `n_parts` and `n_staves`
+    // (including all 1-part scores), noisy OCR `<part_name>` differences across systems
+    // MUST NEVER split or spawn phantom parts.
+    if min_parts == max_parts && min_staves == max_staves {
+        return (systems[0].clone(), false);
+    }
+
     let (anchor_idx, _) = systems
         .iter()
         .enumerate()
@@ -2612,74 +2642,97 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
         }
     };
 
-    for (sys_idx, s_blocks) in blocks_per_sys.iter().enumerate() {
-        if sys_idx == anchor_idx || s_blocks.is_empty() {
-            continue;
-        }
-        let s_staves: usize = s_blocks.iter().map(|b| b.staves.len()).sum();
-        let same_shape_sys =
-            s_blocks.len() == canon_blocks.len() && s_staves == anchor_staves;
-        // Find monotonic matches for named blocks of `s_blocks` into `canon_blocks`.
-        let mut matched_canon_idx: Vec<Option<usize>> = vec![None; s_blocks.len()];
-        let mut min_c = 0usize;
-        for (bi, blk) in s_blocks.iter().enumerate() {
-            let Some(bn) = blk.part_name.as_deref() else {
-                continue;
-            };
-            if let Some(ci) = (min_c..canon_blocks.len()).find(|&c| {
-                block_matches(blk, &canon_blocks[c], same_shape_sys, c == bi)
-            }) {
-                matched_canon_idx[bi] = Some(ci);
-                min_c = ci + 1;
+    // Only consider cross-system part insertion on genuine multi-part cutaways
+    // (`min_parts < max_parts && max_parts >= 2`), and never on a system that
+    // already matches `canon_blocks`'s full shape (`same_shape_sys`) or into a
+    // positional gap that already holds an unmatched canonical slot of the same
+    // staff count (protects `aloha-oe` against OCR typos like `heo` / `swept`).
+    if min_parts < max_parts && max_parts >= 2 {
+        for (sys_idx, s_blocks) in blocks_per_sys.iter().enumerate() {
+            if sys_idx == anchor_idx || s_blocks.is_empty() {
                 continue;
             }
-            // Check anywhere in `canon_blocks` (in case `bn` is a cover-all vocal alias).
-            if let Some(ci) = (0..canon_blocks.len()).find(|&c| {
-                canon_blocks[c].staves.len() == blk.staves.len()
-                    && canon_blocks[c]
-                        .part_name
-                        .as_deref()
-                        .is_some_and(|cn| {
-                            part_names_match(bn, cn)
-                                || (blk.staves.len() == 1
-                                    && is_vocal_part_name(bn)
-                                    && is_vocal_part_name(cn))
-                        })
-            }) {
-                matched_canon_idx[bi] = Some(ci);
-            }
-        }
-        // Insert any genuinely distinct named blocks absent from `canon_blocks`
-        // (e.g. `Sys 0 = [Flute, Piano]`, `Sys 1 = [Oboe, Piano]` -> `[Flute, Oboe, Piano]`).
-        for (bi, blk) in s_blocks.iter().enumerate() {
-            if blk.part_name.is_none() || matched_canon_idx[bi].is_some() {
+            let s_staves: usize = s_blocks.iter().map(|b| b.staves.len()).sum();
+            let same_shape_sys =
+                s_blocks.len() == canon_blocks.len() && s_staves == anchor_staves;
+            if same_shape_sys {
                 continue;
             }
-            // Never split a vocal/choir cover label into a phantom extra staff.
-            if blk.staves.len() == 1
-                && blk.part_name.as_deref().is_some_and(is_vocal_part_name)
-                && canon_blocks.iter().any(|cb| {
-                    cb.staves.len() == 1
-                        && cb.part_name.as_deref().is_some_and(is_vocal_part_name)
-                })
-            {
-                continue;
-            }
-            let insert_at = matched_canon_idx[bi + 1..]
-                .iter()
-                .flatten()
-                .copied()
-                .next()
-                .unwrap_or(canon_blocks.len());
-            canon_blocks.insert(insert_at, blk.clone());
-            for slot in &mut matched_canon_idx[bi + 1..] {
-                if let Some(ci) = slot {
-                    if *ci >= insert_at {
-                        *ci += 1;
-                    }
+            // Find monotonic matches for named blocks of `s_blocks` into `canon_blocks`.
+            let mut matched_canon_idx: Vec<Option<usize>> = vec![None; s_blocks.len()];
+            let mut min_c = 0usize;
+            for (bi, blk) in s_blocks.iter().enumerate() {
+                let Some(bn) = blk.part_name.as_deref() else {
+                    continue;
+                };
+                if let Some(ci) = (min_c..canon_blocks.len()).find(|&c| {
+                    block_matches(blk, &canon_blocks[c], same_shape_sys, c == bi)
+                }) {
+                    matched_canon_idx[bi] = Some(ci);
+                    min_c = ci + 1;
+                    continue;
+                }
+                // Check anywhere in `canon_blocks` (in case `bn` is a cover-all vocal alias).
+                if let Some(ci) = (0..canon_blocks.len()).find(|&c| {
+                    canon_blocks[c].staves.len() == blk.staves.len()
+                        && canon_blocks[c]
+                            .part_name
+                            .as_deref()
+                            .is_some_and(|cn| {
+                                part_names_match(bn, cn)
+                                    || (blk.staves.len() == 1
+                                        && is_vocal_part_name(bn)
+                                        && is_vocal_part_name(cn))
+                            })
+                }) {
+                    matched_canon_idx[bi] = Some(ci);
                 }
             }
-            matched_canon_idx[bi] = Some(insert_at);
+            // Insert genuinely new cutaway blocks absent from `canon_blocks` only when
+            // no existing unmatched canonical slot fits in the monotonic gap `(lo..hi)`.
+            for (bi, blk) in s_blocks.iter().enumerate() {
+                if blk.part_name.is_none() || matched_canon_idx[bi].is_some() {
+                    continue;
+                }
+                // Never split a vocal/choir cover label into a phantom extra staff.
+                if blk.staves.len() == 1
+                    && blk.part_name.as_deref().is_some_and(is_vocal_part_name)
+                    && canon_blocks.iter().any(|cb| {
+                        cb.staves.len() == 1
+                            && cb.part_name.as_deref().is_some_and(is_vocal_part_name)
+                    })
+                {
+                    continue;
+                }
+                let lo = matched_canon_idx[..bi]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .max()
+                    .map_or(0, |c| c + 1);
+                let hi = matched_canon_idx[bi + 1..]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .next()
+                    .unwrap_or(canon_blocks.len());
+                if let Some(gap_c) = (lo..hi).find(|&c| {
+                    canon_blocks[c].staves.len() == blk.staves.len()
+                        && !matched_canon_idx.iter().any(|&m| m == Some(c))
+                }) {
+                    matched_canon_idx[bi] = Some(gap_c);
+                    continue;
+                }
+                canon_blocks.insert(hi, blk.clone());
+                for slot in &mut matched_canon_idx[bi + 1..] {
+                    if let Some(ci) = slot {
+                        if *ci >= hi {
+                            *ci += 1;
+                        }
+                    }
+                }
+                matched_canon_idx[bi] = Some(hi);
+            }
         }
     }
 
@@ -6262,7 +6315,7 @@ fn decode_inner(
                         || parsed_groups.len() > leading_part_ext.len());
                 let expands_part_structure = old_part_count > 0
                     && new_part_count > old_part_count
-                    && parsed_groups.len() >= leading_clefs.len();
+                    && parsed_groups.len() > leading_clefs.len();
                 let is_expanding_cutaway = (parsed_groups.len() > n_staves
                     || expands_beyond_leading
                     || expands_part_structure)
@@ -15641,35 +15694,58 @@ mod tests {
         let xml = to_musicxml(&sc, &mut losses);
         assert!(!has_errors(&validate_musicxml(&xml)), "XML errors:\n{xml}");
 
-        // 2. Disjoint cutaway union (`Sys 0 = [Flute, Piano(2st)]`, `Sys 1 = [Oboe, Piano(2st)]`):
-        //    neither system shows all 3 parts, so pre-scan union forms [Flute, Oboe, Piano(2st)]
-        //    (4 staves) without scrambling Flute and Oboe into the same part.
-        let disjoint = "<schema:full> \
-            <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
-            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 time-4-4 \
-            voice-1 whole G 5 <staff> voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+        // 2. Equal-part-count systems with noisy OCR `<part_name>` differences MUST NOT
+        //    spawn phantom parts (neither 2-part multi-staff nor 1-part scores).
+        let equal_shape_noisy = "<schema:full> \
+            <part> <part_name> Chant Voice </text_span> <staff-def> clef-G-2 key+3 time-2-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+3 time-2-4 <staff-def> clef-F-4 key+3 time-2-4 \
+            voice-1 whole C 5 <staff> voice-1 whole E 4 <staff> voice-1 whole C 3 bar \
             <sys> \
-            <part> <part_name> Oboe </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
-            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 time-4-4 \
-            voice-1 whole A 5 <staff> voice-1 whole D 5 <staff> voice-1 whole D 3 bar";
-        let (dec_dj, _) =
-            super::decode_bekern_unmerged_lenient(disjoint).expect("decode disjoint cutaway");
-        assert_eq!(dec_dj.parts.len(), 4);
-        assert_eq!(dec_dj.parts[0].name, "Flute");
-        assert_eq!(dec_dj.parts[1].name, "Oboe");
-        assert_eq!(dec_dj.parts[2].name, "Piano");
-        assert_eq!(dec_dj.parts[3].name, "Piano");
-        let dj_pitches = |st: usize| -> Vec<&str> {
-            dec_dj.parts[st]
-                .notes
-                .iter()
-                .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
-                .collect()
-        };
-        assert_eq!(dj_pitches(0), vec!["G5"]);
-        assert_eq!(dj_pitches(1), vec!["A5"]);
-        assert_eq!(dj_pitches(2), vec!["C5", "D5"]);
-        assert_eq!(dj_pitches(3), vec!["C3", "D3"]);
+            <part> <part_name> CANTO. </text_span> <staff-def> clef-G-2 key+3 time-2-4 \
+            <part> <part_name> Ped. </text_span> <staff-def> clef-G-2 key+3 time-2-4 <staff-def> clef-F-4 key+3 time-2-4 \
+            voice-1 whole D 5 <staff> voice-1 whole F 4 <staff> voice-1 whole D 3 bar";
+        let (dec_eq, _) =
+            super::decode_bekern_unmerged_lenient(equal_shape_noisy).expect("decode equal shape");
+        assert_eq!(dec_eq.parts.len(), 3, "equal-shape 2-part/3-staff score must stay 3 staves");
+        assert_eq!(dec_eq.parts[0].name, "Chant Voice");
+        assert_eq!(dec_eq.parts[1].name, "Piano");
+        assert_eq!(dec_eq.parts[2].name, "Piano");
+
+        // 2b. True cutaway with noisy OCR `<part_name>` on a full-ensemble system (`aloha-oe`
+        //     `heo` / `swept`): must keep exact 5 parts / 6 staves and zero phantom parts.
+        let aloha_ocr_noise = "<schema:full> \
+            <group> brace <part> <part_name> Piano </text_span> \
+            <staff-def> clef-G-2 key+1 time-4-4 <staff-def> clef-F-4 key+1 time-4-4 <group-stop> \
+            voice-1 whole E 4 <staff> voice-1 whole G 2 bar \
+            <sys> \
+            <group> bracket \
+            <part> <part_name> Soprano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Alto </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> Tenor </text_span> <staff-def> clef-G-2-8vb key+1 time-4-4 \
+            <part> <part_name> Bass </text_span> <staff-def> clef-F-4 key+1 time-4-4 <group-stop> \
+            <group> brace <part> <part_name> Piano </text_span> \
+            <staff-def> clef-G-2 key+1 time-4-4 <staff-def> clef-F-4 key+1 time-4-4 <group-stop> \
+            voice-1 whole C 5 <staff> voice-1 whole A 4 <staff> voice-1 whole E 4 <staff> voice-1 whole A 2 \
+            <staff> voice-1 whole D 4 <staff> voice-1 whole C 2 bar \
+            <sys> \
+            <group> bracket \
+            <part> <part_name> Soprano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> heo </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+            <part> <part_name> swept </text_span> <staff-def> clef-G-2-8vb key+1 time-4-4 \
+            <part> <part_name> Bass </text_span> <staff-def> clef-F-4 key+1 time-4-4 <group-stop> \
+            <group> brace <part> <part_name> Piano </text_span> \
+            <staff-def> clef-G-2 key+1 time-4-4 <staff-def> clef-F-4 key+1 time-4-4 <group-stop> \
+            voice-1 whole D 5 <staff> voice-1 whole B 4 <staff> voice-1 whole F 4 <staff> voice-1 whole B 2 \
+            <staff> voice-1 whole E 4 <staff> voice-1 whole D 2 bar";
+        let (dec_aloha, _) =
+            super::decode_bekern_unmerged_lenient(aloha_ocr_noise).expect("decode aloha ocr noise");
+        assert_eq!(dec_aloha.parts.len(), 6, "aloha-oe with OCR typos must stay 6 staves (5 parts)");
+        assert_eq!(dec_aloha.parts[0].name, "Soprano");
+        assert_eq!(dec_aloha.parts[1].name, "Alto");
+        assert_eq!(dec_aloha.parts[2].name, "Tenor");
+        assert_eq!(dec_aloha.parts[3].name, "Bass");
+        assert_eq!(dec_aloha.parts[4].name, "Piano");
+        assert_eq!(dec_aloha.parts[5].name, "Piano");
 
         // 3. Unnamed flat-clef Sys 0 (`clef-G-2 ... clef-F-4`) -> Sys 1 = [Solo (1st), Piano (2st)]:
         //    must align Sys 0's [G2, F4] contiguously onto Piano [1, 2], never scrambling G2 into Solo.
@@ -15693,6 +15769,45 @@ mod tests {
         assert_eq!(uf_pitches(0), vec!["B4"]);
         assert_eq!(uf_pitches(1), vec!["E4", "D4"]);
         assert_eq!(uf_pitches(2), vec!["G2", "C2"]);
+    }
+
+    #[test]
+    fn single_part_score_with_noisy_ocr_part_name_across_systems_emits_one_part() {
+        use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
+
+        // Regression for `autumn-cadence` quick36 CFR: 2-system 1-part score with
+        // `<part_name> Lead Sheet` on Sys 1 and OCR-garbled `<part_name> Fm6` on Sys 2
+        // MUST emit exactly 1 part (`P1: Lead Sheet`, 12 measures), NEVER 2 parts.
+        let mut s = String::from(
+            "<schema:full> <part> <part_name> Lead Sheet </text_span> <staff-def> clef-G-2 key+0 time-4-4 ",
+        );
+        for m in 0..6 {
+            if m > 0 {
+                s.push(' ');
+            }
+            s.push_str("voice-1 whole C 5 bar");
+        }
+        s.push_str(" <sys> <part> <part_name> Fm6 </text_span> <staff-def> clef-G-2 key+0 time-4-4");
+        for _ in 0..6 {
+            s.push_str(" voice-1 whole D 5 bar");
+        }
+        let (dec, _) =
+            super::decode_bekern_unmerged_lenient(&s).expect("decode 2-sys 1-part Lead Sheet");
+        assert_eq!(
+            dec.parts.len(),
+            1,
+            "1-part score with noisy <part_name> across systems must emit 1 part: {:?}",
+            dec.parts.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
+        assert_eq!(dec.parts[0].name, "Lead Sheet");
+        assert_eq!(dec.parts[0].notes.len(), 12);
+
+        let (sc, mut losses) = parse_score(&dec).expect("parse 1-part Lead Sheet");
+        assert_eq!(sc.parts.len(), 1);
+        let xml = to_musicxml(&sc, &mut losses);
+        assert_eq!(xml.matches("<part id=").count(), 1, "expected 1 <part>:\n{xml}");
+        assert_eq!(xml.matches("<measure number=").count(), 12, "expected 12 measures:\n{xml}");
+        assert!(!has_errors(&validate_musicxml(&xml)), "XML errors:\n{xml}");
     }
 
     #[test]

@@ -4161,6 +4161,29 @@ fn strip_harmony_root<'a>(txt: &'a str, root_step: &str, root_alter: &str) -> &'
     }
 }
 
+fn suffix_encodes_add_degree(suffix_norm: &str, val: &str) -> bool {
+    if matches!(val, "6" | "9") && (suffix_norm.contains("6/9") || suffix_norm.contains("69")) {
+        return true;
+    }
+    let bytes = suffix_norm.as_bytes();
+    let vbytes = val.as_bytes();
+    let mut i = 0;
+    while i + vbytes.len() <= bytes.len() {
+        if &bytes[i..i + vbytes.len()] == vbytes {
+            let prev_ok = i == 0
+                || (!matches!(bytes[i - 1], b'b' | b'#' | b'-' | b'+')
+                    && !bytes[i - 1].is_ascii_digit());
+            let next_ok =
+                i + vbytes.len() == bytes.len() || !bytes[i + vbytes.len()].is_ascii_digit();
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn parse_harmony(s: &str) -> Option<String> {
     if is_hidden_element(s) {
         return None;
@@ -4252,7 +4275,12 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
             _ => format!("{dalt}{val}"),
         };
         let frag_norm = normalize_harmony_accidentals(&frag);
-        if !frag.is_empty() && !suffix_norm.contains(&frag_norm) {
+        let already_in_suffix = (!frag_norm.is_empty() && suffix_norm.contains(&frag_norm))
+            || (dtype == "add"
+                && dalt.is_empty()
+                && matches!(val.as_str(), "6" | "9" | "11" | "13")
+                && suffix_encodes_add_degree(&suffix_norm, &val));
+        if !frag.is_empty() && !already_in_suffix {
             out.push_str(&frag);
         }
     }
@@ -6021,15 +6049,33 @@ fn parse_direction(s: &str) -> DirEv {
                 attr_value(&s[..=q], "placement").as_deref() == Some("above")
             });
             let first_w = wl.split_whitespace().next().unwrap_or("");
-            let is_expr_only = matches!(
+            let wl_nodot = wl.trim_end_matches('.');
+            let is_non_tempo_dir = matches!(
                 first_w,
                 "cresc." | "cresc" | "dim." | "dim" | "dolce" | "poco" | "espr." | "espressivo"
-                    | "legato" | "marcato" | "sotto" | "sempre" | "molto"
+                    | "legato" | "marcato" | "marc." | "sotto" | "sempre" | "molto"
+                    | "8va" | "8vb" | "15ma" | "15mb" | "loco"
+                    | "pizz." | "pizz" | "pizzicato" | "arco"
+                    | "solo" | "tutti" | "div." | "div" | "divisi" | "unis." | "unis" | "unisono"
+                    | "sim." | "simile" | "stacc." | "staccato" | "ten." | "tenuto"
+                    | "con" | "senza" | "col" | "sul" | "a" | "a2" | "a3" | "a4"
+                    | "muted" | "open" | "sord." | "sordino" | "harm." | "gliss." | "trem."
+                    | "tacet" | "bis" | "ossia" | "cue" | "v.s." | "opt." | "ped." | "ped"
+                    | "mute" | "plunger" | "bucket" | "vibrato" | "morendo" | "perdendosi"
+                    | "smorzando" | "2x" | "3x" | "4x" | "x2" | "x3" | "x4"
+            ) || matches!(
+                wl_nodot,
+                "a 2" | "a 3" | "a 4" | "con sord" | "senza sord" | "con sordino"
+                    | "senza sordino" | "col legno" | "sul pont" | "sul ponticello"
+                    | "sul tasto" | "bell up" | "straight mute" | "cup mute"
+                    | "harmon mute" | "non vib" | "senza vib" | "1st time" | "2nd time"
             );
-            let is_tempo = has_metronome
-                || (s.contains("<sound") && s.contains("tempo="))
-                || matches!(
-                    first_w,
+            let has_tempo_word = wl.split_whitespace().any(|w| {
+                let cw = w.trim_matches(|c: char| {
+                    matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.')
+                });
+                matches!(
+                    cw,
                     "allegro"
                         | "andante"
                         | "adagio"
@@ -6046,26 +6092,95 @@ fn parse_direction(s: &str) -> DirEv {
                         | "grave"
                         | "maestoso"
                         | "rubato"
+                        | "mosso"
+                        | "animato"
+                        | "sostenuto"
+                        | "tranquillo"
+                        | "pesante"
+                        | "cantabile"
+                        | "grazioso"
+                        | "deciso"
+                        | "giocoso"
+                        | "risoluto"
+                        | "nobilmente"
+                        | "grandioso"
                         | "langsam"
                         | "massig"
                         | "mäßig"
                         | "mässig"
+                        | "bewegt"
+                        | "ruhig"
+                        | "lebhaft"
+                        | "schnell"
+                        | "rasch"
+                        | "munter"
+                        | "getragen"
                         | "lent"
+                        | "modere"
+                        | "modéré"
+                        | "anime"
+                        | "animé"
+                        | "vite"
+                        | "lentement"
+                        | "vif"
+                        | "calme"
+                        | "rit"
+                        | "ritard"
+                        | "ritardando"
+                        | "rall"
+                        | "rallentando"
+                        | "accel"
+                        | "accelerando"
+                        | "ritenuto"
+                        | "allargando"
+                        | "stringendo"
                 )
+            });
+            let has_met_glyph = wt.chars().any(|ch| {
+                matches!(
+                    ch,
+                    '\u{2669}'
+                        | '\u{266A}'
+                        | '\u{1D15D}'..='\u{1D161}'
+                        | '\u{ECA0}'..='\u{ECFF}'
+                )
+            });
+            let is_tempo = has_metronome
+                || (s.contains("<sound") && s.contains("tempo="))
+                || has_met_glyph
+                || has_tempo_word
                 || matches!(
-                    wl.trim_end_matches('.'),
+                    wl_nodot,
                     "tempo di marcia"
                         | "tempo i"
+                        | "tempo ii"
                         | "tempo 1"
+                        | "tempo 2"
+                        | "tempo primo"
+                        | "1° tempo"
                         | "a tempo"
                         | "in tempo"
                         | "alla breve"
+                        | "l'istesso tempo"
+                        | "con moto"
+                        | "con brio"
+                        | "con fuoco"
+                        | "con spirito"
+                        | "più mosso"
+                        | "piu mosso"
+                        | "meno mosso"
                         | "med. jazz"
+                        | "medium jazz"
                         | "medium swing"
                         | "med. swing"
+                        | "bright swing"
+                        | "slow blues"
+                        | "medium-up"
+                        | "up-tempo"
+                        | "laid-back"
                         | "molto tranquillo"
                 )
-                || (is_above && !is_expr_only);
+                || (is_above && !is_non_tempo_dir);
             let tag = if is_tempo { "<tempo>" } else { "<dir>" };
             text_spans.push((tag.to_string(), wt.to_string()));
         }
@@ -7620,6 +7735,20 @@ mod tests {
         assert!(nev.tie_start);
         assert!(!nev.tie_stop);
         assert!(nev.slur_start);
+
+        // 10. parse_harmony skips redundant add<N> when kind text already encodes degree.
+        let h_c69 = r#"<harmony><root><root-step>C</root-step></root><kind text="6/9">major-sixth</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#;
+        let h_cm9 = r#"<harmony><root><root-step>C</root-step></root><kind text="m(maj9)">major-minor</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#;
+        let h_9sus4 = r#"<harmony><root><root-step>C</root-step></root><kind text="9sus4">suspended-fourth</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#;
+        let h_aug9 = r#"<harmony><root><root-step>C</root-step></root><kind text="aug9">augmented-seventh</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#;
+        let h_dim9 = r#"<harmony><root><root-step>C</root-step></root><kind text="dim9">diminished-seventh</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#;
+        let h_7add9 = r#"<harmony><root><root-step>C</root-step></root><kind text="7">dominant</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#;
+        assert_eq!(super::parse_harmony(h_c69).as_deref(), Some("C6/9"));
+        assert_eq!(super::parse_harmony(h_cm9).as_deref(), Some("Cm(maj9)"));
+        assert_eq!(super::parse_harmony(h_9sus4).as_deref(), Some("C9sus4"));
+        assert_eq!(super::parse_harmony(h_aug9).as_deref(), Some("Caug9"));
+        assert_eq!(super::parse_harmony(h_dim9).as_deref(), Some("Cdim9"));
+        assert_eq!(super::parse_harmony(h_7add9).as_deref(), Some("C7add9"));
         assert_eq!(
             nev.full.as_deref().unwrap().numbered_slurs,
             vec!["slur-2-open".to_string()]
@@ -8097,5 +8226,31 @@ mod tests {
             .collect();
         assert_eq!(starts, vec![0.0]);
         assert_eq!(stops, vec![2.0]);
+    }
+
+    #[test]
+    fn r3_tempo_vs_dir_classification_no_false_positives() {
+        for dir_txt in ["8va", "pizz.", "arco", "a 2", "Solo", "con sord.", "Molto espressivo", "Tacet", "Bis", "2x", "Ped."] {
+            let xml = format!(
+                r#"<direction placement="above"><direction-type><words>{dir_txt}</words></direction-type></direction>"#
+            );
+            let dev = super::parse_direction(&xml);
+            assert_eq!(
+                dev.text_spans,
+                vec![("<dir>".to_string(), dir_txt.to_string())],
+                "expected <dir> for {dir_txt:?}"
+            );
+        }
+        for tempo_txt in ["Molto allegro", "Sehr langsam", "Allegro ma non troppo", "Con brio", "Bright jazz", "Poco sostenuto"] {
+            let xml = format!(
+                r#"<direction placement="above"><direction-type><words>{tempo_txt}</words></direction-type></direction>"#
+            );
+            let dev = super::parse_direction(&xml);
+            assert_eq!(
+                dev.text_spans,
+                vec![("<tempo>".to_string(), tempo_txt.to_string())],
+                "expected <tempo> for {tempo_txt:?}"
+            );
+        }
     }
 }
