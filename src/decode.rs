@@ -15824,6 +15824,45 @@ mod tests {
     }
 
     #[test]
+    fn malformed_cutaway_header_part_name_fallback_keeps_single_piano_part() {
+        use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
+
+        // Regression (iter41 `cdr-musescore4-bravura-aloha-oe`): a cutaway system re-declares
+        // the named 2-staff `Piano` block with a dropped `<staff-def>` (1 staff instead of 2).
+        // `block_matches` rejects it (staff-count mismatch), so the tolerant `part_name`
+        // fallback in `build_canonical_part_union` must map it onto the canonical Piano
+        // block instead of inserting a phantom extra Piano part.
+        let mut s = String::from(
+            "<schema:full> <part> <part_name> Organ </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+             <staff-def> clef-F-4 key+1 time-4-4 \
+             <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+             <staff-def> clef-F-4 key+1 time-4-4 ",
+        );
+        for _ in 0..4 {
+            s.push_str(
+                "voice-1 whole C 5 <staff> voice-1 whole C 3 <staff> voice-1 whole E 5 <staff> voice-1 whole E 3 bar ",
+            );
+        }
+        s.push_str(
+            "<sys> <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 ",
+        );
+        for _ in 0..4 {
+            s.push_str("voice-1 whole D 5 bar ");
+        }
+        let (dec, _) =
+            super::decode_bekern_unmerged_lenient(s.trim_end()).expect("decode malformed cutaway");
+        let names: Vec<_> = dec.parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Organ", "Organ", "Piano", "Piano"],
+            "phantom Piano part spawned: {names:?}"
+        );
+        let (sc, mut losses) = parse_score(&dec).expect("parse");
+        assert_eq!(sc.parts.len(), 4, "no phantom staff");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(!has_errors(&validate_musicxml(&xml)), "XML errors:\n{xml}");
+    }
+    #[test]
     fn figured_bass_unscoped_routes_to_continuo_bass_staff() {
         use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
 
