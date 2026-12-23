@@ -1154,7 +1154,10 @@ fn bekern_v4_all_117_tokens_roundtrip_and_v3_backward_compat() {
     assert!(xml1.contains("<senza-misura/>"));
     assert!(xml1.contains("<beats>3+2+2</beats>"));
     assert!(xml1.contains("<part-group type=\"stop\" number=\"1\"/>"));
-    assert!(xml1.contains("<rest print-object=\"no\"/>"));
+    assert!(
+        xml1.contains("<note print-object=\"no\" print-spacing=\"yes\">\n        <rest/>"),
+        "expected MusicXML 3.1 note-level print-object=\"no\" hidden rest"
+    );
     assert!(xml1.contains("<ending number=\"3\" type=\"start\"/>"));
     assert!(xml1.contains("<ending number=\"4\" type=\"start\"/>"));
     assert!(xml1.contains("<ending number=\"3\" type=\"stop\"/>"));

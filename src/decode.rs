@@ -2686,6 +2686,19 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                             })
                 }) {
                     matched_canon_idx[bi] = Some(ci);
+                    continue;
+                }
+                // Malformed-header tolerance: if a system header dropped a `<staff-def>` or
+                // duplicated a clef on a named multi-staff part (e.g. `Piano` 1st vs 2st),
+                // match the existing canonical block by `part_name` rather than splitting
+                // the instrument into two separate parts.
+                if let Some(ci) = (0..canon_blocks.len()).find(|&c| {
+                    canon_blocks[c]
+                        .part_name
+                        .as_deref()
+                        .is_some_and(|cn| part_names_match(bn, cn))
+                }) {
+                    matched_canon_idx[bi] = Some(ci);
                 }
             }
             // Insert genuinely new cutaway blocks absent from `canon_blocks` only when

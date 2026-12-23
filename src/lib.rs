@@ -2829,7 +2829,12 @@ fn push_note_xml(
         (tn, td)
     };
     let dur = seg.dur_ticks;
-    out.push_str("      <note>\n");
+    let is_hidden_rest = seg.note.rest && full.is_some_and(|f| f.hidden_rest);
+    if is_hidden_rest {
+        out.push_str("      <note print-object=\"no\" print-spacing=\"yes\">\n");
+    } else {
+        out.push_str("      <note>\n");
+    }
     if seg.note.cue {
         out.push_str("        <cue/>\n");
     }
@@ -2837,11 +2842,7 @@ fn push_note_xml(
         out.push_str("        <chord/>\n");
     }
     if seg.note.rest {
-        if full.is_some_and(|f| f.hidden_rest) && seg.note.measure_rest {
-            out.push_str("        <rest measure=\"yes\" print-object=\"no\"/>\n");
-        } else if full.is_some_and(|f| f.hidden_rest) {
-            out.push_str("        <rest print-object=\"no\"/>\n");
-        } else if seg.note.measure_rest {
+        if seg.note.measure_rest {
             out.push_str("        <rest measure=\"yes\"/>\n");
         } else if let Some((ds, doct)) = full.and_then(|f| f.rest_display) {
             let _ = writeln!(

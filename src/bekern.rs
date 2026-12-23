@@ -7174,7 +7174,7 @@ mod tests {
         assert!(out_xml.contains("<other-dynamics>spp</other-dynamics>"), "XML:\n{out_xml}");
         assert!(out_xml.contains("<other-dynamics>sff</other-dynamics>"), "XML:\n{out_xml}");
         assert!(
-            out_xml.contains("<rest measure=\"yes\" print-object=\"no\"/>"),
+            out_xml.contains("<note print-object=\"no\" print-spacing=\"yes\">\n        <rest measure=\"yes\"/>"),
             "roundtrip XML lost hidden bar-rest:\n{out_xml}"
         );
         let evs2 = super::super::musicxml_import::bekern_events(&out_xml).unwrap();
