@@ -3117,6 +3117,22 @@ fn group_musicxml_parts(parts: &[Part]) -> Vec<(usize, usize)> {
     }
 }
 
+/// Map each 0-based `score.parts` staff index to its 0-based MusicXML `<part>`
+/// ordinal according to [`group_musicxml_parts`].
+///
+/// Properly accounts for explicit multi-staff `<part>` grouping and legacy
+/// `has_trailing_grand_staff`.
+pub fn staff_to_xml_part(parts: &[Part]) -> Vec<usize> {
+    let groups = group_musicxml_parts(parts);
+    let mut out = vec![0usize; parts.len()];
+    for (xml_part_idx, &(start, len)) in groups.iter().enumerate() {
+        for slot in &mut out[start..start + len] {
+            *slot = xml_part_idx;
+        }
+    }
+    out
+}
+
 /// Write `<direction>` carrying one dynamic mark, with optional tick `<offset>`.
 fn write_dyn_direction_xml(out: &mut String, dynamic: &str, staff_num: Option<u32>) {
     write_dyn_direction_xml_offset(out, dynamic, staff_num, None);

@@ -1156,6 +1156,143 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_with_metadata(
     }
 }
 
+fn format_measure_map_meta_json(
+    used_lenient: bool,
+    staff_to_xml_part: &[usize],
+    measure_index_map: &[decode::MeasureIndexMapEntry],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(
+        64 + staff_to_xml_part.len() * 4 + measure_index_map.len() * 112,
+    );
+    let _ = write!(
+        out,
+        "{{\"used_lenient\":{used_lenient},\"staff_to_xml_part\":["
+    );
+    for (i, &p) in staff_to_xml_part.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{p}");
+    }
+    out.push_str("],\"measure_index_map\":[");
+    for (i, e) in measure_index_map.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"staff_index\":{},\"sys\":{},\"bar\":{},\"bekern_bar_index\":{},\"measure_list_index\":{},\"xml_measure_1based\":{}}}",
+            e.staff_index,
+            e.sys,
+            e.bar,
+            e.bekern_bar_index,
+            e.measure_list_index,
+            e.xml_measure_1based
+        );
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Compile `bekern+` into `.mscz`, MusicXML 3.1, and deterministic JSON metadata
+/// (`used_lenient`, `staff_to_xml_part`, `measure_index_map`).
+pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2(
+    bekern_text: &str,
+    metadata: &ScoreMetadata,
+    lenient: bool,
+) -> Result<(Vec<u8>, String, String), String> {
+    let (mut decoded, mut measure_index_map) = if lenient {
+        let trimmed = bekern_text.trim();
+        if trimmed.is_empty() {
+            return Err("empty bekern token stream".to_string());
+        }
+        let (inp, _warnings, map) = decode::decode_bekern_unmerged_lenient_with_map(trimmed)?;
+        (inp, map)
+    } else {
+        let cleaned = stitch_uni_bekern(bekern_text);
+        if cleaned.is_empty() {
+            return Err("empty bekern token stream".to_string());
+        }
+        decode::decode_bekern_unmerged_with_map(&cleaned)?
+    };
+    metadata.apply_to(&mut decoded);
+    resolve_named_instruments(&mut decoded);
+    if is_empty_score_input(&decoded) {
+        let title_str = decoded.title.as_deref().unwrap_or("Untitled");
+        let mscx = to_empty_mscx(title_str);
+        let mscz = pack_mscz_for_title(title_str, &mscx)?;
+        let xml = to_empty_musicxml(title_str);
+        let meta_json = format_measure_map_meta_json(lenient, &[], &[]);
+        return Ok((mscz, xml, meta_json));
+    }
+    let (score, mut losses) = parse_score(&decoded)?;
+    let staff_to_xml = crate::staff_to_xml_part(&score.parts);
+    let windows_len = score.measure_windows().len();
+    let parts_len = score.parts.len();
+    measure_index_map
+        .retain(|e| e.staff_index < parts_len && e.measure_list_index < windows_len);
+    let mscx = to_mscx(&score, &mut losses);
+    let mscz = pack_mscz(&score, &mscx)?;
+    let xml = to_musicxml(&score, &mut losses);
+    let meta_json = format_measure_map_meta_json(lenient, &staff_to_xml, &measure_index_map);
+    Ok((mscz, xml, meta_json))
+}
+
+fn frame_mscz_and_musicxml_with_metadata_v2(
+    mscz: Vec<u8>,
+    xml: String,
+    meta_json: String,
+) -> usize {
+    let mscz_len = match u32::try_from(mscz.len()) {
+        Ok(n) => n,
+        Err(_) => return set_error("mscz output exceeds u32 length".to_string()),
+    };
+    let xml_bytes = xml.into_bytes();
+    let xml_len = match u32::try_from(xml_bytes.len()) {
+        Ok(n) => n,
+        Err(_) => return set_error("musicxml output exceeds u32 length".to_string()),
+    };
+    let meta_bytes = meta_json.into_bytes();
+    let mut framed = Vec::with_capacity(8 + mscz.len() + xml_bytes.len() + meta_bytes.len());
+    framed.extend_from_slice(&mscz_len.to_le_bytes());
+    framed.extend_from_slice(&xml_len.to_le_bytes());
+    framed.extend_from_slice(&mscz);
+    framed.extend_from_slice(&xml_bytes);
+    framed.extend_from_slice(&meta_bytes);
+    set_result(framed)
+}
+
+/// Compile `bekern+` with `key=value\n` UTF-8 metadata block into framed
+/// `(mscz_len_le_u32 || xml_len_le_u32 || mscz_bytes || xml_bytes || meta_json_utf8)`.
+///
+/// # Safety
+/// Input pointers must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_with_metadata_v2(
+    bekern_ptr: *const u8,
+    bekern_len: usize,
+    meta_kv_ptr: *const u8,
+    meta_kv_len: usize,
+    lenient: u32,
+) -> usize {
+    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+        Ok(s) => s,
+        Err(e) => return set_error(e),
+    };
+    let meta_kv = match read_utf8_arg(meta_kv_ptr, meta_kv_len) {
+        Ok(s) => s,
+        Err(e) => return set_error(e),
+    };
+    let metadata = ScoreMetadata::from_kv_lines(meta_kv);
+    match compile_bekern_to_mscz_and_musicxml_with_metadata_v2(bekern, &metadata, lenient != 0) {
+        Ok((mscz, xml, meta_json)) => {
+            frame_mscz_and_musicxml_with_metadata_v2(mscz, xml, meta_json)
+        }
+        Err(e) => set_error(e),
+    }
+}
+
 /// Validate UTF-8 `bekern+` syntax without serializing `.mscx`/MusicXML/ZIP.
 /// Returns `1` on success, or `0` on error (inspect [`wasm_error_ptr`] /
 /// [`wasm_error_len`]).
@@ -1690,6 +1827,127 @@ mod tests {
         assert!(contents.mscx.contains("<metaTag name=\"pageNumber\">7</metaTag>"));
         assert!(contents.mscx.contains("<oddFooterC>$C</oddFooterC>"));
         assert!(contents.mscx.contains("<pageNumberOffset>6</pageNumberOffset>"));
+        wasm_clear();
+    }
+
+    #[test]
+    fn wasm_with_metadata_v2_frames_mscz_xml_and_measure_map() {
+        let bekern = concat!(
+            "<schema:full> <score_meta> title </score_meta> <sys> ",
+            "<part> <part_name> Piano </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 ",
+            "<staff-def> lines-5 clef-F-4 key+0 time-4-4 ",
+            "<part> <part_name> Trumpet </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 ",
+            "voice-1 quarter C 5 <staff> voice-1 quarter C 3 <staff> voice-1 quarter G 4 bar ",
+            "voice-1 whole D 5 <staff> voice-1 whole D 3 <staff> voice-1 whole A 4 bar ",
+            "<multirest> multirest-4 bar ",
+            "voice-1 whole E 5 <staff> voice-1 whole E 3 <staff> voice-1 whole B 4 bar-light-heavy"
+        );
+        let kv = "title=V2 Map Test\n";
+        let framed_len = unsafe {
+            bekern_to_mscz_and_musicxml_with_metadata_v2(
+                bekern.as_ptr(),
+                bekern.len(),
+                kv.as_ptr(),
+                kv.len(),
+                1,
+            )
+        };
+        assert!(framed_len > 8);
+        let framed = unsafe {
+            std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec()
+        };
+        assert_eq!(framed.len(), framed_len);
+        let mscz_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
+        let xml_len = u32::from_le_bytes([framed[4], framed[5], framed[6], framed[7]]) as usize;
+        assert!(8 + mscz_len + xml_len < framed.len());
+
+        let mscz_bytes = &framed[8..8 + mscz_len];
+        let xml = std::str::from_utf8(&framed[8 + mscz_len..8 + mscz_len + xml_len])
+            .expect("utf-8 musicxml");
+        let meta_json = std::str::from_utf8(&framed[8 + mscz_len + xml_len..])
+            .expect("utf-8 meta json");
+
+        assert!(!has_errors(&validate_mscz(mscz_bytes)));
+        assert!(!has_errors(&validate_musicxml(xml)));
+        let contents = crate::read_mscz(mscz_bytes).expect("read_mscz");
+        assert!(!contents.mscx.contains("<StaffText>"));
+        assert!(!contents.mscx.contains("<color "));
+
+        let (mscz_v1, xml_v1) = compile_bekern_to_mscz_and_musicxml_with_metadata(
+            bekern,
+            &ScoreMetadata::from_kv_lines(kv),
+            true,
+        )
+        .expect("v1 compile");
+        assert_eq!(mscz_bytes, mscz_v1.as_slice());
+        assert_eq!(xml, xml_v1);
+
+        let meta: serde_json::Value = serde_json::from_str(meta_json).expect("valid meta json");
+        assert_eq!(meta["used_lenient"], true);
+        assert_eq!(meta["staff_to_xml_part"], serde_json::json!([0, 0, 1]));
+        let map = meta["measure_index_map"].as_array().expect("measure_index_map array");
+        assert_eq!(map.len(), 12, "4 bars * 3 staves = 12 entries: {map:?}");
+        // Leading empty `<sys>` after `<schema:full> <score_meta>...</score_meta>` must stay sys=1.
+        assert_eq!(map[0]["sys"], 1);
+        assert_eq!(map[0]["bar"], 1);
+        assert_eq!(map[0]["bekern_bar_index"], 0);
+        assert_eq!(map[0]["measure_list_index"], 0);
+        assert_eq!(map[0]["xml_measure_1based"], 1);
+        // Bar 3 is multirest-4 starting at measure_list_index=2; bar 4 jumps to slot 6!
+        let bar3: Vec<_> = map.iter().filter(|e| e["bekern_bar_index"] == 2).collect();
+        assert_eq!(bar3.len(), 3);
+        assert!(bar3.iter().all(|e| e["measure_list_index"] == 2 && e["xml_measure_1based"] == 3));
+        let bar4: Vec<_> = map.iter().filter(|e| e["bekern_bar_index"] == 3).collect();
+        assert_eq!(bar4.len(), 3);
+        assert!(bar4.iter().all(|e| e["measure_list_index"] == 6 && e["xml_measure_1based"] == 7));
+        wasm_clear();
+    }
+
+    #[test]
+    fn wasm_with_metadata_v2_strict_and_empty_score() {
+        let bekern = "clef-G-2 key+0 time-4-4 whole C 4 bar-light-heavy";
+        let framed_len = unsafe {
+            bekern_to_mscz_and_musicxml_with_metadata_v2(
+                bekern.as_ptr(),
+                bekern.len(),
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
+        assert!(framed_len > 8);
+        let framed = unsafe {
+            std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec()
+        };
+        let mscz_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
+        let xml_len = u32::from_le_bytes([framed[4], framed[5], framed[6], framed[7]]) as usize;
+        let meta_json = std::str::from_utf8(&framed[8 + mscz_len + xml_len..]).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(meta_json).unwrap();
+        assert_eq!(meta["used_lenient"], false);
+        assert_eq!(meta["staff_to_xml_part"], serde_json::json!([0]));
+        assert_eq!(meta["measure_index_map"].as_array().unwrap().len(), 1);
+
+        let empty = "clef-G-2 key+0 time-4-4";
+        let e_len = unsafe {
+            bekern_to_mscz_and_musicxml_with_metadata_v2(
+                empty.as_ptr(),
+                empty.len(),
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
+        assert!(e_len > 8);
+        let e_framed = unsafe {
+            std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec()
+        };
+        let e_mscz = u32::from_le_bytes([e_framed[0], e_framed[1], e_framed[2], e_framed[3]]) as usize;
+        let e_xml = u32::from_le_bytes([e_framed[4], e_framed[5], e_framed[6], e_framed[7]]) as usize;
+        let e_meta: serde_json::Value =
+            serde_json::from_str(std::str::from_utf8(&e_framed[8 + e_mscz + e_xml..]).unwrap()).unwrap();
+        assert_eq!(e_meta["used_lenient"], false);
+        assert_eq!(e_meta["staff_to_xml_part"], serde_json::json!([]));
+        assert_eq!(e_meta["measure_index_map"], serde_json::json!([]));
         wasm_clear();
     }
 }

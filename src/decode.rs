@@ -3109,8 +3109,15 @@ fn detect_contiguous_runaway_overflow_staves(
 /// Each stacked system is split by `<staff>` chunks into `K`-staff slices
 /// (`chunks[layer*K .. (layer+1)*K]`) separated by `<sys>`.
 ///
+/// Return `(repaired_tokens, origins_by_emitted_system)` where each entry in
+/// `origins_by_emitted_system[s][b]` is the pre-unstack `(orig_sys, orig_bar,
+/// orig_bekern_bar_index)` for the `b`-th emitted bar of unstacked system `s`.
 /// Returns `None` when no system needs unstacking (zero allocation fast path).
-fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Option<Vec<&'a str>> {
+#[allow(clippy::type_complexity)]
+fn unstack_merged_double_systems<'a>(
+    body: &[&'a str],
+    hdr_staves: usize,
+) -> Option<(Vec<&'a str>, Vec<Vec<(usize, usize, usize)>>)> {
     if hdr_staves < 2 || body.is_empty() || body.contains(&"<brest>") {
         return None;
     }
@@ -3259,7 +3266,59 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
         return None;
     }
 
+    // Compute pre-unstack `(orig_sys, orig_bar, orig_bekern_bar_index)` for each parsed bar
+    // so `MeasureIndexMapEntry` maps back to the caller's original `beKern` stream coordinates.
+    let is_hdr_or_meta = |tok: &str| -> bool {
+        tok.starts_with("clef-")
+            || tok.starts_with("time-")
+            || tok.strip_prefix("key")
+                .is_some_and(|r| !r.is_empty() && r.parse::<i32>().is_ok())
+            || matches!(
+                tok,
+                "<schema:full>"
+                    | "<schema:v1>"
+                    | "<schema:v2a>"
+                    | "<group>"
+                    | "<group-stop>"
+                    | "<part>"
+                    | "<staff-def>"
+                    | "<transpose>"
+                    | "<bos>"
+                    | "<pad>"
+            )
+            || tok.starts_with("lines-")
+    };
+    let mut orig_sys = 1usize;
+    let mut orig_bekern = 0usize;
+    let mut sys_bar_origins: Vec<Vec<(usize, usize, usize)>> =
+        Vec::with_capacity(parsed_systems.len());
+    for (_, bars, _) in &parsed_systems {
+        let mut origins = Vec::with_capacity(bars.len());
+        let mut orig_bar = 1usize;
+        let mut had_bar = false;
+        for (staves, bl) in bars {
+            let has_non_hdr = bl.is_some()
+                || staves
+                    .iter()
+                    .flatten()
+                    .any(|&tk| !is_hdr_or_meta(tk));
+            if has_non_hdr {
+                origins.push((orig_sys, orig_bar, orig_bekern));
+                orig_bar += 1;
+                orig_bekern += 1;
+                had_bar = true;
+            } else {
+                origins.push((orig_sys, orig_bar, orig_bekern));
+            }
+        }
+        if had_bar {
+            orig_sys += 1;
+        }
+        sys_bar_origins.push(origins);
+    }
+
     let mut out: Vec<&'a str> = Vec::with_capacity(body.len() + 16);
+    let mut origins_by_sys: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new()];
     let emit_bar = |dst: &mut Vec<&'a str>, chunks: &[Vec<&'a str>], bl: Option<&'a str>| {
         for (si, st) in chunks.iter().enumerate() {
             if si > 0 {
@@ -3273,34 +3332,40 @@ fn unstack_merged_double_systems<'a>(body: &[&'a str], hdr_staves: usize) -> Opt
     };
 
     for (sys_idx, (is_page, bars, layers)) in parsed_systems.into_iter().enumerate() {
+        let bar_origins = &sys_bar_origins[sys_idx];
         if sys_idx > 0 {
             out.push(if is_page { "<page>" } else { "<sys>" });
+            origins_by_sys.push(Vec::new());
         }
         if layers <= 1 {
-            for (staves, bl) in bars {
+            for (bi, (staves, bl)) in bars.into_iter().enumerate() {
                 emit_bar(&mut out, &staves, bl);
+                origins_by_sys.last_mut().unwrap().push(bar_origins[bi]);
             }
         } else {
             for layer in 0..layers {
                 if layer > 0 {
                     out.push("<sys>");
+                    origins_by_sys.push(Vec::new());
                 }
                 let start = layer * hdr_staves;
                 let end = (layer + 1) * hdr_staves;
-                for (staves, bl) in &bars {
+                for (bi, (staves, bl)) in bars.iter().enumerate() {
                     if layer == 0 {
                         let top_end = staves.len().min(end);
                         emit_bar(&mut out, &staves[..top_end], *bl);
+                        origins_by_sys.last_mut().unwrap().push(bar_origins[bi]);
                     } else if staves.len() > start {
                         let slice_end = staves.len().min(end);
                         emit_bar(&mut out, &staves[start..slice_end], *bl);
+                        origins_by_sys.last_mut().unwrap().push(bar_origins[bi]);
                     }
                 }
             }
         }
     }
     out.extend_from_slice(tail);
-    Some(out)
+    Some((out, origins_by_sys))
 }
 
 /// One open tie-chain head awaiting its `tie-stop` continuation.
@@ -3605,8 +3670,31 @@ impl DecodeWarnings {
 /// Voice assignment follows the normative `voice-N` markers (appearance
 /// order per measure); a stream with missing markers degrades to
 /// single-segment accumulation.
+/// Deterministic mapping from a decoded `beKern` bar coordinate to its final
+/// 0-based `score.parts` staff index and 0-based `Score::measure_windows()` slot.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MeasureIndexMapEntry {
+    pub staff_index: usize,        // 0-based staff index in score.parts
+    pub sys: usize,                // 1-based system index
+    pub bar: usize,                // 1-based bar within system
+    pub bekern_bar_index: usize,   // sequential 0-based decoded bar index
+    pub measure_list_index: usize, // 0-based Score::measure_windows() slot m
+    pub xml_measure_1based: usize, // measure_list_index + 1
+}
+
+/// Internal per-decoded-bar record captured in `decode_inner` before post-decode
+/// staff compaction, cutaway alignment, and unused trailing-staff pruning.
+struct RawDecodedBar {
+    measure: u32,
+    sys: usize,
+    bar: usize,
+    bekern_bar_index: usize,
+    raw_staves: Vec<usize>,
+    is_multirest: bool,
+}
+
 pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
-    decode_inner(tokens, true, false, true).map(|(s, _)| s)
+    decode_inner(tokens, true, false, true).map(|(s, _, _)| s)
 }
 
 /// Decode a bekern page to a single-part [`ScoreInput`] preserving
@@ -3615,7 +3703,23 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
 /// duration only). Used by `bekern2musicxml`, whose strict-xml oracle
 /// compares tie segments rather than merged notes.
 pub fn decode_bekern_unmerged(tokens: &str) -> Result<ScoreInput, String> {
-    decode_inner(tokens, false, false, true).map(|(s, _)| s)
+    decode_inner(tokens, false, false, true).map(|(s, _, _)| s)
+}
+
+/// Decode a bekern page (merged ties) and return its deterministic
+/// [`MeasureIndexMapEntry`] list.
+pub fn decode_bekern_with_map(
+    tokens: &str,
+) -> Result<(ScoreInput, Vec<MeasureIndexMapEntry>), String> {
+    decode_inner(tokens, true, false, true).map(|(s, _, m)| (s, m))
+}
+
+/// Decode a bekern page (unmerged ties) and return its deterministic
+/// [`MeasureIndexMapEntry`] list.
+pub fn decode_bekern_unmerged_with_map(
+    tokens: &str,
+) -> Result<(ScoreInput, Vec<MeasureIndexMapEntry>), String> {
+    decode_inner(tokens, false, false, true).map(|(s, _, m)| (s, m))
 }
 
 /// Loss-tolerant recovery decoder (merged ties): never fails a whole page on a
@@ -3629,7 +3733,7 @@ pub fn decode_bekern_unmerged(tokens: &str) -> Result<ScoreInput, String> {
 /// sibling staves with `<forward>` padding. Use [`decode_bekern_with_errata`]
 /// with `preserve_errata = true` for `bar_kv_rewind`-verified literal errata.
 pub fn decode_bekern_lenient(tokens: &str) -> Result<(ScoreInput, DecodeWarnings), String> {
-    decode_inner(tokens, true, true, false)
+    decode_inner(tokens, true, true, false).map(|(s, w, _)| (s, w))
 }
 
 /// Loss-tolerant recovery decoder preserving every tie link as its own note
@@ -3637,6 +3741,15 @@ pub fn decode_bekern_lenient(tokens: &str) -> Result<(ScoreInput, DecodeWarnings
 pub fn decode_bekern_unmerged_lenient(
     tokens: &str,
 ) -> Result<(ScoreInput, DecodeWarnings), String> {
+    decode_inner(tokens, false, true, false).map(|(s, w, _)| (s, w))
+}
+
+/// Loss-tolerant recovery decoder (unmerged ties) also returning deterministic
+/// [`MeasureIndexMapEntry`] records mapping decoded `beKern` bars to
+/// `Score::measure_windows()` slots.
+pub fn decode_bekern_unmerged_lenient_with_map(
+    tokens: &str,
+) -> Result<(ScoreInput, DecodeWarnings, Vec<MeasureIndexMapEntry>), String> {
     decode_inner(tokens, false, true, false)
 }
 
@@ -3647,7 +3760,7 @@ pub fn decode_bekern_with_options(
     merge_ties: bool,
     lenient: bool,
 ) -> Result<(ScoreInput, DecodeWarnings), String> {
-    decode_inner(tokens, merge_ties, lenient, !lenient)
+    decode_inner(tokens, merge_ties, lenient, !lenient).map(|(s, w, _)| (s, w))
 }
 
 /// Configurable decoder entrypoint supporting explicit `merge_ties`,
@@ -3661,6 +3774,16 @@ pub fn decode_bekern_with_errata(
     lenient: bool,
     preserve_errata: bool,
 ) -> Result<(ScoreInput, DecodeWarnings), String> {
+    decode_inner(tokens, merge_ties, lenient, preserve_errata).map(|(s, w, _)| (s, w))
+}
+
+/// Configurable decoder entrypoint also returning [`MeasureIndexMapEntry`] rows.
+pub fn decode_bekern_with_errata_and_map(
+    tokens: &str,
+    merge_ties: bool,
+    lenient: bool,
+    preserve_errata: bool,
+) -> Result<(ScoreInput, DecodeWarnings, Vec<MeasureIndexMapEntry>), String> {
     decode_inner(tokens, merge_ties, lenient, preserve_errata)
 }
 
@@ -3674,7 +3797,7 @@ fn decode_inner(
     merge_ties: bool,
     lenient: bool,
     preserve_errata: bool,
-) -> Result<(ScoreInput, DecodeWarnings), String> {
+) -> Result<(ScoreInput, DecodeWarnings, Vec<MeasureIndexMapEntry>), String> {
     let toks: Vec<&str> = tokens.split_whitespace().collect();
     let mut warnings = DecodeWarnings::default();
     let mut key_fifths = 0i32;
@@ -3765,6 +3888,7 @@ fn decode_inner(
                         ..Default::default()
                     },
                     warnings,
+                    Vec::new(),
                 ));
             }
             return Err("unexpected tokens after <empty>".to_string());
@@ -4169,12 +4293,16 @@ fn decode_inner(
     }
 
     let unstacked_buf: Vec<&str>;
+    let mut unstack_origins: Option<Vec<Vec<(usize, usize, usize)>>> = None;
     let toks: &[&str] = if lenient && leading_clefs.len() >= 2 {
-        if let Some(repaired) = unstack_merged_double_systems(&toks[i..], leading_clefs.len()) {
+        if let Some((repaired, origins)) =
+            unstack_merged_double_systems(&toks[i..], leading_clefs.len())
+        {
             let mut full = Vec::with_capacity(i + repaired.len());
             full.extend_from_slice(&toks[..i]);
             full.extend_from_slice(&repaired);
             unstacked_buf = full;
+            unstack_origins = Some(origins);
             &unstacked_buf
         } else {
             &toks
@@ -4507,6 +4635,27 @@ fn decode_inner(
     let initial_barlen = time.beats as f64 * 4.0 / time.beat_type.max(1) as f64;
     let mut barlen = initial_barlen;
     let mut measure_barlens: Vec<f64> = vec![initial_barlen];
+    let mut map_sys: usize = 1;
+    let mut map_bar: usize = 1;
+    let mut map_bekern_bar_index: usize = 0;
+    let mut sys_had_bar: bool = false;
+    let mut unstack_sys_idx: usize = 0;
+    let mut unstack_bar_idx: usize = 0;
+    let mut raw_decoded_bars: Vec<RawDecodedBar> = Vec::new();
+    let resolve_bar_origin = |unstack_origins: &Option<Vec<Vec<(usize, usize, usize)>>>,
+                              u_sys: usize,
+                              u_bar: usize,
+                              cur_sys: usize,
+                              cur_bar: usize,
+                              cur_bi: usize|
+     -> (usize, usize, usize) {
+        unstack_origins
+            .as_ref()
+            .and_then(|v| v.get(u_sys))
+            .and_then(|v| v.get(u_bar))
+            .copied()
+            .unwrap_or((cur_sys, cur_bar, cur_bi))
+    };
     while i < toks.len() {
         let t = toks[i];
         let is_multistaff_stream = leading_clefs.len() > 1 || stream_has_explicit_staff;
@@ -4691,6 +4840,32 @@ fn decode_inner(
                     barlen
                 };
                 bar_start += step_beats;
+                let (o_sys, o_bar, o_bi) = resolve_bar_origin(
+                    &unstack_origins,
+                    unstack_sys_idx,
+                    unstack_bar_idx,
+                    map_sys,
+                    map_bar,
+                    map_bekern_bar_index,
+                );
+                let cur_raw_staves: Vec<usize> = (0..=cur_staff_idx)
+                    .map(|s| {
+                        sys_staff_map
+                            .as_ref()
+                            .and_then(|m| m.get(s).copied())
+                            .unwrap_or(s)
+                    })
+                    .collect();
+                raw_decoded_bars.push(RawDecodedBar {
+                    measure,
+                    sys: o_sys,
+                    bar: o_bar,
+                    bekern_bar_index: o_bi,
+                    raw_staves: cur_raw_staves,
+                    is_multirest: false,
+                });
+                sys_had_bar = true;
+                map_bekern_bar_index += 1;
                 if canon_expanded && sys_staff_map.is_some() {
                     tacet_fill_measures.insert(measure);
                     sys_mapped_measures.insert(measure);
@@ -4708,6 +4883,15 @@ fn decode_inner(
                 measure_staff_counts.push(1);
                 prev_split_repeat = None;
             }
+            if sys_had_bar {
+                map_sys += 1;
+                map_bar = 1;
+                sys_had_bar = false;
+            } else {
+                map_bar = 1;
+            }
+            unstack_sys_idx += 1;
+            unstack_bar_idx = 0;
             measure_max_dur = 0.0;
             measure_non_barrest_max = 0.0;
             cur_staff_has_non_barrest = false;
@@ -4835,6 +5019,26 @@ fn decode_inner(
                         attr_for(&mut measure_attrs, measure + mr).barline_right =
                             Some(style.to_string());
                     }
+                    let (o_sys, o_bar, o_bi) = resolve_bar_origin(
+                        &unstack_origins,
+                        unstack_sys_idx,
+                        unstack_bar_idx,
+                        map_sys,
+                        map_bar,
+                        map_bekern_bar_index,
+                    );
+                    raw_decoded_bars.push(RawDecodedBar {
+                        measure,
+                        sys: o_sys,
+                        bar: o_bar,
+                        bekern_bar_index: o_bi,
+                        raw_staves: (0..n_st).collect(),
+                        is_multirest: true,
+                    });
+                    sys_had_bar = true;
+                    map_bar += 1;
+                    map_bekern_bar_index += 1;
+                    unstack_bar_idx += 1;
                     bar_start += barlen;
                     measure += mr;
                     if let Some((ts0, ts1)) = alt_time_pair {
@@ -5068,6 +5272,34 @@ fn decode_inner(
                 tacet_fill_measures.insert(measure);
                 sys_mapped_measures.insert(measure);
             }
+            let (o_sys, o_bar, o_bi) = resolve_bar_origin(
+                &unstack_origins,
+                unstack_sys_idx,
+                unstack_bar_idx,
+                map_sys,
+                map_bar,
+                map_bekern_bar_index,
+            );
+            let cur_raw_staves: Vec<usize> = (0..=cur_staff_idx)
+                .map(|s| {
+                    sys_staff_map
+                        .as_ref()
+                        .and_then(|m| m.get(s).copied())
+                        .unwrap_or(s)
+                })
+                .collect();
+            raw_decoded_bars.push(RawDecodedBar {
+                measure,
+                sys: o_sys,
+                bar: o_bar,
+                bekern_bar_index: o_bi,
+                raw_staves: cur_raw_staves,
+                is_multirest: false,
+            });
+            sys_had_bar = true;
+            map_bar += 1;
+            map_bekern_bar_index += 1;
+            unstack_bar_idx += 1;
             bar_start += step_beats;
             measure += 1;
             if let Some((ts0, ts1)) = alt_time_pair {
@@ -9070,6 +9302,30 @@ fn decode_inner(
             tacet_fill_measures.insert(measure);
             sys_mapped_measures.insert(measure);
         }
+        let (o_sys, o_bar, o_bi) = resolve_bar_origin(
+            &unstack_origins,
+            unstack_sys_idx,
+            unstack_bar_idx,
+            map_sys,
+            map_bar,
+            map_bekern_bar_index,
+        );
+        let cur_raw_staves: Vec<usize> = (0..=cur_staff_idx)
+            .map(|s| {
+                sys_staff_map
+                    .as_ref()
+                    .and_then(|m| m.get(s).copied())
+                    .unwrap_or(s)
+            })
+            .collect();
+        raw_decoded_bars.push(RawDecodedBar {
+            measure,
+            sys: o_sys,
+            bar: o_bar,
+            bekern_bar_index: o_bi,
+            raw_staves: cur_raw_staves,
+            is_multirest: false,
+        });
     }
     for ((s, o, a), stack) in pending_tie {
         for pt in stack {
@@ -9201,11 +9457,37 @@ fn decode_inner(
 
     measure_attrs.sort_by_key(|a| a.measure);
 
+    let mut measure_index_map: Vec<MeasureIndexMapEntry> = Vec::new();
+    let emit_bar_entries =
+        |dst: &mut Vec<MeasureIndexMapEntry>, raw: &RawDecodedBar, staves: &[usize]| {
+            let mut seen_st: Vec<usize> = Vec::with_capacity(staves.len());
+            for &st in staves {
+                if !seen_st.contains(&st) {
+                    seen_st.push(st);
+                    let m = raw.measure as usize;
+                    dst.push(MeasureIndexMapEntry {
+                        staff_index: st,
+                        sys: raw.sys,
+                        bar: raw.bar,
+                        bekern_bar_index: raw.bekern_bar_index,
+                        measure_list_index: m,
+                        xml_measure_1based: m + 1,
+                    });
+                }
+            }
+        };
+    let notes_present = !tagged_notes.is_empty();
+
     let mut parts = if leading_clefs.len() <= 1 && !has_explicit_staff {
         let (clef_sign, clef_line, clef_octave_change) = match leading_clefs.first() {
             Some(&(s, l, o)) => (Some(s), Some(l), o),
             None => (None, None, None),
         };
+        if notes_present {
+            for raw in &raw_decoded_bars {
+                emit_bar_entries(&mut measure_index_map, raw, &[0]);
+            }
+        }
         vec![PartInput {
             name: leading_part_names
                 .first()
@@ -9260,6 +9542,8 @@ fn decode_inner(
         // Repair 3A: compact isolated `+1` spurious empty `<staff>` slot (e.g.
         // `<staff> <staff>`, trailing `<staff> bar`, or leading `bar <staff>`)
         // when `m_st == target_k + 1` and exactly `target_k` staves have notes/rests.
+        let mut repair3a_empty_st: std::collections::BTreeMap<u32, usize> =
+            std::collections::BTreeMap::new();
         if spurious_target_k >= 2 {
             for m in 0..num_measures {
                 if !populated[m] {
@@ -9269,6 +9553,7 @@ fn decode_inner(
                 if m_st == spurious_target_k + 1 && pop_staves[m].len() == spurious_target_k {
                     if let Some(empty_st) = (0..m_st).find(|s| !pop_staves[m].contains(s)) {
                         let m_u32 = m as u32;
+                        repair3a_empty_st.insert(m_u32, empty_st);
                         for (nm, st_idx, _, _) in &mut tagged_notes {
                             if *nm == m_u32 && *st_idx > empty_st {
                                 *st_idx -= 1;
@@ -9417,7 +9702,14 @@ fn decode_inner(
                 overflow_has_mrep_or_name,
             )
         });
+        let mut overflow_measures: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
         if let Some(modal_m) = overflow_modal {
+            for (m_idx, &cnt) in measure_staff_counts.iter().enumerate() {
+                if cnt > modal_m {
+                    overflow_measures.insert(m_idx as u32);
+                }
+            }
             let target_st = modal_m - 1;
             let mut target_has_event: std::collections::HashSet<u32> =
                 std::collections::HashSet::new();
@@ -9468,6 +9760,7 @@ fn decode_inner(
             leading_clefs.len().max(max_header_staves)
         };
         let mut effective_raw_max = raw_max_staves;
+        let mut max_real_st_opt: Option<usize> = None;
         if overflow_modal.is_none() && effective_raw_max > score_anchor_k {
             let max_real_st = (0..effective_raw_max)
                 .rfind(|&st| {
@@ -9483,6 +9776,7 @@ fn decode_inner(
                 })
                 .unwrap_or(0);
             if max_real_st + 1 < effective_raw_max {
+                max_real_st_opt = Some(max_real_st);
                 tagged_notes.retain(|&(_, st_idx, _, _)| st_idx <= max_real_st);
                 for cnt in &mut measure_staff_counts {
                     if *cnt > max_real_st + 1 {
@@ -10100,39 +10394,87 @@ fn decode_inner(
                 }
             }
         }
-        clefs
+        let mut part_remap: Vec<Option<usize>> = Vec::with_capacity(clefs.len());
+        let mut kept_parts: Vec<PartInput> = Vec::with_capacity(clefs.len());
+        for (idx, ((&(s, l, o), notes), p_attrs)) in clefs
             .iter()
             .zip(part_notes)
             .zip(part_measure_attrs)
             .enumerate()
-            .filter_map(|(idx, ((&(s, l, o), notes), p_attrs))| {
-                let has_explicit_name = leading_part_names
+        {
+            let has_explicit_name = leading_part_names
+                .get(idx)
+                .and_then(|opt| opt.as_deref())
+                .is_some_and(|nm| !nm.trim().is_empty());
+            let has_non_rest = notes.iter().any(|n| !n.rest);
+            let has_mrep = p_attrs
+                .iter()
+                .any(|a| a.full.as_deref().and_then(|f| f.measure_repeat).is_some());
+            if idx >= score_anchor_k && !has_non_rest && !has_mrep && !has_explicit_name {
+                part_remap.push(None);
+                continue;
+            }
+            part_remap.push(Some(kept_parts.len()));
+            kept_parts.push(PartInput {
+                name: leading_part_names
                     .get(idx)
-                    .and_then(|opt| opt.as_deref())
-                    .is_some_and(|nm| !nm.trim().is_empty());
-                let has_non_rest = notes.iter().any(|n| !n.rest);
-                let has_mrep = p_attrs
-                    .iter()
-                    .any(|a| a.full.as_deref().and_then(|f| f.measure_repeat).is_some());
-                if idx >= score_anchor_k && !has_non_rest && !has_mrep && !has_explicit_name {
-                    return None;
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| format!("Staff {}", idx + 1)),
+                notes,
+                clef_sign: Some(s),
+                clef_line: Some(l),
+                clef_octave_change: o,
+                key_fifths: part_initial_keys.get(idx).copied().flatten(),
+                measure_attrs: p_attrs,
+                full: leading_part_ext.get(idx).cloned().flatten(),
+            });
+        }
+        if notes_present {
+            for raw in &raw_decoded_bars {
+                let mut final_staves: Vec<usize> = Vec::new();
+                if let Some(slot_map) = implicit_split_maps.get(&raw.measure) {
+                    if !raw.is_multirest {
+                        for &(assigned_st, _) in slot_map.values() {
+                            if let Some(final_st) = part_remap.get(assigned_st).copied().flatten() {
+                                final_staves.push(final_st);
+                            }
+                        }
+                        final_staves.sort_unstable();
+                        final_staves.dedup();
+                    }
                 }
-                Some(PartInput {
-                    name: leading_part_names
-                        .get(idx)
-                        .cloned()
-                        .flatten()
-                        .unwrap_or_else(|| format!("Staff {}", idx + 1)),
-                    notes,
-                    clef_sign: Some(s),
-                    clef_line: Some(l),
-                    clef_octave_change: o,
-                    key_fifths: part_initial_keys.get(idx).copied().flatten(),
-                    measure_attrs: p_attrs,
-                    full: leading_part_ext.get(idx).cloned().flatten(),
-                })
-            })
-            .collect()
+                if final_staves.is_empty() {
+                    for &raw_st in &raw.raw_staves {
+                        let mut st = raw_st;
+                        if let Some(&empty_st) = repair3a_empty_st.get(&raw.measure) {
+                            if st == empty_st {
+                                continue;
+                            }
+                            if st > empty_st {
+                                st -= 1;
+                            }
+                        }
+                        if let Some(modal_m) = overflow_modal {
+                            if overflow_measures.contains(&raw.measure) && st >= modal_m {
+                                st = modal_m - 1;
+                            }
+                        }
+                        if let Some(max_real_st) = max_real_st_opt {
+                            if st > max_real_st {
+                                continue;
+                            }
+                        }
+                        st = map_staff(raw.measure, st);
+                        if let Some(final_st) = part_remap.get(st).copied().flatten() {
+                            final_staves.push(final_st);
+                        }
+                    }
+                }
+                emit_bar_entries(&mut measure_index_map, raw, &final_staves);
+            }
+        }
+        kept_parts
     } else {
         let k = leading_clefs.len();
         // Per-measure voice-segment pitch statistics for monotonic staff assignment.
@@ -10324,6 +10666,21 @@ fn decode_inner(
             }
         }
 
+        if notes_present {
+            for raw in &raw_decoded_bars {
+                let mut staves: Vec<usize> = measure_maps
+                    .get(&raw.measure)
+                    .map(|m| m.iter().map(|&(st, _)| st.min(k - 1)).collect())
+                    .unwrap_or_default();
+                staves.sort_unstable();
+                staves.dedup();
+                if staves.is_empty() {
+                    staves.push(0);
+                }
+                emit_bar_entries(&mut measure_index_map, raw, &staves);
+            }
+        }
+
         leading_clefs
             .iter()
             .zip(part_notes)
@@ -10444,6 +10801,7 @@ fn decode_inner(
             ..Default::default()
         },
         warnings,
+        measure_index_map,
     ))
 }
 
@@ -15972,5 +16330,103 @@ mod tests {
                 .any(|te| te.kind == "fb" && te.value == "6/4"),
             "explicit inline anchorless <fb> on staff 0 must stay on staff 0"
         );
+    }
+
+    #[test]
+    fn measure_index_map_covers_pickup_mid_split_multirest_and_leading_sys() {
+        use crate::{parse_score, staff_to_xml_part};
+
+        // 1. Leading empty `<sys>`, implicit pickup (m=0), normal bar (m=1),
+        //    multirest-4 (m=2..=5 -> starts at slot 2), final bar (slot 6).
+        let s = "<schema:full> <score_meta> title </score_meta> <sys> \
+            clef-G-2 key+0 time-4-4 quarter C 4 bar \
+            whole D 4 bar \
+            <multirest> multirest-4 bar \
+            whole E 4 bar-light-heavy";
+        let (dec, _w, map) =
+            super::decode_bekern_unmerged_lenient_with_map(s).expect("decode map 1");
+        let (sc, _) = parse_score(&dec).expect("parse map 1");
+        assert_eq!(sc.measure_windows().len(), 7);
+        assert_eq!(staff_to_xml_part(&sc.parts), vec![0]);
+        assert_eq!(
+            map,
+            vec![
+                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 1, bekern_bar_index: 0, measure_list_index: 0, xml_measure_1based: 1 },
+                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 2, bekern_bar_index: 1, measure_list_index: 1, xml_measure_1based: 2 },
+                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 3, bekern_bar_index: 2, measure_list_index: 2, xml_measure_1based: 3 },
+                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 4, bekern_bar_index: 3, measure_list_index: 6, xml_measure_1based: 7 },
+            ]
+        );
+
+        // 2. Mid-piece split bars (3 + 1 beats in 4/4) map 1-to-1 to slots 0..=3 across 2 systems.
+        let split = "clef-G-2 key+0 time-4-4 whole C 4 bar \
+            half D 4 quarter E 4 bar \
+            <sys> clef-G-2 key+0 quarter F 4 bar whole G 4 bar-light-heavy";
+        let (dec_sp, _w, map_sp) =
+            super::decode_bekern_unmerged_lenient_with_map(split).expect("decode split");
+        let (sc_sp, _) = parse_score(&dec_sp).expect("parse split");
+        assert_eq!(sc_sp.measure_windows().len(), 4);
+        assert_eq!(
+            map_sp,
+            vec![
+                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 1, bekern_bar_index: 0, measure_list_index: 0, xml_measure_1based: 1 },
+                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 2, bekern_bar_index: 1, measure_list_index: 1, xml_measure_1based: 2 },
+                super::MeasureIndexMapEntry { staff_index: 0, sys: 2, bar: 1, bekern_bar_index: 2, measure_list_index: 2, xml_measure_1based: 3 },
+                super::MeasureIndexMapEntry { staff_index: 0, sys: 2, bar: 2, bekern_bar_index: 3, measure_list_index: 3, xml_measure_1based: 4 },
+            ]
+        );
+
+        // 3. Strict decode_bekern / decode_bekern_unmerged with_map stay identical.
+        let strict = "clef-G-2 key+0 time-4-4 whole C 4 bar whole D 4 bar-light-heavy";
+        let (_, m_merged) = super::decode_bekern_with_map(strict).expect("merged map");
+        let (_, m_unmerged) = super::decode_bekern_unmerged_with_map(strict).expect("unmerged map");
+        assert_eq!(m_merged, m_unmerged);
+        assert_eq!(m_merged.len(), 2);
+        assert_eq!(m_merged[1].measure_list_index, 1);
+    }
+
+    #[test]
+    fn measure_index_map_unstack_merged_double_systems_and_staff_grouping() {
+        use crate::{parse_score, staff_to_xml_part};
+
+        // 1. Merged double system (2 header staves, 2 bars * 4 staves) unstacks into 4 measures;
+        //    measure_index_map preserves pre-unstack (sys=1, bar=1..2, bekern_bar_index=0..1)
+        //    pointing to BOTH measure_list_index 0..1 and 2..3.
+        let stacked = "clef-G-2 key+0 time-4-4 clef-F-4 key+0 \
+            whole C 5 <staff> whole C 3 <staff> whole D 5 <staff> whole D 3 bar \
+            whole E 5 <staff> whole E 3 <staff> whole F 5 <staff> whole F 3 bar";
+        let (dec, _w, map) =
+            super::decode_bekern_unmerged_lenient_with_map(stacked).expect("decode stacked");
+        let (sc, _) = parse_score(&dec).expect("parse stacked");
+        assert_eq!(sc.parts.len(), 2);
+        assert_eq!(staff_to_xml_part(&sc.parts), vec![0, 0]);
+        assert_eq!(sc.measure_windows().len(), 4);
+        let m0: Vec<_> = map.iter().filter(|e| e.measure_list_index == 0).collect();
+        let m2: Vec<_> = map.iter().filter(|e| e.measure_list_index == 2).collect();
+        let m3: Vec<_> = map.iter().filter(|e| e.measure_list_index == 3).collect();
+        assert_eq!(m0.len(), 2);
+        assert_eq!(m2.len(), 2);
+        assert_eq!(m3.len(), 2);
+        assert!(m0.iter().all(|e| e.sys == 1 && e.bar == 1 && e.bekern_bar_index == 0));
+        assert!(m2.iter().all(|e| e.sys == 1 && e.bar == 1 && e.bekern_bar_index == 0));
+        assert!(m3.iter().all(|e| e.sys == 1 && e.bar == 2 && e.bekern_bar_index == 1));
+
+        // 2. Trailing grand staff without `<part>` tokens: [Flute(G2), Piano RH(G2), Piano LH(F4)] -> [0, 1, 1].
+        let legacy_gs = "clef-G-2 clef-G-2 clef-F-4 key+0 time-4-4 \
+            whole C 5 <staff> whole E 4 <staff> whole C 3 bar-light-heavy";
+        let (dec_gs, _w, map_gs) =
+            super::decode_bekern_unmerged_lenient_with_map(legacy_gs).expect("decode grand staff");
+        let (sc_gs, _) = parse_score(&dec_gs).expect("parse grand staff");
+        assert_eq!(sc_gs.parts.len(), 3);
+        assert_eq!(staff_to_xml_part(&sc_gs.parts), vec![0, 1, 1]);
+        assert_eq!(map_gs.iter().map(|e| e.staff_index).collect::<Vec<_>>(), vec![0, 1, 2]);
+
+        // 3. String quartet [G2, G2, C3, F4] -> [0, 1, 2, 3].
+        let quartet = "clef-G-2 clef-G-2 clef-C-3 clef-F-4 key+0 time-4-4 \
+            whole G 5 <staff> whole B 4 <staff> whole D 4 <staff> whole G 3 bar-light-heavy";
+        let (dec_q, _w, _map_q) =
+            super::decode_bekern_unmerged_lenient_with_map(quartet).expect("decode quartet");
+        let (sc_q, _) = parse_score(&dec_q).expect("parse quartet");
+        assert_eq!(staff_to_xml_part(&sc_q.parts), vec![0, 1, 2, 3]);
     }
 }
