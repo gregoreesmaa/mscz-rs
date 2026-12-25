@@ -7818,7 +7818,7 @@ mod tests {
                 "expected damper pedal change in MusicXML:\n{out_xml}"
             );
             assert!(
-                out_xml.contains(r#"<pedal type="stop"/>"#),
+                out_xml.contains(r#"<pedal type="stop" sign="yes"/>"#),
                 "expected damper pedal stop in MusicXML:\n{out_xml}"
             );
         }

@@ -4798,8 +4798,13 @@ fn decode_inner(
                     &mut measure_attrs,
                     &mut bar_rest_count,
                 );
-                let raw_actual = if preserve_errata
-                    && schema_full
+                let explicit_pickup = measure_attrs
+                    .iter()
+                    .rev()
+                    .find(|a| a.measure == measure + 1)
+                    .and_then(|a| a.full.as_deref())
+                    .is_some_and(|f| f.pickup);
+                let raw_actual = if (explicit_pickup || (preserve_errata && schema_full))
                     && measure_non_barrest_max > 1e-6
                     && measure_non_barrest_max < barlen - 1e-6
                 {
@@ -4814,14 +4819,14 @@ fn decode_inner(
                     measure_max_dur.max(cur_max)
                 };
                 let actual = crate::snap_actual_beats(raw_actual);
-                let is_pickup = measure_attrs
-                    .iter()
-                    .rev()
-                    .find(|a| a.measure == measure + 1)
-                    .and_then(|a| a.full.as_deref())
-                    .is_some_and(|f| f.pickup)
-                    && actual > 1e-6
-                    && actual < barlen;
+                let is_pickup = explicit_pickup && actual > 1e-6 && actual < barlen;
+                if is_pickup {
+                    let f = attr_for(&mut measure_attrs, measure + 1)
+                        .full
+                        .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+                    f.pickup = true;
+                    f.pickup_beats = Some(actual);
+                }
                 let step_beats = if !is_pickup
                     && actual > 1e-6
                     && (((preserve_errata || partial_bar_measure) && actual > barlen + 1e-6)
@@ -5113,8 +5118,32 @@ fn decode_inner(
                 &mut measure_attrs,
                 &mut bar_rest_count,
             );
-            let raw_actual = if preserve_errata
-                && schema_full
+            let explicit_pickup = measure_attrs
+                .iter()
+                .rev()
+                .find(|a| a.measure == measure + 1)
+                .and_then(|a| a.full.as_deref())
+                .is_some_and(|f| f.pickup);
+            let has_more_music = toks[i + 1..].iter().any(|&tk| {
+                tk == "bar"
+                    || barline_right_of(tk).is_some()
+                    || written_dur(tk).is_some()
+                    || tk == "rest"
+                    || tk == "rest-hidden"
+                    || tk == "bar-rest"
+                    || tk == "bar-rest-hidden"
+            });
+            let implicit_bar0_pickup_with_barrest = lenient
+                && !explicit_pickup
+                && !cur_measure_had_overflow_wrap
+                && measure == 0
+                && cur_measure_has_non_rest_note
+                && measure_non_barrest_max > 1e-6
+                && measure_non_barrest_max <= barlen * 0.75 + 1e-6
+                && has_more_music;
+            let raw_actual = if (explicit_pickup
+                || (preserve_errata && schema_full)
+                || implicit_bar0_pickup_with_barrest)
                 && measure_non_barrest_max > 1e-6
                 && measure_non_barrest_max < barlen - 1e-6
             {
@@ -5139,21 +5168,6 @@ fn decode_inner(
             cur_measure_has_non_rest_note = false;
             cur_measure_has_mrep = false;
             cur_measure_had_overflow_wrap = false;
-            let explicit_pickup = measure_attrs
-                .iter()
-                .rev()
-                .find(|a| a.measure == measure + 1)
-                .and_then(|a| a.full.as_deref())
-                .is_some_and(|f| f.pickup);
-            let has_more_music = toks[i + 1..].iter().any(|&tk| {
-                tk == "bar"
-                    || barline_right_of(tk).is_some()
-                    || written_dur(tk).is_some()
-                    || tk == "rest"
-                    || tk == "rest-hidden"
-                    || tk == "bar-rest"
-                    || tk == "bar-rest-hidden"
-            });
             let cur_measure_has_any_rest = tagged_notes
                 .iter()
                 .rev()
@@ -9260,8 +9274,13 @@ fn decode_inner(
             &mut measure_attrs,
             &mut bar_rest_count,
         );
-        let raw_actual = if preserve_errata
-            && schema_full
+        let explicit_pickup = measure_attrs
+            .iter()
+            .rev()
+            .find(|a| a.measure == measure + 1)
+            .and_then(|a| a.full.as_deref())
+            .is_some_and(|f| f.pickup);
+        let raw_actual = if (explicit_pickup || (preserve_errata && schema_full))
             && measure_non_barrest_max > 1e-6
             && measure_non_barrest_max < barlen - 1e-6
         {
@@ -9276,14 +9295,14 @@ fn decode_inner(
             measure_max_dur.max(cur_max)
         };
         let actual = crate::snap_actual_beats(raw_actual);
-        let is_pickup = measure_attrs
-            .iter()
-            .rev()
-            .find(|a| a.measure == measure + 1)
-            .and_then(|a| a.full.as_deref())
-            .is_some_and(|f| f.pickup)
-            && actual > 1e-6
-            && actual < barlen;
+        let is_pickup = explicit_pickup && actual > 1e-6 && actual < barlen;
+        if is_pickup {
+            let f = attr_for(&mut measure_attrs, measure + 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
+            f.pickup = true;
+            f.pickup_beats = Some(actual);
+        }
         if !is_pickup
             && actual > 1e-6
             && (((preserve_errata || partial_bar_measure) && actual > barlen + 1e-6)
@@ -14326,7 +14345,7 @@ mod tests {
         let xml = crate::to_musicxml(&score, &mut crate::LossTable::default());
         assert!(xml.contains("<pedal type=\"start\" sign=\"yes\"/>"), "missing pedal start: {xml}");
         assert!(xml.contains("<pedal type=\"change\" sign=\"yes\"/>"), "missing pedal change: {xml}");
-        assert!(xml.contains("<pedal type=\"stop\"/>"), "missing pedal stop: {xml}");
+        assert!(xml.contains("<pedal type=\"stop\" sign=\"yes\"/>"), "missing pedal stop: {xml}");
     }
 
     #[test]

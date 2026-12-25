@@ -4,7 +4,10 @@
 #[cfg(feature = "bekern")]
 use mscz::{
     bekern::{stitch_pages_bekern, to_bekern_v4},
-    decode::{decode_bekern, decode_bekern_unmerged, decode_bekern_unmerged_lenient},
+    decode::{
+        decode_bekern, decode_bekern_lenient, decode_bekern_unmerged,
+        decode_bekern_unmerged_lenient,
+    },
     has_errors,
     mscx_import::import_mscx,
     musicxml_import::{bekern_events, score_input_from_musicxml, staff_headers},
@@ -368,4 +371,169 @@ fn musicxml_and_mscx_import_p0_fixes() {
     let m2 = p0.measure_attrs.iter().find(|a| a.measure == 2).unwrap();
     assert!(m2.timed_events.iter().any(|te| te.kind == "ottava-15" && te.value == "stop"));
     assert!(m2.timed_events.iter().any(|te| te.kind == "pedal" && te.value == "stop"));
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn pickup_with_tacet_bar_rest_staves_never_pads_trailing_rests() {
+    // Repro: multi-staff 3/4 score with 1-beat <pickup> on melodic staves and
+    // `bar-rest` on tacet percussion staves (e.g., National Anthem conductor score).
+    // The tacet `bar-rest` must snap to the 1-beat pickup duration and NEVER inflate
+    // measure 0 to 3/4 with synthetic trailing half rests.
+    let stream = "\
+<schema:full> \
+<part> <part_name> Flute 1 </text_span> <staff-def> clef-G-2 key-2 time-3-4 \
+<part> <part_name> Glockenspiel </text_span> <staff-def> clef-G-2 key+0 time-3-4 \
+<pickup> voice-1 eighth F 5 dot beam-start stem-down 16th D 5 beam-end stem-down \
+<pickup> <staff> voice-1 bar-rest \
+bar \
+voice-1 quarter B 4 a-1 stem-down quarter D 5 stem-down quarter F 5 stem-down \
+<staff> voice-1 bar-rest \
+bar";
+
+    let (input, _w) = decode_bekern_lenient(stream).expect("decode pickup with bar-rest");
+    let (score, mut losses) = parse_score(&input).expect("parse_score");
+    let xml = to_musicxml(&score, &mut losses);
+    let issues = validate_musicxml(&xml);
+    assert!(
+        !has_errors(&issues),
+        "expected zero MusicXML validation errors, got {issues:?}\n{xml}"
+    );
+    assert!(
+        xml.contains("<measure number=\"0\" implicit=\"yes\">"),
+        "expected implicit pickup measure 0:\n{xml}"
+    );
+    // Extract part P1 measure 0 and verify NO synthetic trailing half rest (960 ticks).
+    let p1_start = xml.find("<part id=\"P1\">").expect("P1");
+    let p1_m0_start = xml[p1_start..].find("<measure number=\"0\" implicit=\"yes\">").expect("P1 m0") + p1_start;
+    let p1_m0_end = xml[p1_m0_start..].find("</measure>").expect("P1 m0 end") + p1_m0_start;
+    let p1_m0 = &xml[p1_m0_start..p1_m0_end];
+    assert!(
+        !p1_m0.contains("<rest"),
+        "melodic pickup measure must NOT be padded with synthetic trailing <rest/>:\n{p1_m0}"
+    );
+    assert!(
+        !p1_m0.contains("<duration>960</duration>"),
+        "melodic pickup measure must NOT contain half-rest padding:\n{p1_m0}"
+    );
+    // Extract part P2 measure 0 and verify bar-rest snapped to 480 ticks (1 beat), not 1440 (3 beats).
+    let p2_start = xml.find("<part id=\"P2\">").expect("P2");
+    let p2_m0_start = xml[p2_start..].find("<measure number=\"0\" implicit=\"yes\">").expect("P2 m0") + p2_start;
+    let p2_m0_end = xml[p2_m0_start..].find("</measure>").expect("P2 m0 end") + p2_m0_start;
+    let p2_m0 = &xml[p2_m0_start..p2_m0_end];
+    assert!(
+        p2_m0.contains("<duration>480</duration>"),
+        "tacet bar-rest in 1-beat pickup must snap to 480 ticks:\n{p2_m0}"
+    );
+    assert!(
+        !p2_m0.contains("<duration>1440</duration>"),
+        "tacet bar-rest in 1-beat pickup must NOT remain 1440 ticks:\n{p2_m0}"
+    );
+
+    // Also verify implicit bar-0 pickup (without explicit <pickup> token) with tacet bar-rest.
+    let stream_implicit = stream.replace("<pickup> ", "");
+    let (input2, _w2) = decode_bekern_lenient(&stream_implicit).expect("decode implicit pickup");
+    let (score2, mut losses2) = parse_score(&input2).expect("parse_score implicit");
+    let xml2 = to_musicxml(&score2, &mut losses2);
+    assert!(!has_errors(&validate_musicxml(&xml2)));
+    let p1_s2 = xml2.find("<part id=\"P1\">").expect("P1");
+    let p1_m0_s2 = xml2[p1_s2..].find("<measure number=\"0\" implicit=\"yes\">").expect("P1 m0") + p1_s2;
+    let p1_m0_e2 = xml2[p1_m0_s2..].find("</measure>").expect("P1 m0 end") + p1_m0_s2;
+    assert!(
+        !xml2[p1_m0_s2..p1_m0_e2].contains("<rest"),
+        "implicit bar-0 pickup with tacet bar-rest must NOT pad melodic staff:\n{}",
+        &xml2[p1_m0_s2..p1_m0_e2]
+    );
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn midpiece_split_bar_halves_receive_distinct_measure_numbers() {
+    // Repro: mid-piece split bar (3/4 ending on bar-light-heavy + 1/4 pickup) after m=3
+    // must NOT duplicate `number="3a"` on both halves; consecutive implicit halves must
+    // receive distinct measure numbers (`3a`, `3b`) across single-staff and multi-staff parts.
+    let stream = "\
+<schema:full> \
+<part> <part_name> Soprano </text_span> <staff-def> clef-G-2 key+1 time-4-4 \
+<part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+1 time-4-4 <staff-def> clef-F-4 key+1 time-4-4 \
+<pickup> voice-1 rest quarter <pickup> <staff> voice-1 quarter D 4 <staff> voice-1 rest quarter bar \
+voice-1 bar-rest <staff> voice-1 whole G 4 <staff> voice-1 whole G 3 bar \
+voice-1 bar-rest <staff> voice-1 whole A 4 <staff> voice-1 whole A 3 bar \
+voice-1 bar-rest <staff> voice-1 whole B 4 <staff> voice-1 whole B 3 bar \
+voice-1 rest half dot <staff> voice-1 half G 4 dot <staff> voice-1 half G 3 dot bar-light-heavy \
+voice-1 quarter D 4 <staff> voice-1 rest quarter <staff> voice-1 rest quarter bar \
+voice-1 whole G 4 <staff> voice-1 whole G 4 <staff> voice-1 whole G 3 bar";
+
+    let (input, _w) = decode_bekern_lenient(stream).expect("decode split bar");
+    let (score, mut losses) = parse_score(&input).expect("parse_score");
+    let xml = to_musicxml(&score, &mut losses);
+    let issues = validate_musicxml(&xml);
+    assert!(
+        !has_errors(&issues),
+        "expected zero MusicXML validation errors, got {issues:?}\n{xml}"
+    );
+    // Check both single-staff P1 (Soprano) and 2-staff P2 (Piano) have strictly unique measure numbers.
+    for pid in ["P1", "P2"] {
+        let p_start = xml.find(&format!("<part id=\"{pid}\">")).expect(pid);
+        let p_end = xml[p_start..].find("</part>").expect("part end") + p_start;
+        let part_xml = &xml[p_start..p_end];
+        let nums: Vec<&str> = part_xml
+            .match_indices("<measure number=\"")
+            .map(|(idx, _)| {
+                let rest = &part_xml[idx + "<measure number=\"".len()..];
+                &rest[..rest.find('"').unwrap()]
+            })
+            .collect();
+        assert_eq!(
+            nums,
+            vec!["0", "1", "2", "3", "3a", "3b", "4"],
+            "part {pid} measure numbers must be unique and sequential without duplicate '3a': {nums:?}"
+        );
+    }
+}
+
+#[cfg(feature = "bekern")]
+#[test]
+fn damper_pedal_stop_emits_sign_yes_at_canonical_cursor_onset() {
+    // Sign-based damper pedal (`pedal-start` / `pedal-change` / `pedal-stop`) must emit
+    // `sign="yes"` consistently on all three types (while `pedal-line-stop` keeps
+    // `line="yes" sign="no"`), and `pedal-stop` remains anchored at the canonical pre-note
+    // voice cursor onset.
+    let stream = "\
+<schema:full> clef-F-4 key+0 time-2-4 \
+pedal-start voice-1 half B 2 tie-start bar \
+voice-1 quarter B 2 tie-stop pedal-stop eighth A 2 eighth B 2 bar \
+pedal-line-start voice-1 quarter C 3 pedal-line-stop quarter D 3 bar";
+
+    let (input, _w) = decode_bekern_lenient(stream).expect("decode pedal stream");
+    let (score, mut losses) = parse_score(&input).expect("parse_score");
+    let xml = to_musicxml(&score, &mut losses);
+    let issues = validate_musicxml(&xml);
+    assert!(
+        !has_errors(&issues),
+        "expected zero MusicXML validation errors, got {issues:?}\n{xml}"
+    );
+    assert!(
+        xml.contains("<pedal type=\"start\" sign=\"yes\"/>"),
+        "expected pedal start sign=\"yes\":\n{xml}"
+    );
+    assert!(
+        xml.contains("<pedal type=\"stop\" sign=\"yes\"/>"),
+        "expected pedal stop sign=\"yes\":\n{xml}"
+    );
+    assert!(
+        xml.contains("<pedal type=\"stop\" line=\"yes\" sign=\"no\"/>"),
+        "expected pedal-line-stop to preserve line=\"yes\" sign=\"no\":\n{xml}"
+    );
+    // Verify <pedal type="stop" sign="yes"/> sits after quarter B2 and before eighth A2 in m=2.
+    let m2_start = xml.find("<measure number=\"2\">").expect("m2");
+    let m2_end = xml[m2_start..].find("</measure>").expect("m2 end") + m2_start;
+    let m2 = &xml[m2_start..m2_end];
+    let b2_pos = m2.find("<step>B</step>").expect("B2");
+    let ped_pos = m2.find("<pedal type=\"stop\" sign=\"yes\"/>").expect("pedal stop");
+    let a2_pos = m2.find("<step>A</step>").expect("A2");
+    assert!(
+        b2_pos < ped_pos && ped_pos < a2_pos,
+        "pedal-stop must be placed at onset=1.0 (after quarter B2, before eighth A2):\n{m2}"
+    );
 }

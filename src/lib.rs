@@ -4019,7 +4019,7 @@ fn write_timed_event_xml(
                     out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"stop\" line=\"yes\" sign=\"no\"/></direction-type>");
                 }
                 _ => {
-                    out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"stop\"/></direction-type>");
+                    out.push_str("      <direction placement=\"below\"><direction-type><pedal type=\"stop\" sign=\"yes\"/></direction-type>");
                 }
             }
             if let Some(off) = offset_ticks.filter(|&o| o != 0) {
@@ -5179,15 +5179,39 @@ fn write_musicxml_credit(out: &mut String, page: u32, credit_type: &str, text: &
     out.push_str("  </credit>\n");
 }
 
-fn write_measure_open_xml(out: &mut String, m: usize, is_pickup: bool, display_num: &mut usize) {
+fn write_measure_open_xml(
+    out: &mut String,
+    m: usize,
+    is_pickup: bool,
+    display_num: &mut usize,
+    implicit_seq: &mut usize,
+) {
     if is_pickup {
         if m == 0 {
             out.push_str("    <measure number=\"0\" implicit=\"yes\">\n");
+            *implicit_seq = 0;
         } else {
-            let _ = writeln!(out, "    <measure number=\"{}a\" implicit=\"yes\">", *display_num);
+            let seq = *implicit_seq;
+            *implicit_seq += 1;
+            if seq < 26 {
+                let suffix = (b'a' + seq as u8) as char;
+                let _ = writeln!(
+                    out,
+                    "    <measure number=\"{}{}\" implicit=\"yes\">",
+                    *display_num, suffix
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    <measure number=\"{}X{}\" implicit=\"yes\">",
+                    *display_num,
+                    seq - 25
+                );
+            }
         }
     } else {
         *display_num += 1;
+        *implicit_seq = 0;
         let _ = writeln!(out, "    <measure number=\"{}\">", *display_num);
     }
 }
@@ -5331,6 +5355,7 @@ pub fn to_musicxml_version(
         let mut active_beat_type = score.beat_type;
         let mut acc_state = MeasureAccState::new(active_key);
         let mut display_num = 0usize;
+        let mut implicit_seq = 0usize;
         for (m, voices) in layout.iter().enumerate() {
             let mlen = windows
                 .get(m)
@@ -5361,7 +5386,7 @@ pub fn to_musicxml_version(
                 .and_then(|a| a.full.as_deref())
                 .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
             let is_pickup = m_full.is_some_and(|f| f.pickup);
-            write_measure_open_xml(&mut out, m, is_pickup, &mut display_num);
+            write_measure_open_xml(&mut out, m, is_pickup, &mut display_num, &mut implicit_seq);
             if m > 0 {
                 let is_new_page =
                     s_attrs.is_some_and(|a| a.new_page) || p_attrs.is_some_and(|a| a.new_page);
@@ -5720,6 +5745,7 @@ pub fn to_musicxml_version(
         let mut active_beats = score.beats;
         let mut active_beat_type = score.beat_type;
         let mut display_num = 0usize;
+        let mut implicit_seq = 0usize;
         for m in 0..n_measures {
             let mlen = windows
                 .get(m)
@@ -5760,7 +5786,7 @@ pub fn to_musicxml_version(
                 .or_else(|| p2_attrs.and_then(|a| a.full.as_deref()))
                 .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
             let is_pickup = m_full.is_some_and(|f| f.pickup);
-            write_measure_open_xml(&mut out, m, is_pickup, &mut display_num);
+            write_measure_open_xml(&mut out, m, is_pickup, &mut display_num, &mut implicit_seq);
             if m > 0 {
                 let is_new_page = s_attrs.is_some_and(|a| a.new_page)
                     || p1_attrs.is_some_and(|a| a.new_page)
@@ -6203,6 +6229,7 @@ pub fn to_musicxml_version(
             let mut measure_repeat_open = false;
             let mut open_volta: Option<String> = None;
             let mut display_num = 0usize;
+            let mut implicit_seq = 0usize;
             for m in 0..n_measures {
                 let m0 = windows.get(m).map(|&(a, _)| a).unwrap_or(0);
                 let mlen = windows
@@ -6228,7 +6255,7 @@ pub fn to_musicxml_version(
                     .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.full.as_deref()))
                     .or_else(|| s_attrs.and_then(|a| a.full.as_deref()));
                 let is_pickup = m_full.is_some_and(|f| f.pickup);
-                write_measure_open_xml(&mut out, m, is_pickup, &mut display_num);
+                write_measure_open_xml(&mut out, m, is_pickup, &mut display_num, &mut implicit_seq);
                 if m > 0 {
                     let is_new_page = s_attrs.is_some_and(|a| a.new_page)
                         || group_parts
