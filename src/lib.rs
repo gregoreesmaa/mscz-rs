@@ -5161,9 +5161,17 @@ fn write_musicxml_doc_metadata(out: &mut String, meta: &DocMeta<'_>) {
     }
 }
 
-fn write_mscx_style_block(out: &mut String, copyright: Option<&str>, page_number: Option<&str>) {
-    if copyright.is_some() || page_number.is_some() {
+fn write_mscx_style_block(
+    out: &mut String,
+    copyright: Option<&str>,
+    page_number: Option<&str>,
+    hide_empty_staves: bool,
+) {
+    if copyright.is_some() || page_number.is_some() || hide_empty_staves {
         out.push_str("    <Style>\n");
+        if hide_empty_staves {
+            out.push_str("      <hideEmptyStaves>1</hideEmptyStaves>\n");
+        }
         if copyright.is_some() {
             out.push_str("      <showFooter>1</showFooter>\n");
             out.push_str("      <oddFooterC>$C</oddFooterC>\n");
@@ -5267,7 +5275,7 @@ pub fn to_empty_mscx_with_meta(title: &str, meta: &ScoreInput) -> String {
         &meta.copyright,
         &meta.page_number,
     );
-    write_mscx_style_block(&mut out, doc_meta.copyright, doc_meta.page_number);
+    write_mscx_style_block(&mut out, doc_meta.copyright, doc_meta.page_number, false);
     write_mscx_meta_tags(&mut out, &doc_meta);
     out.push_str("    <Part id=\"1\">\n");
     out.push_str("      <Staff>\n");
@@ -5350,7 +5358,133 @@ fn write_transpose_xml(
     out.push_str("</transpose>\n");
 }
 
-fn write_score_part_xml(out: &mut String, part_id: &str, name: &str, full: Option<&FullPartExt>) {
+struct GmDrumSpec {
+    pitch: u8,
+    name: &'static str,
+    head: &'static str,
+    line: i32,
+    voice: u8,
+    stem: u8,
+}
+
+const STANDARD_GM_DRUMSET: &[GmDrumSpec] = &[
+    GmDrumSpec {
+        pitch: 36,
+        name: "Bass Drum 1",
+        head: "normal",
+        line: 7,
+        voice: 1,
+        stem: 2,
+    },
+    GmDrumSpec {
+        pitch: 37,
+        name: "Side Stick",
+        head: "cross",
+        line: 3,
+        voice: 0,
+        stem: 1,
+    },
+    GmDrumSpec {
+        pitch: 38,
+        name: "Acoustic Snare",
+        head: "normal",
+        line: 3,
+        voice: 0,
+        stem: 1,
+    },
+    GmDrumSpec {
+        pitch: 42,
+        name: "Closed Hi-Hat",
+        head: "cross",
+        line: -1,
+        voice: 0,
+        stem: 1,
+    },
+    GmDrumSpec {
+        pitch: 44,
+        name: "Pedal Hi-Hat",
+        head: "cross",
+        line: 9,
+        voice: 1,
+        stem: 2,
+    },
+    GmDrumSpec {
+        pitch: 45,
+        name: "Low Tom",
+        head: "normal",
+        line: 5,
+        voice: 0,
+        stem: 1,
+    },
+    GmDrumSpec {
+        pitch: 46,
+        name: "Open Hi-Hat",
+        head: "cross",
+        line: -1,
+        voice: 0,
+        stem: 1,
+    },
+    GmDrumSpec {
+        pitch: 47,
+        name: "Low-Mid Tom",
+        head: "normal",
+        line: 2,
+        voice: 0,
+        stem: 1,
+    },
+    GmDrumSpec {
+        pitch: 48,
+        name: "Hi-Mid Tom",
+        head: "normal",
+        line: 1,
+        voice: 0,
+        stem: 1,
+    },
+    GmDrumSpec {
+        pitch: 49,
+        name: "Crash Cymbal 1",
+        head: "cross",
+        line: -2,
+        voice: 0,
+        stem: 1,
+    },
+    GmDrumSpec {
+        pitch: 51,
+        name: "Ride Cymbal 1",
+        head: "cross",
+        line: 0,
+        voice: 0,
+        stem: 1,
+    },
+];
+
+fn is_perc5line_part(score: &Score, part: &Part) -> bool {
+    let init_clef = part
+        .clef_sign
+        .or_else(|| part_measure_attr(part, 1).and_then(|a| a.clef_sign))
+        .or_else(|| measure_attr(score, 1).and_then(|a| a.clef_sign));
+    let staff_tuning = part.full.as_deref().and_then(|f| f.staff_tuning.as_deref());
+    let is_tab = init_clef == Some('T') || staff_tuning.is_some();
+    let is_perc = !is_tab && init_clef.is_some_and(is_percussion_clef);
+    let staff_lines = part.full.as_deref().and_then(|f| f.staff_lines);
+    is_perc && !matches!(staff_lines, Some(1 | 3))
+}
+
+fn score_has_hidden_staff(score: &Score) -> bool {
+    score
+        .measure_attrs
+        .iter()
+        .chain(score.parts.iter().flat_map(|p| p.measure_attrs.iter()))
+        .any(|a| a.full.as_deref().is_some_and(|f| f.staff_hidden))
+}
+
+fn write_score_part_xml(
+    out: &mut String,
+    part_id: &str,
+    name: &str,
+    full: Option<&FullPartExt>,
+    is_perc5line: bool,
+) {
     let _ = write!(out, "    <score-part id=\"{part_id}\"><part-name>");
     write_escaped_xml(out, name);
     out.push_str("</part-name>");
@@ -5360,6 +5494,24 @@ fn write_score_part_xml(out: &mut String, part_id: &str, name: &str, full: Optio
             write_escaped_xml(out, short);
             out.push_str("</part-abbreviation>");
         }
+    }
+    if is_perc5line {
+        for d in STANDARD_GM_DRUMSET {
+            let _ = write!(
+                out,
+                "<score-instrument id=\"{part_id}-I{}\"><instrument-name>{}</instrument-name></score-instrument>",
+                d.pitch, d.name
+            );
+        }
+        for d in STANDARD_GM_DRUMSET {
+            let unpitched_1based = u16::from(d.pitch) + 1;
+            let _ = write!(
+                out,
+                "<midi-instrument id=\"{part_id}-I{}\"><midi-channel>10</midi-channel><midi-program>1</midi-program><midi-unpitched>{}</midi-unpitched></midi-instrument>",
+                d.pitch, unpitched_1based
+            );
+        }
+    } else if let Some(pf) = full {
         if pf.instrument_sound.is_some() || pf.midi_program.is_some() {
             let inst_id = format!("{part_id}-I1");
             let _ = write!(out, "<score-instrument id=\"{inst_id}\"><instrument-name>");
@@ -5502,7 +5654,16 @@ pub fn to_musicxml_version(
             lead_part.name.as_str()
         };
         let pid = format!("P{}", g_idx + 1);
-        write_score_part_xml(&mut out, &pid, pname, lead_part.full.as_deref());
+        let is_perc5line = score.parts[start..start + len]
+            .iter()
+            .any(|p| is_perc5line_part(score, p));
+        write_score_part_xml(
+            &mut out,
+            &pid,
+            pname,
+            lead_part.full.as_deref(),
+            is_perc5line,
+        );
         let has_group_stop = score.parts[start..start + len]
             .iter()
             .any(|p| p.full.as_deref().is_some_and(|f| f.group_stop));
@@ -8181,7 +8342,12 @@ fn to_mscx_inner(
         &score.copyright,
         &score.page_number,
     );
-    write_mscx_style_block(&mut out, doc_meta.copyright, doc_meta.page_number);
+    write_mscx_style_block(
+        &mut out,
+        doc_meta.copyright,
+        doc_meta.page_number,
+        score_has_hidden_staff(score),
+    );
     out.push_str("    <showInvisible>1</showInvisible>\n");
     out.push_str("    <showUnprintable>1</showUnprintable>\n");
     out.push_str("    <showFrames>1</showFrames>\n");
@@ -8369,6 +8535,21 @@ fn to_mscx_inner(
                 out,
                 "        <transposeChromatic>{total_chr}</transposeChromatic>"
             );
+        }
+        let has_perc5line = score.parts[start..start + len]
+            .iter()
+            .any(|p| is_perc5line_part(score, p));
+        if has_perc5line {
+            out.push_str("        <useDrumset>1</useDrumset>\n");
+            for d in STANDARD_GM_DRUMSET {
+                let _ = writeln!(out, "        <Drum pitch=\"{}\">", d.pitch);
+                let _ = writeln!(out, "          <head>{}</head>", d.head);
+                let _ = writeln!(out, "          <line>{}</line>", d.line);
+                let _ = writeln!(out, "          <voice>{}</voice>", d.voice);
+                let _ = writeln!(out, "          <name>{}</name>", d.name);
+                let _ = writeln!(out, "          <stem>{}</stem>", d.stem);
+                out.push_str("          </Drum>\n");
+            }
         }
         let midi_prog_0 = lead_part
             .full
@@ -10189,12 +10370,18 @@ fn check_mscx_structure(xml: &str) -> Result<(usize, usize), String> {
     Ok((part_count, top_staff_count))
 }
 
-fn score_style_mss(has_multirest: bool) -> &'static str {
+fn score_style_mss(has_multirest: bool, hide_empty_staves: bool) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.20\">\n  <Style>\n",
+    );
     if has_multirest {
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.20\">\n  <Style>\n    <createMultiMeasureRests>1</createMultiMeasureRests>\n    <Spatium>1.74978</Spatium>\n  </Style>\n</museScore>\n"
-    } else {
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.20\">\n  <Style>\n    <Spatium>1.74978</Spatium>\n  </Style>\n</museScore>\n"
+        out.push_str("    <createMultiMeasureRests>1</createMultiMeasureRests>\n");
     }
+    if hide_empty_staves {
+        out.push_str("    <hideEmptyStaves>1</hideEmptyStaves>\n");
+    }
+    out.push_str("    <Spatium>1.74978</Spatium>\n  </Style>\n</museScore>\n");
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -10294,7 +10481,12 @@ pub fn ser_for_inputs(
     Ok((report, ref_syms, hyp_syms))
 }
 
-fn pack_mscz_with_style(title: &str, mscx: &str, has_multirest: bool) -> Result<Vec<u8>, String> {
+fn pack_mscz_with_style(
+    title: &str,
+    mscx: &str,
+    has_multirest: bool,
+    hide_empty_staves: bool,
+) -> Result<Vec<u8>, String> {
     let stem = score_stem(title);
     let mscx_name = format!("{stem}.mscx");
     let mut buf = Cursor::new(Vec::with_capacity(mscx.len() / 4 + 512));
@@ -10315,7 +10507,7 @@ fn pack_mscz_with_style(title: &str, mscx: &str, has_multirest: bool) -> Result<
             .map_err(|e| format!("zip score: {e}"))?;
         zip.start_file("score_style.mss", stored)
             .map_err(|e| format!("zip score_style.mss: {e}"))?;
-        zip.write_all(score_style_mss(has_multirest).as_bytes())
+        zip.write_all(score_style_mss(has_multirest, hide_empty_staves).as_bytes())
             .map_err(|e| format!("zip score_style.mss: {e}"))?;
         zip.finish().map_err(|e| format!("zip finish: {e}"))?;
     }
@@ -10324,7 +10516,7 @@ fn pack_mscz_with_style(title: &str, mscx: &str, has_multirest: bool) -> Result<
 
 /// Pack rendered `.mscx` into `.mscz` bytes using an explicit title stem.
 pub fn pack_mscz_for_title(title: &str, mscx: &str) -> Result<Vec<u8>, String> {
-    pack_mscz_with_style(title, mscx, false)
+    pack_mscz_with_style(title, mscx, false, false)
 }
 
 /// Pack rendered `.mscx` into `.mscz` bytes (deflated zip with
@@ -10335,7 +10527,8 @@ pub fn pack_mscz(score: &Score, mscx: &str) -> Result<Vec<u8>, String> {
         .iter()
         .chain(score.parts.iter().flat_map(|p| p.measure_attrs.iter()))
         .any(|a| a.full.as_deref().and_then(|f| f.multirest).is_some());
-    pack_mscz_with_style(&score.title, mscx, has_multirest)
+    let hide_empty_staves = score_has_hidden_staff(score);
+    pack_mscz_with_style(&score.title, mscx, has_multirest, hide_empty_staves)
 }
 
 /// Render a [`Score`] to `.mscx` and pack it directly into `.mscz` bytes in
@@ -14814,6 +15007,212 @@ mod tests {
         assert!(
             xml3.contains("<key><fifths>-3</fifths></key>"),
             "len >= 3 m==0 must read m1 key_fifths:\n{xml3}"
+        );
+    }
+
+    #[test]
+    fn perc5line_drumset_emits_usedrumset_gm_table_and_musicxml_score_instruments() {
+        let gm_pitches: [u8; 11] = [36, 37, 38, 42, 44, 45, 46, 47, 48, 49, 51];
+        for staff_lines in [None, Some(5)] {
+            let input = ScoreInput {
+                divisions: 480,
+                time: Some(TimeSig {
+                    beats: 4,
+                    beat_type: 4,
+                }),
+                parts: vec![
+                    PartInput {
+                        name: "Drums".to_string(),
+                        clef_sign: Some('p'),
+                        clef_line: Some(2),
+                        notes: vec![
+                            NoteInput {
+                                pitch: Some("F4".to_string()),
+                                onset: 0.0,
+                                dur: 1.0,
+                                voice: 1,
+                                ..Default::default()
+                            },
+                            NoteInput {
+                                pitch: Some("C5".to_string()),
+                                onset: 1.0,
+                                dur: 1.0,
+                                voice: 1,
+                                ..Default::default()
+                            },
+                            NoteInput::rest(2.0, 2.0),
+                        ],
+                        full: staff_lines.map(|sl| {
+                            Box::new(FullPartExt {
+                                staff_lines: Some(sl),
+                                ..Default::default()
+                            })
+                        }),
+                        ..Default::default()
+                    },
+                    PartInput {
+                        name: "Snare 1-line".to_string(),
+                        clef_sign: Some('p'),
+                        clef_line: Some(2),
+                        notes: vec![NoteInput::note("C5", 0.0, 4.0)],
+                        full: Some(Box::new(FullPartExt {
+                            staff_lines: Some(1),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                    PartInput {
+                        name: "Toms 3-line".to_string(),
+                        clef_sign: Some('X'),
+                        clef_line: Some(2),
+                        notes: vec![NoteInput::note("C5", 0.0, 4.0)],
+                        full: Some(Box::new(FullPartExt {
+                            staff_lines: Some(3),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                    PartInput {
+                        name: "Flute".to_string(),
+                        clef_sign: Some('G'),
+                        clef_line: Some(2),
+                        notes: vec![NoteInput::note("C5", 0.0, 4.0)],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let (score, mut losses) = parse_score(&input).expect("parse drumset score");
+            let mscx = to_mscx(&score, &mut losses);
+            assert_eq!(
+                mscx.matches("<useDrumset>1</useDrumset>").count(),
+                1,
+                "only perc5Line part should emit <useDrumset>1</useDrumset> (staff_lines={staff_lines:?}):\n{mscx}"
+            );
+            for pitch in gm_pitches {
+                let tag = format!("<Drum pitch=\"{pitch}\">");
+                assert!(
+                    mscx.contains(&tag),
+                    "missing GM {tag} in .mscx (staff_lines={staff_lines:?}):\n{mscx}"
+                );
+            }
+            let bytes = pack_mscz(&score, &mscx).expect("pack_mscz");
+            let mscz_issues = validate_mscz(&bytes);
+            assert!(
+                !has_errors(&mscz_issues),
+                "validate_mscz errors: {mscz_issues:?}"
+            );
+
+            let xml = to_musicxml(&score, &mut losses);
+            let xml_issues = validate_musicxml(&xml);
+            assert!(
+                !has_errors(&xml_issues),
+                "validate_musicxml errors: {xml_issues:?}"
+            );
+            let p1_start = xml.find("<score-part id=\"P1\">").expect("P1 score-part");
+            let p1_end = xml[p1_start..]
+                .find("</score-part>")
+                .expect("P1 score-part end")
+                + p1_start;
+            let p1_block = &xml[p1_start..p1_end];
+            for pitch in gm_pitches {
+                assert!(
+                    p1_block.contains(&format!("<score-instrument id=\"P1-I{pitch}\">")),
+                    "missing <score-instrument id=\"P1-I{pitch}\"> in P1:\n{p1_block}"
+                );
+                assert!(
+                    p1_block.contains(&format!("<midi-unpitched>{}</midi-unpitched>", pitch + 1)),
+                    "missing <midi-unpitched>{}</midi-unpitched> in P1:\n{p1_block}",
+                    pitch + 1
+                );
+            }
+            let last_score_inst = p1_block
+                .rfind("</score-instrument>")
+                .expect("last </score-instrument>");
+            let first_midi_inst = p1_block
+                .find("<midi-instrument ")
+                .expect("first <midi-instrument>");
+            assert!(
+                last_score_inst < first_midi_inst,
+                "MusicXML 3.1 requires all <score-instrument> before <midi-instrument>:\n{p1_block}"
+            );
+            let rest_list = &xml[p1_end..xml.find("</part-list>").expect("part-list end")];
+            assert!(
+                !rest_list.contains("<midi-unpitched>"),
+                "perc1Line, perc3Line, and pitched parts must not emit <midi-unpitched>:\n{rest_list}"
+            );
+        }
+    }
+
+    #[test]
+    fn mscx_style_emits_hide_empty_staves_when_any_measure_has_staff_hidden() {
+        let plain_in = ScoreInput {
+            divisions: 480,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Flute".to_string(),
+                notes: vec![NoteInput::note("C5", 0.0, 4.0)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (plain_sc, mut plain_losses) = parse_score(&plain_in).expect("parse plain");
+        let plain_mscx = to_mscx(&plain_sc, &mut plain_losses);
+        assert!(
+            !plain_mscx.contains("<hideEmptyStaves>"),
+            "non-Frenched score must not emit <hideEmptyStaves>:\n{plain_mscx}"
+        );
+        assert!(!plain_mscx.contains("<Style>"));
+
+        let frenched_in = ScoreInput {
+            divisions: 480,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![
+                PartInput {
+                    name: "Trumpet".to_string(),
+                    notes: vec![NoteInput::note("C5", 0.0, 4.0)],
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Trombone".to_string(),
+                    clef_sign: Some('F'),
+                    clef_line: Some(4),
+                    notes: vec![NoteInput::rest(0.0, 4.0)],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        full: Some(Box::new(FullMeasureExt {
+                            staff_hidden: true,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (frenched_sc, mut frenched_losses) = parse_score(&frenched_in).expect("parse frenched");
+        let frenched_mscx = to_mscx(&frenched_sc, &mut frenched_losses);
+        assert!(
+            frenched_mscx.contains("<Style>\n      <hideEmptyStaves>1</hideEmptyStaves>\n"),
+            "Frenched score must emit <hideEmptyStaves>1</hideEmptyStaves> in <Style>:\n{frenched_mscx}"
+        );
+        let bytes = pack_mscz(&frenched_sc, &frenched_mscx).expect("pack frenched mscz");
+        assert!(!has_errors(&validate_mscz(&bytes)));
+        let contents = read_mscz(&bytes).expect("read frenched mscz");
+        assert!(
+            contents
+                .style_mss
+                .as_deref()
+                .is_some_and(|s| s.contains("<hideEmptyStaves>1</hideEmptyStaves>")),
+            "score_style.mss should also emit <hideEmptyStaves>1</hideEmptyStaves>:\n{:?}",
+            contents.style_mss
         );
     }
 }

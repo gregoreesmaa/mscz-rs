@@ -5869,7 +5869,33 @@ fn decode_inner(
             } else {
                 "discontinue"
             };
-            attr_for(&mut measure_attrs, measure + 1)
+            let prev_bar_open_volta = measure > 0
+                && !cur_measure_has_any_event
+                && !cur_measure_has_mrep
+                && !measure_attrs
+                    .iter()
+                    .any(|a| a.measure == measure + 1 && a.volta.is_some())
+                && measure_attrs
+                    .iter()
+                    .filter(|a| a.measure <= measure && a.volta.is_some())
+                    .map(|a| a.measure)
+                    .max()
+                    .is_some_and(|open_m| {
+                        !measure_attrs.iter().any(|a| {
+                            a.measure >= open_m
+                                && a.measure <= measure
+                                && a.full
+                                    .as_deref()
+                                    .and_then(|f| f.volta_stop.as_deref())
+                                    .is_some()
+                        })
+                    });
+            let target_m1 = if prev_bar_open_volta {
+                measure
+            } else {
+                measure + 1
+            };
+            attr_for(&mut measure_attrs, target_m1)
                 .full
                 .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
                 .volta_stop = Some(vstop.to_string());
@@ -7479,7 +7505,13 @@ fn decode_inner(
                 Ok(parsed) => {
                     let target_seg = resolve_target_seg(toks, i, seg);
                     let base_onset = voices.get(target_seg).copied().unwrap_or(0.0);
-                    let onset_beats = base_onset + parsed.offset_beats.unwrap_or(0.0);
+                    let off = parsed.offset_beats.unwrap_or(0.0);
+                    let onset_beats =
+                        if off > 0.0 && base_onset > 0.0 && base_onset + off >= barlen - 1e-6 {
+                            off
+                        } else {
+                            base_onset + off
+                        };
                     let eff_st = sys_staff_map
                         .as_ref()
                         .and_then(|m| m.get(cur_staff_idx).copied())
@@ -17726,5 +17758,156 @@ mod tests {
             assert_eq!(score.parts[0].notes.len(), 4);
             assert_eq!(score.parts[0].notes[0].tuplet, Some((3, 2)));
         }
+    }
+
+    #[test]
+    fn harm_off_past_bar_end_falls_back_to_bar_relative_onset() {
+        // 1. Single-staff: harm-off-2 emitted AFTER whole note (`base_onset = 4.0 >= barlen 4.0`)
+        //    must resolve to bar-relative `2.0`, NOT `6.0`.
+        let post_whole = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 <harm-open> harm-root-C harm-qual-maj <harm-close> \
+            whole C 4 <harm-open> harm-off-2 harm-root-G harm-qual-dom harm-ext-7 <harm-close> bar";
+        let dec1 = super::decode_bekern_unmerged(post_whole).expect("decode post_whole");
+        let onsets1: Vec<f64> = dec1.measure_attrs[0]
+            .timed_events
+            .iter()
+            .filter(|te| te.kind == "harm_v5")
+            .map(|te| te.onset_beats)
+            .collect();
+        assert_eq!(
+            onsets1,
+            vec![0.0, 2.0],
+            "post-whole harm-off-2 must clamp to bar-relative 2.0: {onsets1:?}"
+        );
+
+        // 2. Half note (`base_onset = 2.0`) + harm-off-2 (`2.0 + 2.0 = 4.0 >= 4.0`) -> `2.0`.
+        //    Quarter note (`base_onset = 1.0`) + harm-off-2 (`1.0 + 2.0 = 3.0 < 4.0`) -> `3.0` (unchanged!).
+        let boundary = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 half C 4 <harm-open> harm-off-2 harm-root-D harm-qual-min <harm-close> half E 4 bar \
+            voice-1 quarter F 4 <harm-open> harm-off-2 harm-root-G harm-qual-dom <harm-close> half G 4 dot bar";
+        let dec2 = super::decode_bekern_unmerged(boundary).expect("decode boundary");
+        let m1_on: Vec<f64> = dec2.measure_attrs[0]
+            .timed_events
+            .iter()
+            .filter(|te| te.kind == "harm_v5")
+            .map(|te| te.onset_beats)
+            .collect();
+        let m2_on: Vec<f64> = dec2.measure_attrs[1]
+            .timed_events
+            .iter()
+            .filter(|te| te.kind == "harm_v5")
+            .map(|te| te.onset_beats)
+            .collect();
+        assert_eq!(m1_on, vec![2.0], "2.0 + 2.0 >= 4.0 must become 2.0");
+        assert_eq!(m2_on, vec![3.0], "1.0 + 2.0 < 4.0 must stay 3.0");
+
+        // 3. Multi-staff 3/4 bar: bar-rest pushes base_onset to 3.0; harm-off-1.5 after bar-rest -> 1.5.
+        let multi = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-3-4 \
+            <part> <staff-def> clef-F-4 key+0 \
+            voice-1 bar-rest <harm-open> harm-off-1.5 harm-root-F harm-qual-maj <harm-close> \
+            <staff> voice-1 half C 3 dot bar";
+        let dec3 = super::decode_bekern_unmerged(multi).expect("decode multi");
+        let m3_on: Vec<f64> = dec3.parts[0].measure_attrs[0]
+            .timed_events
+            .iter()
+            .filter(|te| te.kind == "harm_v5")
+            .map(|te| te.onset_beats)
+            .collect();
+        assert_eq!(m3_on, vec![1.5]);
+        let (sc3, mut l3) = crate::parse_score(&dec3).expect("parse multi");
+        let xml3 = crate::to_musicxml(&sc3, &mut l3);
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml3)));
+    }
+
+    #[test]
+    fn post_barline_volta_stop_and_discontinue_bind_to_previous_bar() {
+        // 1. Single-bar post-barline `volta-stop`: must bind to measure 1, not measure 2 (`volta-2`).
+        let single = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            volta-1 voice-1 whole C 4 bar-repeat-right volta-stop \
+            volta-2 voice-1 whole D 4 bar-light-heavy";
+        let dec1 = super::decode_bekern_unmerged(single).expect("decode post-barline volta-stop");
+        assert_eq!(dec1.measure_attrs.len(), 2);
+        assert_eq!(dec1.measure_attrs[0].measure, 1);
+        assert_eq!(dec1.measure_attrs[0].volta.as_deref(), Some("1"));
+        assert_eq!(
+            dec1.measure_attrs[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.volta_stop.as_deref()),
+            Some("stop"),
+            "volta-stop after bar-repeat-right must bind to measure 1: {:?}",
+            dec1.measure_attrs
+        );
+        assert_eq!(dec1.measure_attrs[1].measure, 2);
+        assert_eq!(dec1.measure_attrs[1].volta.as_deref(), Some("2"));
+        assert_eq!(
+            dec1.measure_attrs[1]
+                .full
+                .as_deref()
+                .and_then(|f| f.volta_stop.as_deref()),
+            None,
+            "measure 2 must not receive measure 1's volta-stop: {:?}",
+            dec1.measure_attrs
+        );
+
+        // 2. Multi-bar volta (volta-1 opens on m1, closes after m2 barline) + trailing `volta-discontinue` at EOF.
+        let multi = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            volta-1 voice-1 whole C 4 bar \
+            voice-1 whole D 4 bar-repeat-right volta-stop \
+            volta-2 voice-1 whole E 4 bar-light-heavy volta-discontinue";
+        let dec2 = super::decode_bekern_unmerged(multi)
+            .expect("decode multi-bar volta-stop + EOF discontinue");
+        assert_eq!(
+            dec2.measure_attrs.len(),
+            3,
+            "trailing volta-discontinue must not create phantom measure 4: {:?}",
+            dec2.measure_attrs
+        );
+        assert_eq!(
+            dec2.measure_attrs
+                .iter()
+                .find(|a| a.measure == 2)
+                .and_then(|a| a.full.as_deref())
+                .and_then(|f| f.volta_stop.as_deref()),
+            Some("stop")
+        );
+        assert_eq!(
+            dec2.measure_attrs
+                .iter()
+                .find(|a| a.measure == 3)
+                .and_then(|a| a.full.as_deref())
+                .and_then(|f| f.volta_stop.as_deref()),
+            Some("discontinue")
+        );
+        let (sc2, mut l2) = crate::parse_score(&dec2).expect("parse multi-bar volta");
+        let xml2 = crate::to_musicxml(&sc2, &mut l2);
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml2)));
+        assert!(xml2.contains("<ending number=\"1\" type=\"start\"/>"));
+        assert!(xml2.contains("<ending number=\"1\" type=\"stop\"/>"));
+        assert!(xml2.contains("<ending number=\"2\" type=\"start\"/>"));
+        assert!(xml2.contains("<ending number=\"2\" type=\"discontinue\"/>"));
+
+        // 3. When the new bar already opened a volta before `volta-stop`, keep it on the new bar.
+        let same_bar = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            volta-1 voice-1 whole C 4 bar-repeat-right \
+            volta-2 volta-stop voice-1 whole D 4 bar-light-heavy";
+        let dec3 =
+            super::decode_bekern_unmerged(same_bar).expect("decode same-bar volta-2 volta-stop");
+        assert_eq!(
+            dec3.measure_attrs
+                .iter()
+                .find(|a| a.measure == 1)
+                .and_then(|a| a.full.as_deref())
+                .and_then(|f| f.volta_stop.as_deref()),
+            None
+        );
+        assert_eq!(
+            dec3.measure_attrs
+                .iter()
+                .find(|a| a.measure == 2)
+                .and_then(|a| a.full.as_deref())
+                .and_then(|f| f.volta_stop.as_deref()),
+            Some("stop")
+        );
     }
 }
