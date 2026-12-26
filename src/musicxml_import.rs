@@ -8732,4 +8732,227 @@ mod tests {
             Some("Dm7b5")
         );
     }
+
+    #[test]
+    fn parse_harmony_generalized_solfege_german_english_collisions_use_symbols_and_shorthands() {
+        // 1. English chords starting with Solfège / German substrings must NEVER be mangled.
+        let english_collision_cases = [
+            // `Fa*` English collisions (`Fadd*`, `Faug*`, `Falt`)
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd2">major</kind></harmony>"#, "Fadd2"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd4">major</kind></harmony>"#, "Fadd4"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd4">major</kind><degree><degree-value>4</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "Fadd4"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd6">major</kind></harmony>"#, "Fadd6"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd9">major</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "Fadd9"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd11">major</kind><degree><degree-value>11</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "Fadd11"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd13">major</kind><degree><degree-value>13</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "Fadd13"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Faug">augmented</kind></harmony>"#, "Faug"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Faug7">augmented-seventh</kind></harmony>"#, "Faug7"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Falt">dominant</kind></harmony>"#, "Falt"),
+            // `Do*` English collisions (`Domit3`, `Domit5`, `Domit1`)
+            (r#"<harmony><root><root-step>D</root-step></root><kind text="Domit3">major</kind></harmony>"#, "Domit3"),
+            (r#"<harmony><root><root-step>D</root-step></root><kind text="Domit5">major</kind><degree><degree-value>5</degree-value><degree-alter>0</degree-alter><degree-type>subtract</degree-type></degree></harmony>"#, "Domit5"),
+            (r#"<harmony><root><root-step>D</root-step></root><kind text="omit3">major</kind></harmony>"#, "Domit3"),
+            // `Es*` / `As*` English collisions (`Esus2`, `Esus4`, `E7sus4`, `Asus2`, `Asus4`)
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="Esus2">suspended-second</kind></harmony>"#, "Esus2"),
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="Esus4">suspended-fourth</kind></harmony>"#, "Esus4"),
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="E7sus4">suspended-fourth</kind></harmony>"#, "E7sus4"),
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="Asus2">suspended-second</kind></harmony>"#, "Asus2"),
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="Asus4">suspended-fourth</kind></harmony>"#, "Asus4"),
+            // Lowercase `A*` / `D*` English collisions
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="Aaug">augmented</kind></harmony>"#, "Aaug"),
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="Aadd9">major</kind></harmony>"#, "Aadd9"),
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="Aalt">dominant</kind></harmony>"#, "Aalt"),
+            (r#"<harmony><root><root-step>D</root-step></root><kind text="Ddim">diminished</kind></harmony>"#, "Ddim"),
+            (r#"<harmony><root><root-step>D</root-step></root><kind text="Ddim7">diminished-seventh</kind></harmony>"#, "Ddim7"),
+            // `Bb5` (B + b5 vs Bb + 5)
+            (r#"<harmony><root><root-step>B</root-step></root><kind text="b5">major</kind></harmony>"#, "Bb5"),
+            (r#"<harmony><root><root-step>B</root-step></root><kind text="(b5)">major</kind></harmony>"#, "B(b5)"),
+            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bb5">power</kind></harmony>"#, "Bb5"),
+            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="5">power</kind></harmony>"#, "Bb5"),
+            // `Cmin7`, `Emin7`, and `Mi` non-stripping on E minor
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="Cmin7">minor-seventh</kind></harmony>"#, "Cmin7"),
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="Emin7">minor-seventh</kind></harmony>"#, "Emin7"),
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="min7">minor-seventh</kind></harmony>"#, "Emin7"),
+            // `Solo` must NOT strip `Sol` leaving `o` (diminished)!
+            (r#"<harmony><root><root-step>G</root-step></root><kind text="Solo">major</kind></harmony>"#, "GSolo"),
+            // `omit` must not collide with `o` (diminished) across roots
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="Comit3">major</kind></harmony>"#, "Comit3"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fomit5">major</kind></harmony>"#, "Fomit5"),
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="Aomit1">major</kind></harmony>"#, "Aomit1"),
+        ];
+        for (xml, expected) in english_collision_cases {
+            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+        }
+        assert_eq!(
+            super::parse_harmony(r#"<harmony><kind text="Solo">none</kind></harmony>"#),
+            None
+        );
+
+        // 2. Genuine Solfège & German roots + basses
+        let genuine_solfege_german = [
+            // Solfège
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="Do">major</kind></harmony>"#, "C"),
+            (r#"<harmony><root><root-step>C</root-step><root-alter>1</root-alter></root><kind text="Do#m7">minor-seventh</kind></harmony>"#, "C#m7"),
+            (r#"<harmony><root><root-step>D</root-step></root><kind text="Ré">major</kind></harmony>"#, "D"),
+            (r#"<harmony><root><root-step>D</root-step></root><kind text="Re7">dominant</kind></harmony>"#, "D7"),
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="Mi">major</kind></harmony>"#, "E"),
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="Mim7">minor-seventh</kind></harmony>"#, "Em7"),
+            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fa">major</kind></harmony>"#, "F"),
+            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fa#m7b5">half-diminished</kind></harmony>"#, "F#m7b5"),
+            (r#"<harmony><root><root-step>G</root-step></root><kind text="Sol">major</kind></harmony>"#, "G"),
+            (r#"<harmony><root><root-step>G</root-step></root><kind text="Sol7">dominant</kind></harmony>"#, "G7"),
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="La">major</kind></harmony>"#, "A"),
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="Lam7">minor-seventh</kind></harmony>"#, "Am7"),
+            (r#"<harmony><root><root-step>B</root-step></root><kind text="Si">major</kind></harmony>"#, "B"),
+            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Sib7">dominant</kind></harmony>"#, "Bb7"),
+            // German
+            (r#"<harmony><root><root-step>B</root-step></root><kind text="H">major</kind></harmony>"#, "B"),
+            (r#"<harmony><root><root-step>B</root-step></root><kind text="Hm7">minor-seventh</kind></harmony>"#, "Bm7"),
+            (r#"<harmony><root><root-step>B</root-step></root><kind text="H7">dominant</kind></harmony>"#, "B7"),
+            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fis">major</kind></harmony>"#, "F#"),
+            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fism7">minor-seventh</kind></harmony>"#, "F#m7"),
+            (r#"<harmony><root><root-step>C</root-step><root-alter>1</root-alter></root><kind text="Cis7">dominant</kind></harmony>"#, "C#7"),
+            (r#"<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Es">major</kind></harmony>"#, "Eb"),
+            (r#"<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Esmaj7">major-seventh</kind></harmony>"#, "Ebmaj7"),
+            (r#"<harmony><root><root-step>A</root-step><root-alter>-1</root-alter></root><kind text="As7">dominant</kind></harmony>"#, "Ab7"),
+            (r#"<harmony><root><root-step>D</root-step><root-alter>-1</root-alter></root><kind text="Des">major</kind></harmony>"#, "Db"),
+            (r#"<harmony><root><root-step>G</root-step><root-alter>-1</root-alter></root><kind text="Ges">major</kind></harmony>"#, "Gb"),
+        ];
+        for (xml, expected) in genuine_solfege_german {
+            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+        }
+
+        // 3. Parameterized `use-symbols="yes"` across all 7 kinds x 4 texts x multiple roots
+        let roots = [("C", 0, "C"), ("F", 1, "F#"), ("B", -1, "Bb")];
+        let use_sym_matrix = [
+            ("major-seventh", "7", "maj7"),
+            ("major-seventh", "9", "maj9"),
+            ("major-seventh", "6", "maj6"),
+            ("major-seventh", "", "maj7"),
+            ("minor-seventh", "7", "m7"),
+            ("minor-seventh", "9", "m9"),
+            ("minor-seventh", "6", "m6"),
+            ("minor-seventh", "", "m7"),
+            ("half-diminished", "7", "m7b5"),
+            ("half-diminished", "9", "m7b5add9"),
+            ("half-diminished", "6", "m7b5add6"),
+            ("half-diminished", "", "m7b5"),
+            ("diminished-seventh", "7", "dim7"),
+            ("diminished-seventh", "9", "dim9"),
+            ("diminished-seventh", "6", "dim6"),
+            ("diminished-seventh", "", "dim7"),
+            ("major-minor", "7", "m(maj7)"),
+            ("major-minor", "9", "m(maj9)"),
+            ("major-minor", "6", "m(maj6)"),
+            ("major-minor", "", "m(maj7)"),
+            ("suspended-fourth", "7", "7sus4"),
+            ("suspended-fourth", "9", "9sus4"),
+            ("suspended-fourth", "6", "6sus4"),
+            ("suspended-fourth", "", "sus4"),
+            ("dominant", "7", "7"),
+            ("dominant", "9", "9"),
+            ("dominant", "6", "6"),
+            ("dominant", "", "7"),
+        ];
+        for (step, alt, root_label) in roots {
+            let alter_xml = if alt == 0 {
+                String::new()
+            } else {
+                format!("<root-alter>{alt}</root-alter>")
+            };
+            for (kind, text, exp_suffix) in use_sym_matrix {
+                let xml = format!(
+                    r#"<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind text="{text}" use-symbols="yes">{kind}</kind></harmony>"#
+                );
+                let expected = format!("{root_label}{exp_suffix}");
+                assert_eq!(
+                    super::parse_harmony(&xml).as_deref(),
+                    Some(expected.as_str()),
+                    "use-symbols matrix failed for {xml}"
+                );
+            }
+        }
+
+        // 4. Parameterized Unicode symbols across multiple roots
+        for (step, alt, root_label) in [("C", 0, "C"), ("F", 1, "F#"), ("B", -1, "Bb")] {
+            let alter_xml = if alt == 0 {
+                String::new()
+            } else {
+                format!("<root-alter>{alt}</root-alter>")
+            };
+            for tri in ["Δ", "△", "▲", "▵"] {
+                let xml = format!(
+                    r#"<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind text="{tri}">major-seventh</kind></harmony>"#
+                );
+                assert_eq!(super::parse_harmony(&xml).as_deref(), Some(format!("{root_label}maj7").as_str()));
+            }
+            for hd in ["ø", "Ø", "∅", "⌀", "ø7", "Ø7", "∅7", "⌀7"] {
+                let xml = format!(
+                    r#"<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind text="{hd}">half-diminished</kind></harmony>"#
+                );
+                assert_eq!(super::parse_harmony(&xml).as_deref(), Some(format!("{root_label}m7b5").as_str()));
+            }
+            for (dim_sym, kind, sfx) in [
+                ("°", "diminished", "dim"),
+                ("º", "diminished", "dim"),
+                ("o", "diminished", "dim"),
+                ("O", "diminished", "dim"),
+                ("°7", "diminished-seventh", "dim7"),
+                ("º7", "diminished-seventh", "dim7"),
+                ("o7", "diminished-seventh", "dim7"),
+                ("O7", "diminished-seventh", "dim7"),
+            ] {
+                let xml = format!(
+                    r#"<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind text="{dim_sym}">{kind}</kind></harmony>"#
+                );
+                assert_eq!(super::parse_harmony(&xml).as_deref(), Some(format!("{root_label}{sfx}").as_str()));
+            }
+            for dash in ["−", "–", "—"] {
+                let xml = format!(
+                    r#"<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind text="{dash}7">minor-seventh</kind></harmony>"#
+                );
+                assert_eq!(super::parse_harmony(&xml).as_deref(), Some(format!("{root_label}-7").as_str()));
+            }
+        }
+        assert_eq!(
+            super::parse_harmony(r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="B♭m(♮7)/F♯">major-minor</kind><bass><bass-step>F</bass-step><bass-alter>1</bass-alter></bass></harmony>"#).as_deref(),
+            Some("Bbm(n7)/F#")
+        );
+
+        // 5. Shorthands & duplicate <degree> suppression across multiple roots
+        for (step, alt, root_label) in [("C", 0, "C"), ("G", 0, "G"), ("B", -1, "Bb")] {
+            let alter_xml = if alt == 0 {
+                String::new()
+            } else {
+                format!("<root-alter>{alt}</root-alter>")
+            };
+            let shorthands = [
+                (r#"text="7M">major-seventh"#, "7M"),
+                (r#"text="(maj7)">major-seventh"#, "(maj7)"),
+                (r#"text="m7(11)">minor-seventh</kind><degree><degree-value>11</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree"#, "m7(11)"),
+                (r#"text="+(maj7)">major-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree"#, "+(maj7)"),
+                (r#"text="7/9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree"#, "7/9"),
+                (r#"text="7/b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree"#, "7/b9"),
+                (r#"text="(ped)">pedal"#, "(ped)"),
+                (r#"text="add9">major</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree"#, "add9"),
+                (r#"text="7b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree"#, "7b9"),
+            ];
+            for (body, exp_sfx) in shorthands {
+                let xml = if body.contains("</kind>") {
+                    format!(
+                        "<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind {body}></harmony>"
+                    )
+                } else {
+                    format!(
+                        "<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind {body}></kind></harmony>"
+                    )
+                };
+                assert_eq!(
+                    super::parse_harmony(&xml).as_deref(),
+                    Some(format!("{root_label}{exp_sfx}").as_str()),
+                    "shorthand failed for {xml}"
+                );
+            }
+        }
+    }
 }

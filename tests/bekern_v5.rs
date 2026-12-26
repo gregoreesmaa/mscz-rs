@@ -1063,3 +1063,303 @@ fn v5_exhaustive_harmony_canonicalizer_and_musicxml_roundtrip() {
     let (v5_2, _) = to_bekern_v5(&ev2, &hd2).expect("v5_2");
     assert_eq!(v5_1, v5_2, "exhaustive harmony roundtrip must be bit-identical");
 }
+
+fn assert_v5_harm(raw: &str, expected: &[&str]) {
+    let parsed = canonicalize_harmony_to_v5(raw, 0.0)
+        .unwrap_or_else(|| panic!("failed to canonicalize chord {raw:?}"));
+    let toks = harm_v5_canonical_tokens(&parsed, false);
+    let tok_refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    assert_eq!(tok_refs.as_slice(), expected, "chord {raw:?}");
+    parse_harm_v5_tokens(&tok_refs, false)
+        .unwrap_or_else(|e| panic!("FSA rejected {raw:?} ({toks:?}): {e}"));
+}
+
+#[test]
+fn v5_generalized_solfege_german_english_collision_matrix() {
+    // 1. English chords starting with Solfege/German substrings must NOT be mangled.
+    let english_collisions: &[(&str, &[&str])] = &[
+        ("Fadd2", &["harm-root-F", "harm-qual-maj", "harm-add-2"]),
+        ("Fadd4", &["harm-root-F", "harm-qual-maj", "harm-add-4"]),
+        ("fadd4", &["harm-root-F", "harm-qual-maj", "harm-add-4"]),
+        ("Fadd6", &["harm-root-F", "harm-qual-maj", "harm-ext-6"]),
+        ("Fadd9", &["harm-root-F", "harm-qual-maj", "harm-add-9"]),
+        ("Fadd11", &["harm-root-F", "harm-qual-maj", "harm-add-11"]),
+        ("Fadd13", &["harm-root-F", "harm-qual-maj", "harm-add-13"]),
+        ("Faug", &["harm-root-F", "harm-qual-aug"]),
+        ("Faug7", &["harm-root-F", "harm-qual-aug", "harm-ext-7"]),
+        ("Falt", &["harm-root-F", "harm-qual-dom", "harm-ext-7", "harm-alt-alt"]),
+        ("Domit3", &["harm-root-D", "harm-qual-maj", "harm-omit-3"]),
+        ("Domit5", &["harm-root-D", "harm-qual-maj", "harm-omit-5"]),
+        ("domit3", &["harm-root-D", "harm-qual-maj", "harm-omit-3"]),
+        ("Esus2", &["harm-root-E", "harm-qual-sus2"]),
+        ("Esus4", &["harm-root-E", "harm-qual-sus4"]),
+        ("E7sus4", &["harm-root-E", "harm-qual-sus4", "harm-ext-7"]),
+        ("Asus2", &["harm-root-A", "harm-qual-sus2"]),
+        ("Asus4", &["harm-root-A", "harm-qual-sus4"]),
+        ("Aaug", &["harm-root-A", "harm-qual-aug"]),
+        ("Aadd9", &["harm-root-A", "harm-qual-maj", "harm-add-9"]),
+        ("Aalt", &["harm-root-A", "harm-qual-dom", "harm-ext-7", "harm-alt-alt"]),
+        ("Ddim", &["harm-root-D", "harm-qual-dim"]),
+        ("Ddim7", &["harm-root-D", "harm-qual-dim", "harm-ext-7"]),
+        // Bb5 (Bb + 5) vs B(b5) (B + b5) and 7-5 / m7-5
+        ("Bb5", &["harm-root-B", "harm-acc-b", "harm-qual-pow"]),
+        ("B(b5)", &["harm-root-B", "harm-qual-maj", "harm-alt-b5"]),
+        ("B7(b5)", &["harm-root-B", "harm-qual-dom", "harm-ext-7", "harm-alt-b5"]),
+        ("B7-5", &["harm-root-B", "harm-qual-dom", "harm-ext-7", "harm-alt-b5"]),
+        ("Bm7-5", &["harm-root-B", "harm-qual-halfdim"]),
+        // English minor chords starting with `mi`/`min`
+        ("Cmin7", &["harm-root-C", "harm-qual-min", "harm-ext-7"]),
+        ("Emin7", &["harm-root-E", "harm-qual-min", "harm-ext-7"]),
+        ("EMi7", &["harm-root-E", "harm-qual-min", "harm-ext-7"]),
+    ];
+    for &(raw, expected) in english_collisions {
+        assert_v5_harm(raw, expected);
+    }
+
+    // Non-chord prose & dirty leaks must be rejected.
+    for leak in [
+        "Solo", "solo", "GSolo", "Andante", "Tacet", "Fine", "CSolM", "CRe7", "CMiM", "EFa7",
+        "DDo7", "C79", "CQuestão",
+    ] {
+        assert!(
+            canonicalize_harmony_to_v5(leak, 0.0).is_none(),
+            "non-chord prose/leak {leak:?} must be rejected"
+        );
+    }
+
+    // 2. Genuine Solfege & German chords
+    let genuine_solfege_german: &[(&str, &[&str])] = &[
+        // Solfege
+        ("Do", &["harm-root-C", "harm-qual-maj"]),
+        ("Do#m7", &["harm-root-C", "harm-acc-#", "harm-qual-min", "harm-ext-7"]),
+        ("Ré", &["harm-root-D", "harm-qual-maj"]),
+        ("Re7", &["harm-root-D", "harm-qual-dom", "harm-ext-7"]),
+        ("Mi", &["harm-root-E", "harm-qual-maj"]),
+        ("Mim7", &["harm-root-E", "harm-qual-min", "harm-ext-7"]),
+        ("Fa", &["harm-root-F", "harm-qual-maj"]),
+        ("Fa#m7b5", &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"]),
+        ("Sol", &["harm-root-G", "harm-qual-maj"]),
+        ("Sol7", &["harm-root-G", "harm-qual-dom", "harm-ext-7"]),
+        ("La", &["harm-root-A", "harm-qual-maj"]),
+        ("Lam7", &["harm-root-A", "harm-qual-min", "harm-ext-7"]),
+        ("Si", &["harm-root-B", "harm-qual-maj"]),
+        ("Sib7", &["harm-root-B", "harm-acc-b", "harm-qual-dom", "harm-ext-7"]),
+        // German
+        ("H", &["harm-root-B", "harm-qual-maj"]),
+        ("Hm7", &["harm-root-B", "harm-qual-min", "harm-ext-7"]),
+        ("H7", &["harm-root-B", "harm-qual-dom", "harm-ext-7"]),
+        ("Fis", &["harm-root-F", "harm-acc-#", "harm-qual-maj"]),
+        ("Fism7", &["harm-root-F", "harm-acc-#", "harm-qual-min", "harm-ext-7"]),
+        ("Cis7", &["harm-root-C", "harm-acc-#", "harm-qual-dom", "harm-ext-7"]),
+        ("Es", &["harm-root-E", "harm-acc-b", "harm-qual-maj"]),
+        ("Esmaj7", &["harm-root-E", "harm-acc-b", "harm-qual-maj", "harm-ext-7"]),
+        ("As7", &["harm-root-A", "harm-acc-b", "harm-qual-dom", "harm-ext-7"]),
+        ("Des", &["harm-root-D", "harm-acc-b", "harm-qual-maj"]),
+        ("Ges", &["harm-root-G", "harm-acc-b", "harm-qual-maj"]),
+    ];
+    for &(raw, expected) in genuine_solfege_german {
+        assert_v5_harm(raw, expected);
+    }
+
+    // 3. No Chord variants
+    for nc in ["No Chord", "no chord", "N.C.", "NC", "n.c.", "NoChord"] {
+        assert_v5_harm(nc, &["harm-nc"]);
+    }
+
+    // 4. Parameterized matrix across multiple roots for omit, Unicode symbols, and shorthands
+    let roots: &[(&str, &[&str])] = &[
+        ("C", &["harm-root-C"]),
+        ("F#", &["harm-root-F", "harm-acc-#"]),
+        ("F♯", &["harm-root-F", "harm-acc-#"]),
+        ("Bb", &["harm-root-B", "harm-acc-b"]),
+        ("B♭", &["harm-root-B", "harm-acc-b"]),
+        ("Eb", &["harm-root-E", "harm-acc-b"]),
+        ("G", &["harm-root-G"]),
+    ];
+    for &(root_txt, root_toks) in roots {
+        let mut cases: Vec<(String, Vec<&str>)> = Vec::new();
+        for (sfx, tail) in [
+            ("omit1", &["harm-qual-maj", "harm-omit-1"][..]),
+            ("omit3", &["harm-qual-maj", "harm-omit-3"]),
+            ("omit5", &["harm-qual-maj", "harm-omit-5"]),
+            ("Δ", &["harm-qual-maj", "harm-ext-7"]),
+            ("△", &["harm-qual-maj", "harm-ext-7"]),
+            ("▲", &["harm-qual-maj", "harm-ext-7"]),
+            ("▵", &["harm-qual-maj", "harm-ext-7"]),
+            ("ø", &["harm-qual-halfdim"]),
+            ("Ø", &["harm-qual-halfdim"]),
+            ("∅", &["harm-qual-halfdim"]),
+            ("⌀", &["harm-qual-halfdim"]),
+            ("°", &["harm-qual-dim"]),
+            ("º", &["harm-qual-dim"]),
+            ("o", &["harm-qual-dim"]),
+            ("O", &["harm-qual-dim"]),
+            ("−7", &["harm-qual-min", "harm-ext-7"]),
+            ("–7", &["harm-qual-min", "harm-ext-7"]),
+            ("—7", &["harm-qual-min", "harm-ext-7"]),
+            ("7M", &["harm-qual-maj", "harm-ext-7"]),
+            ("(maj7)", &["harm-qual-maj", "harm-ext-7"]),
+            ("m7(11)", &["harm-qual-min", "harm-ext-7", "harm-add-11"]),
+            ("+(maj7)", &["harm-qual-maj", "harm-ext-7", "harm-alt-#5"]),
+            ("7/9", &["harm-qual-dom", "harm-ext-9"]),
+            ("7/b9", &["harm-qual-dom", "harm-ext-7", "harm-alt-b9"]),
+            ("7/♭9", &["harm-qual-dom", "harm-ext-7", "harm-alt-b9"]),
+            ("m(♮7)", &["harm-qual-minmaj", "harm-ext-7"]),
+            ("(ped)", &["harm-qual-ped"]),
+        ] {
+            let mut exp = root_toks.to_vec();
+            exp.extend_from_slice(tail);
+            cases.push((format!("{root_txt}{sfx}"), exp));
+        }
+        for (raw, exp) in &cases {
+            assert_v5_harm(raw, exp);
+        }
+    }
+}
+
+#[test]
+fn v5_full_musicxml_to_bekern_matrix_with_volta2_fadd4() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Lead</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <harmony><root><root-step>F</root-step></root><kind text="Fadd2">major</kind></harmony>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>F</root-step></root><kind text="Fadd6">major</kind></harmony>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>F</root-step></root><kind text="Fadd9">major</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>F</root-step></root><kind text="Fadd11">major</kind><degree><degree-value>11</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="2">
+      <barline location="left"><ending number="1" type="start"/></barline>
+      <harmony><root><root-step>F</root-step></root><kind text="Fadd13">major</kind><degree><degree-value>13</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>F</root-step></root><kind text="Faug7">augmented-seventh</kind></harmony>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>F</root-step></root><kind text="Falt">dominant</kind></harmony>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>D</root-step></root><kind text="Domit3">major</kind></harmony>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <barline location="right"><ending number="1" type="stop"/><repeat direction="backward"/></barline>
+    </measure>
+    <measure number="3">
+      <barline location="left"><ending number="2" type="start"/></barline>
+      <harmony><root><root-step>F</root-step></root><kind text="Fadd4">major</kind><degree><degree-value>4</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>E</root-step></root><kind text="Esus2">suspended-second</kind></harmony>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>E</root-step></root><kind text="E7sus4">suspended-fourth</kind></harmony>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>A</root-step></root><kind text="Asus4">suspended-fourth</kind></harmony>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <barline location="right"><ending number="2" type="stop"/></barline>
+    </measure>
+    <measure number="4">
+      <harmony><root><root-step>A</root-step></root><kind text="aug">augmented</kind></harmony>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>D</root-step></root><kind text="dim7">diminished-seventh</kind></harmony>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bb5">power</kind></harmony>
+      <note><pitch><step>B</step><alter>-1</alter><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>G</root-step></root><kind text="7(b5)">dominant</kind><degree><degree-value>5</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="5">
+      <harmony><root><root-step>E</root-step></root><kind text="Emin7">minor-seventh</kind></harmony>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fa#m7b5">half-diminished</kind></harmony>
+      <note><pitch><step>F</step><alter>1</alter><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Esmaj7">major-seventh</kind></harmony>
+      <note><pitch><step>E</step><alter>-1</alter><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>G</root-step></root><kind text="Solo">major</kind></harmony>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="6">
+      <harmony><root><root-step>C</root-step></root><kind text="6" use-symbols="yes">suspended-fourth</kind></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>C</root-step></root><kind text="7M">major-seventh</kind></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>C</root-step></root><kind text="+(maj7)">major-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>C</root-step></root><kind text="7/b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="7">
+      <harmony><root><root-step>C</root-step></root><kind text="(ped)">pedal</kind></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>F</root-step></root><kind text="Fomit5">major</kind><degree><degree-value>5</degree-value><degree-alter>0</degree-alter><degree-type>subtract</degree-type></degree></harmony>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>C</root-step></root><kind text="7/9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><kind text="N.C.">none</kind></harmony>
+      <note><rest/><duration>4</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+    let ev1 = bekern_events(xml).expect("ev1");
+    let hd1 = staff_headers(xml).expect("hd1");
+    let (v5_1, _) = to_bekern_v5(&ev1, &hd1).expect("v5_1");
+    let v5_str = v5_1.join(" ");
+
+    // Volta-2 bar must preserve Fadd4 as F major add4 (never Fa + dd4 or dropped).
+    assert!(
+        v5_str.contains("volta-2 <harm-open> harm-root-F harm-qual-maj harm-add-4 <harm-close>"),
+        "volta-2 Fadd4 missing or mangled:\n{v5_str}"
+    );
+    for expected_span in [
+        "<harm-open> harm-root-F harm-qual-maj harm-add-2 <harm-close>",
+        "<harm-open> harm-root-F harm-qual-maj harm-ext-6 <harm-close>",
+        "<harm-open> harm-root-F harm-qual-maj harm-add-9 <harm-close>",
+        "<harm-open> harm-root-F harm-qual-maj harm-add-11 <harm-close>",
+        "<harm-open> harm-root-F harm-qual-maj harm-add-13 <harm-close>",
+        "<harm-open> harm-root-F harm-qual-aug harm-ext-7 <harm-close>",
+        "<harm-open> harm-root-F harm-qual-dom harm-ext-7 harm-alt-alt <harm-close>",
+        "<harm-open> harm-root-D harm-qual-maj harm-omit-3 <harm-close>",
+        "<harm-open> harm-root-E harm-qual-sus2 <harm-close>",
+        "<harm-open> harm-root-E harm-qual-sus4 harm-ext-7 <harm-close>",
+        "<harm-open> harm-root-A harm-qual-sus4 <harm-close>",
+        "<harm-open> harm-root-A harm-qual-aug <harm-close>",
+        "<harm-open> harm-root-D harm-qual-dim harm-ext-7 <harm-close>",
+        "<harm-open> harm-root-B harm-acc-b harm-qual-pow <harm-close>",
+        "<harm-open> harm-root-G harm-qual-dom harm-ext-7 harm-alt-b5 <harm-close>",
+        "<harm-open> harm-root-E harm-qual-min harm-ext-7 <harm-close>",
+        "<harm-open> harm-root-F harm-acc-# harm-qual-halfdim <harm-close>",
+        "<harm-open> harm-root-E harm-acc-b harm-qual-maj harm-ext-7 <harm-close>",
+        "<harm-open> harm-root-C harm-qual-sus4 harm-ext-6 <harm-close>",
+        "<harm-open> harm-root-C harm-qual-maj harm-ext-7 <harm-close>",
+        "<harm-open> harm-root-C harm-qual-maj harm-ext-7 harm-alt-#5 <harm-close>",
+        "<harm-open> harm-root-C harm-qual-dom harm-ext-7 harm-alt-b9 <harm-close>",
+        "<harm-open> harm-root-C harm-qual-ped <harm-close>",
+        "<harm-open> harm-root-F harm-qual-maj harm-omit-5 <harm-close>",
+        "<harm-open> harm-root-C harm-qual-dom harm-ext-9 <harm-close>",
+        "<harm-open> harm-nc <harm-close>",
+    ] {
+        assert!(
+            v5_str.contains(expected_span),
+            "missing expected harmony span {expected_span:?} in:\n{v5_str}"
+        );
+    }
+    assert!(
+        !v5_str.contains("harm-root-G harm-qual-dim"),
+        "`Solo` must never strip `Sol` into Gdim:\n{v5_str}"
+    );
+
+    let dec = decode_bekern_unmerged(&v5_str).expect("decode");
+    let (sc, mut l) = parse_score(&dec).expect("parse");
+    let xml2 = to_musicxml(&sc, &mut l);
+    assert!(!has_errors(&validate_musicxml(&xml2)), "XML errors:\n{xml2}");
+    let ev2 = bekern_events(&xml2).expect("ev2");
+    let hd2 = staff_headers(&xml2).expect("hd2");
+    let (v5_2, _) = to_bekern_v5(&ev2, &hd2).expect("v5_2");
+    assert_eq!(v5_1, v5_2, "volta-2 + full collision matrix roundtrip must be bit-identical");
+}
