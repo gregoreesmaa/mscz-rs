@@ -14475,6 +14475,55 @@ mod tests {
     }
 
     #[test]
+    fn decode_pickup_multisystem_emits_single_new_system_per_break() {
+        // Pickup (m=0, display "0") + 3 full bars (display "1".."3"), <sys>,
+        // 4 full bars (display "4".."7"), <sys>, 1 full bar (display "8").
+        let tok = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <pickup> voice-1 quarter C 4 bar \
+            voice-1 whole D 4 bar voice-1 whole E 4 bar voice-1 whole F 4 bar \
+            <sys> voice-1 whole G 4 bar voice-1 whole A 4 bar voice-1 whole B 4 bar voice-1 whole C 5 bar \
+            <sys> voice-1 whole D 5";
+        let decoded = super::decode_bekern_unmerged(tok).expect("decode pickup multi-system");
+        let ns_measures: Vec<u32> = decoded
+            .measure_attrs
+            .iter()
+            .filter(|a| a.new_system)
+            .map(|a| a.measure)
+            .collect();
+        // 1-based positional keys: m=4 -> 5, m=8 -> 9 (never consecutive!).
+        assert_eq!(ns_measures, vec![5, 9], "unexpected new_system keys: {:?}", decoded.measure_attrs);
+
+        let (sc, mut losses) = crate::parse_score(&decoded).expect("parse pickup multi-system");
+        let xml = crate::to_musicxml(&sc, &mut losses);
+        assert_eq!(
+            xml.matches("<print new-system=\"yes\"/>").count(),
+            2,
+            "expected exactly one <print new-system=\"yes\"/> per <sys>:\n{xml}"
+        );
+        assert!(xml.contains("<measure number=\"0\" implicit=\"yes\">"), "missing pickup:\n{xml}");
+        assert!(
+            xml.contains("<measure number=\"4\">\n      <print new-system=\"yes\"/>"),
+            "first break must land on display measure 4 (pos 4):\n{xml}"
+        );
+        assert!(
+            !xml.contains("<measure number=\"5\">\n      <print new-system=\"yes\"/>"),
+            "display measure 5 must NOT get duplicate new-system:\n{xml}"
+        );
+        assert!(
+            xml.contains("<measure number=\"8\">\n      <print new-system=\"yes\"/>"),
+            "second break must land on display measure 8 (pos 8):\n{xml}"
+        );
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml)));
+
+        let mscx = crate::to_mscx(&sc, &mut losses);
+        assert_eq!(
+            mscx.matches("<subtype>line</subtype>").count(),
+            2,
+            "expected exactly two line LayoutBreaks in MSCX:\n{mscx}"
+        );
+    }
+
+    #[test]
     fn decode_empty_token_produces_canonical_empty_score() {
         for sample in [
             "<empty>",
