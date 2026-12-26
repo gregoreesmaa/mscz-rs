@@ -5065,6 +5065,61 @@ mod tests {
     }
 
     #[test]
+    fn wasm_v2_preserves_all_bar_rest_multipart_and_harmony_pages_while_empty_nmhr_abstains() {
+        let meta = ScoreMetadata {
+            title: Some("Chord Chart".to_string()),
+            ..Default::default()
+        };
+        // Piano grand-staff all-bar-rest with <harm-open>, D.S., and <dir>
+        let piano_tacet = "<schema:full> <part> <part_name> Piano </text_span> \
+            <staff-def> clef-G-2 key+0 time-12-8 <staff-def> clef-F-4 key+0 time-12-8 \
+            voice-1 <harm-open> harm-root-C harm-qual-maj <harm-close> bar-rest <staff> voice-1 bar-rest bar \
+            D.S. voice-1 bar-rest <staff> voice-1 bar-rest bar-light-heavy <dir> @0 Coda </text_span>";
+        let (mscz, xml, meta_json) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2(piano_tacet, &meta, false)
+                .unwrap();
+        assert!(!has_errors(&validate_mscz(&mscz)));
+        assert!(!has_errors(&validate_musicxml(&xml)));
+        assert_eq!(xml.matches("<part id=").count(), 1);
+        assert!(xml.contains("<staves>2</staves>"));
+        assert_eq!(xml.matches("<measure ").count(), 2);
+        assert!(xml.contains("<harmony>"));
+        assert!(xml.contains("<words>Coda</words>"));
+        assert!(!meta_json.contains(r#""measure_index_map":[]"#), "{meta_json}");
+
+        // 2-part all-bar-rest page preserves both parts and all measures
+        let duo_tacet = "<schema:full> \
+            <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Oboe </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 bar-rest <staff> voice-1 bar-rest bar \
+            voice-1 bar-rest <staff> voice-1 bar-rest bar-light-heavy";
+        let (_mscz2, xml2, meta2) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2(duo_tacet, &meta, false).unwrap();
+        assert!(!has_errors(&validate_musicxml(&xml2)));
+        assert_eq!(xml2.matches("<part id=").count(), 2);
+        assert_eq!(xml2.matches("<measure ").count(), 4);
+        assert!(meta2.contains(r#""staff_to_xml_part":[0,1]"#), "{meta2}");
+
+        // Empty / NMHR inputs
+        assert!(compile_bekern_to_mscz_and_musicxml_with_metadata_v2("", &meta, false).is_err());
+        assert!(compile_bekern_to_mscz_and_musicxml_with_metadata_v2("   ", &meta, false).is_err());
+        assert!(
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2("<bos> <eos>", &meta, false)
+                .is_err()
+        );
+        let (_mscz_bos_l, xml_bos_l, meta_bos_l) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2("<bos> <eos>", &meta, true)
+                .unwrap();
+        assert!(!xml_bos_l.contains("<measure"));
+        assert!(meta_bos_l.contains(r#""staff_to_xml_part":[]"#), "{meta_bos_l}");
+        let (_mscz_e, xml_e, meta_e) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2("<schema:full> <empty>", &meta, false)
+                .unwrap();
+        assert!(!xml_e.contains("<measure"));
+        assert!(meta_e.contains(r#""staff_to_xml_part":[]"#), "{meta_e}");
+    }
+
+    #[test]
     fn parse_uncertainty_overlay_json_accepts_wrapped_and_empty_object() {
         let wrapped = r#"{"annotations":[{"part_index":0,"measure_list_index":1,"level":"AMBER","label":null}]}"#;
         let ov = parse_uncertainty_overlay_json(wrapped).unwrap();

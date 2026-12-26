@@ -2919,7 +2919,6 @@ fn promote_bar0_solo_rest_to_full_bar(
     cur_staff_has_non_barrest: &mut bool,
     tagged_notes: &mut Vec<(u32, usize, usize, NoteInput)>,
     measure_attrs: &mut [MeasureAttr],
-    bar_rest_count: &mut usize,
 ) {
     if measure != 0
         || cur_measure_has_non_rest_note
@@ -2955,7 +2954,6 @@ fn promote_bar0_solo_rest_to_full_bar(
             .get_or_insert_with(|| Box::new(FullNoteExt::default()));
         if !full.measure_rest {
             full.measure_rest = true;
-            *bar_rest_count += 1;
         }
         true
     });
@@ -4638,7 +4636,6 @@ fn decode_inner(
         .collect();
     let mut active_time: Option<TimeSig> = Some(time);
     let mut active_key: i32 = key_fifths;
-    let mut bar_rest_count: usize = 0;
     let stream_has_explicit_staff = toks[i..]
         .iter()
         .take_while(|&&t| !lenient || t != "<eos>")
@@ -4969,7 +4966,6 @@ fn decode_inner(
                     &mut cur_staff_has_non_barrest,
                     &mut tagged_notes,
                     &mut measure_attrs,
-                    &mut bar_rest_count,
                 );
                 let explicit_pickup = measure_attrs
                     .iter()
@@ -5150,7 +5146,7 @@ fn decode_inner(
             }
             if let Some(mr) = cur_measure_multirest.take() {
                 let mr = mr.min(crate::Score::MAX_MEASURES as u32);
-                if mr >= 2 && !cur_measure_has_any_event {
+                if mr >= 1 && !cur_measure_has_any_event {
                     // Disambiguated collapsed W3C `[<multirest>] multirest-N <closing_barline>`:
                     // expand `N` backing whole-measure rest bars across `0..n_staves`.
                     let n_st = leading_clefs.len().max(max_staff_idx + 1).max(1);
@@ -5184,7 +5180,6 @@ fn decode_inner(
                                 .full
                                 .get_or_insert_with(|| Box::new(crate::FullNoteExt::default()))
                                 .measure_rest = true;
-                            bar_rest_count += 1;
                         }
                         if off + 1 < mr {
                             bar_start += barlen;
@@ -5297,7 +5292,6 @@ fn decode_inner(
                 &mut cur_staff_has_non_barrest,
                 &mut tagged_notes,
                 &mut measure_attrs,
-                &mut bar_rest_count,
             );
             let explicit_pickup = measure_attrs
                 .iter()
@@ -5759,7 +5753,6 @@ fn decode_inner(
                     .measure_rest = true;
                 measure_bar_rest_indices.push(br_idx);
                 cur_measure_has_any_event = true;
-                bar_rest_count += 1;
                 voices[0] = barlen;
                 last_onset[0] = None;
                 last_root_chord[0] = None;
@@ -7100,7 +7093,6 @@ fn decode_inner(
                                         })),
                                     },
                                 ));
-                                bar_rest_count += 1;
                                 seg_staff_hidden.push((m, Some(st), 0));
                             }
                         }
@@ -8863,7 +8855,6 @@ fn decode_inner(
             }
             measure_bar_rest_indices.push(br_idx);
             cur_measure_has_any_event = true;
-            bar_rest_count += 1;
             voices[seg] = barlen;
             last_onset[seg] = None;
             last_root_chord[seg] = None;
@@ -9526,7 +9517,6 @@ fn decode_inner(
             &mut cur_staff_has_non_barrest,
             &mut tagged_notes,
             &mut measure_attrs,
-            &mut bar_rest_count,
         );
         let explicit_pickup = measure_attrs
             .iter()
@@ -9626,15 +9616,14 @@ fn decode_inner(
             }
         }
     }
-    let has_pitched = tagged_notes
-        .iter()
-        .any(|(_, _, _, n)| !n.rest && n.pitch.is_some());
     let has_multirest = measure_attrs
         .iter()
         .any(|a| a.full.as_deref().and_then(|f| f.multirest).is_some());
-    let clear_all_bar_rest = !lenient && bar_rest_count == tagged_notes.len();
-    if !has_pitched && !has_multirest && (tagged_notes.is_empty() || clear_all_bar_rest) {
-        tagged_notes.clear();
+    // Preserve all-bar-rest / bar-rest-hidden / multirest pages in both strict
+    // and lenient modes so tacet pages and chord/direction charts retain all
+    // parts, measures, and harmony/direction markings. Only zero-event streams
+    // (empty, <empty>, <bos> <eos>, header-only zero-measure inputs) abstain.
+    if tagged_notes.is_empty() && !has_multirest {
         measure_attrs.clear();
         seg_clefs.clear();
         seg_keys.clear();
@@ -12559,37 +12548,77 @@ mod tests {
     }
 
     #[test]
-    fn zero_note_all_bar_rest_page_abstains_to_empty_score() {
-        use super::super::{is_empty_score_input, to_empty_musicxml};
-        use super::decode_bekern_unmerged;
+    fn all_bar_rest_pages_preserve_measures_parts_and_markings_while_empty_nmhr_abstains() {
+        use super::super::{
+            has_errors, is_empty_score_input, parse_score, to_empty_musicxml, to_musicxml,
+            validate_musicxml,
+        };
+        use super::{decode_bekern_unmerged, decode_bekern_unmerged_lenient};
 
-        // Single-staff 8-bar all-bar-rest negative control (e.g. blank staff paper)
-        let single_blank = concat!(
-            "clef-G-2 key+0 time-4-4 ",
-            "voice-1 bar-rest bar voice-1 bar-rest bar voice-1 bar-rest bar voice-1 bar-rest bar ",
-            "voice-1 bar-rest bar voice-1 bar-rest bar voice-1 bar-rest bar voice-1 bar-rest bar"
+        // 1. Single-part all-bar-rest page with harmony and directions preserves measures & markings.
+        let single_tacet = concat!(
+            "<schema:full> clef-G-2 key+0 time-4-4 ",
+            "voice-1 <harm-open> harm-root-C harm-qual-maj <harm-close> bar-rest bar ",
+            "D.S. voice-1 bar-rest bar-light-heavy <dir> @0 Fine </text_span>"
         );
-        let dec1 = decode_bekern_unmerged(single_blank).unwrap();
+        let dec1 = decode_bekern_unmerged(single_tacet).unwrap();
         assert!(
-            is_empty_score_input(&dec1),
-            "all-bar-rest single-staff page must abstain to empty ScoreInput"
+            !is_empty_score_input(&dec1),
+            "all-bar-rest single-staff page with harmony/direction must not abstain"
         );
+        let (sc1, mut l1) = parse_score(&dec1).unwrap();
+        let xml1 = to_musicxml(&sc1, &mut l1);
+        assert!(!has_errors(&validate_musicxml(&xml1)));
+        assert_eq!(xml1.matches("<part id=").count(), 1);
+        assert_eq!(xml1.matches("<measure ").count(), 2);
+        assert_eq!(xml1.matches(r#"<rest measure="yes"/>"#).count(), 2);
+        assert!(xml1.contains("<harmony>"));
+        assert!(xml1.contains("<words>Fine</words>"));
 
-        // Multi-staff 6-bar all-bar-rest negative control
-        let multi_blank = concat!(
-            "clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 ",
-            "voice-1 bar-rest voice-2 bar-rest bar ",
-            "voice-1 bar-rest voice-2 bar-rest bar ",
-            "voice-1 bar-rest voice-2 bar-rest bar ",
-            "voice-1 bar-rest voice-2 bar-rest bar ",
-            "voice-1 bar-rest voice-2 bar-rest bar ",
-            "voice-1 bar-rest voice-2 bar-rest bar"
+        // 2. Multi-staff 6-bar all-bar-rest page preserves both staves & all 6 measures.
+        let multi_tacet = concat!(
+            "<schema:full> <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 ",
+            "<part> <part_name> Bassoon </text_span> <staff-def> clef-F-4 key+0 time-4-4 ",
+            "voice-1 bar-rest <staff> voice-1 bar-rest bar ",
+            "voice-1 bar-rest <staff> voice-1 bar-rest bar ",
+            "voice-1 bar-rest <staff> voice-1 bar-rest bar ",
+            "voice-1 bar-rest <staff> voice-1 bar-rest bar ",
+            "voice-1 bar-rest <staff> voice-1 bar-rest bar ",
+            "voice-1 bar-rest <staff> voice-1 bar-rest bar-light-heavy"
         );
-        let dec2 = decode_bekern_unmerged(multi_blank).unwrap();
+        let dec2 = decode_bekern_unmerged(multi_tacet).unwrap();
         assert!(
-            is_empty_score_input(&dec2),
-            "all-bar-rest multi-staff page must abstain to empty ScoreInput"
+            !is_empty_score_input(&dec2),
+            "all-bar-rest multi-part page must remain non-empty"
         );
+        let (sc2, mut l2) = parse_score(&dec2).unwrap();
+        let xml2 = to_musicxml(&sc2, &mut l2);
+        assert!(!has_errors(&validate_musicxml(&xml2)));
+        assert_eq!(xml2.matches("<part id=").count(), 2);
+        assert_eq!(xml2.matches("<measure ").count(), 12);
+
+        // 3. Genuine empty / NMHR / header-only zero-measure inputs still abstain cleanly.
+        for empty_toks in [
+            "",
+            "   ",
+            "<empty>",
+            "<schema:full> <empty>",
+            "clef-G-2 key+0 time-4-4",
+            "<schema:full> <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4",
+        ] {
+            let dec_empty = decode_bekern_unmerged(empty_toks).unwrap();
+            assert!(
+                is_empty_score_input(&dec_empty),
+                "empty/NMHR/header-only input {empty_toks:?} must abstain to empty ScoreInput"
+            );
+        }
+        for empty_lenient_toks in ["", "   ", "<bos> <eos>", "<bos> <pad> <eos>", "<empty>"] {
+            let (dec_empty, _) = decode_bekern_unmerged_lenient(empty_lenient_toks).unwrap();
+            assert!(
+                is_empty_score_input(&dec_empty),
+                "lenient empty/NMHR input {empty_lenient_toks:?} must abstain to empty ScoreInput"
+            );
+        }
 
         let empty_xml = to_empty_musicxml("Blank");
         assert!(empty_xml.contains("<score-partwise version=\"3.1\">"));

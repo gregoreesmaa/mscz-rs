@@ -568,18 +568,19 @@ fn mid_piece_incomplete_split_bar_and_light_heavy_split_preserve_durations() {
 }
 
 #[test]
-fn lenient_all_bar_rest_score_preserves_measures_and_measure_rests() {
+fn all_bar_rest_score_preserves_measures_and_measure_rests_in_strict_and_lenient() {
     let bekern =
         "<schema:full> <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
         <part> <part_name> Oboe </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
         bar-rest <staff> bar-rest bar \
         bar-rest <staff> bar-rest bar \
         bar-rest <staff> bar-rest bar-light-heavy";
-    // Lenient mode must preserve all 3 <measure>s with <rest measure="yes"/> instead of collapsing to 0 measures.
+    // Both lenient and strict modes must preserve all 3 <measure>s across 2 <part>s with <rest measure="yes"/>.
     let (dec_len, _) = decode_bekern_unmerged_lenient(bekern).expect("lenient decode all-bar-rest");
     assert!(!mscz::is_empty_score_input(&dec_len));
-    let (sc, mut losses) = parse_score(&dec_len).expect("parse all-bar-rest score");
+    let (sc, mut losses) = parse_score(&dec_len).expect("parse all-bar-rest score (lenient)");
     let xml = to_musicxml(&sc, &mut losses);
+    assert_eq!(xml.matches("<part id=").count(), 2);
     assert_eq!(
         xml.matches("<measure ").count(),
         6,
@@ -592,7 +593,81 @@ fn lenient_all_bar_rest_score_preserves_measures_and_measure_rests() {
     );
     assert!(!has_errors(&validate_musicxml(&xml)));
 
-    // Strict mode keeps abstaining to empty ScoreInput.
     let dec_strict = decode_bekern_unmerged(bekern).expect("strict decode all-bar-rest");
-    assert!(mscz::is_empty_score_input(&dec_strict));
+    assert!(!mscz::is_empty_score_input(&dec_strict));
+    let (sc_s, mut losses_s) = parse_score(&dec_strict).expect("parse all-bar-rest score (strict)");
+    let xml_s = to_musicxml(&sc_s, &mut losses_s);
+    assert_eq!(xml_s.matches("<part id=").count(), 2);
+    assert_eq!(xml_s.matches("<measure ").count(), 6);
+    assert_eq!(xml_s.matches(r#"<rest measure="yes"/>"#).count(), 6);
+    assert!(!has_errors(&validate_musicxml(&xml_s)));
+}
+
+#[test]
+fn impl9_all_bar_rest_and_multirest_pages_with_harmonies_and_dirs_preserve_parts_and_bars() {
+    // 1. Single-part chord/direction tacet page with <harm-open>, D.S., <dir>, and bar-rest
+    let single = "<schema:full> <part> <part_name> Guitar </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+        voice-1 <harm-open> harm-root-G harm-qual-dom <harm-close> bar-rest bar \
+        D.S. voice-1 bar-rest bar-light-heavy <dir> @0 Coda </text_span>";
+    let dec_single = decode_bekern_unmerged(single).expect("decode single bar-rest");
+    assert!(!mscz::is_empty_score_input(&dec_single));
+    let (sc_single, mut l_single) = parse_score(&dec_single).expect("parse single bar-rest");
+    let xml_single = to_musicxml(&sc_single, &mut l_single);
+    assert!(!has_errors(&validate_musicxml(&xml_single)));
+    assert_eq!(xml_single.matches("<part id=").count(), 1);
+    assert_eq!(xml_single.matches("<measure ").count(), 2);
+    assert_eq!(xml_single.matches(r#"<rest measure="yes"/>"#).count(), 2);
+    assert!(xml_single.contains("<harmony>"), "{xml_single}");
+    assert!(xml_single.contains("<words>Coda</words>"), "{xml_single}");
+
+    // 2. Single-part bar-rest-hidden and <multirest> multirest-1 / multirest-4 pages
+    for (tok_stream, expected_bars) in [
+        ("<schema:full> clef-G-2 key+0 time-4-4 voice-1 bar-rest-hidden bar voice-1 bar-rest-hidden bar", 2usize),
+        ("<schema:full> clef-G-2 key+0 time-4-4 <multirest> multirest-1 bar", 1usize),
+        ("<schema:full> clef-G-2 key+0 time-4-4 <multirest> multirest-4 bar", 4usize),
+    ] {
+        let dec = decode_bekern_unmerged(tok_stream).expect("decode hidden/multirest");
+        assert!(!mscz::is_empty_score_input(&dec), "must be non-empty: {tok_stream}");
+        let (sc, mut losses) = parse_score(&dec).expect("parse hidden/multirest");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(!has_errors(&validate_musicxml(&xml)));
+        assert_eq!(xml.matches("<measure ").count(), expected_bars, "{tok_stream}\n{xml}");
+    }
+
+    // 3. 4-part (SATB / quartet) all-bar-rest page with <harm-open> and <dir>
+    let four_part = "<schema:full> \
+        <part> <part_name> Violin I </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+        <part> <part_name> Violin II </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+        <part> <part_name> Viola </text_span> <staff-def> clef-C-3 key+0 time-4-4 \
+        <part> <part_name> Cello </text_span> <staff-def> clef-F-4 key+0 time-4-4 \
+        voice-1 <harm-open> harm-root-C harm-qual-maj <harm-close> bar-rest <staff> voice-1 bar-rest <staff> voice-1 bar-rest <staff> voice-1 bar-rest bar \
+        voice-1 bar-rest <staff> voice-1 bar-rest <staff> voice-1 bar-rest <staff> voice-1 bar-rest bar-light-heavy <dir> @0 Tacet </text_span>";
+    let dec4 = decode_bekern_unmerged(four_part).expect("decode 4-part all-bar-rest");
+    assert!(!mscz::is_empty_score_input(&dec4));
+    let (sc4, mut l4) = parse_score(&dec4).expect("parse 4-part all-bar-rest");
+    let xml4 = to_musicxml(&sc4, &mut l4);
+    assert!(!has_errors(&validate_musicxml(&xml4)));
+    assert_eq!(xml4.matches("<part id=").count(), 4);
+    assert_eq!(xml4.matches("<measure ").count(), 8);
+    assert_eq!(xml4.matches(r#"<rest measure="yes"/>"#).count(), 8);
+    assert!(xml4.contains("<harmony>"), "{xml4}");
+    assert!(xml4.contains("<words>Tacet</words>"), "{xml4}");
+
+    // 4. Genuine empty / NMHR inputs still abstain cleanly to empty score
+    for empty_stream in ["", "   ", "\n\t ", "<empty>", "<schema:full> <empty>"] {
+        let dec_e = decode_bekern_unmerged(empty_stream).expect("decode empty NMHR");
+        assert!(
+            mscz::is_empty_score_input(&dec_e),
+            "empty/NMHR stream {empty_stream:?} must still be empty"
+        );
+        let xml_e = mscz::to_empty_musicxml("Empty");
+        assert!(!xml_e.contains("<measure"));
+    }
+    for empty_lenient in ["", "   ", "<bos> <eos>", "<bos> <pad> <eos>", "<empty>"] {
+        let (dec_e, _) = decode_bekern_unmerged_lenient(empty_lenient).expect("decode empty lenient");
+        assert!(
+            mscz::is_empty_score_input(&dec_e),
+            "lenient empty/NMHR stream {empty_lenient:?} must still be empty"
+        );
+    }
 }

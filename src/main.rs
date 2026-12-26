@@ -1150,18 +1150,14 @@ mod cli_tests {
     }
 
     #[test]
-    fn bekern2musicxml_zero_note_bar_rest_page_writes_empty_zero_measure_musicxml() {
+    fn bekern2musicxml_zero_measure_header_only_writes_empty_musicxml_while_bar_rest_preserves_bars() {
         let dir = scratch_dir("abstain-empty");
-        let input = dir.join("blank-bekern.txt");
-        fs::write(
-            &input,
-            "clef-G-2 key+0 time-4-4 voice-1 bar-rest bar voice-1 bar-rest bar voice-1 bar-rest bar voice-1 bar-rest bar",
-        )
-        .expect("write blank fixture");
-        let out = dir.join("out");
+        let empty_in = dir.join("blank-header.txt");
+        fs::write(&empty_in, "clef-G-2 key+0 time-4-4").expect("write blank header fixture");
+        let empty_out = dir.join("out_empty");
         cmd_bekern2musicxml(&Bekern2MusicxmlArgs {
-            input,
-            out: out.clone(),
+            input: empty_in,
+            out: empty_out.clone(),
             stem: Some("blank".to_string()),
             lattice_in: None,
             lenient: false,
@@ -1170,11 +1166,34 @@ mod cli_tests {
             concert_pitch_hint: None,
             infer_instruments: false,
         })
-        .expect("bekern2musicxml abstains cleanly on zero-note all-bar-rest page");
-        let xml = fs::read_to_string(out.join("blank.musicxml")).expect("read musicxml");
-        assert!(xml.contains("<score-partwise version=\"3.1\">"));
-        assert!(!xml.contains("<measure"));
-        assert!(!xml.contains("<note"));
+        .expect("bekern2musicxml abstains cleanly on header-only zero-measure page");
+        let empty_xml = fs::read_to_string(empty_out.join("blank.musicxml")).expect("read empty musicxml");
+        assert!(empty_xml.contains("<score-partwise version=\"3.1\">"));
+        assert!(!empty_xml.contains("<measure"));
+        assert!(!empty_xml.contains("<note"));
+
+        let tacet_in = dir.join("tacet-bekern.txt");
+        fs::write(
+            &tacet_in,
+            "clef-G-2 key+0 time-4-4 voice-1 bar-rest bar voice-1 bar-rest bar voice-1 bar-rest bar voice-1 bar-rest bar",
+        )
+        .expect("write tacet fixture");
+        let tacet_out = dir.join("out_tacet");
+        cmd_bekern2musicxml(&Bekern2MusicxmlArgs {
+            input: tacet_in,
+            out: tacet_out.clone(),
+            stem: Some("tacet".to_string()),
+            lattice_in: None,
+            lenient: false,
+            preserve_errata: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
+        })
+        .expect("bekern2musicxml preserves all-bar-rest tacet measures");
+        let tacet_xml = fs::read_to_string(tacet_out.join("tacet.musicxml")).expect("read tacet musicxml");
+        assert_eq!(tacet_xml.matches("<measure ").count(), 4);
+        assert_eq!(tacet_xml.matches(r#"<rest measure="yes"/>"#).count(), 4);
     }
 
     #[test]
