@@ -7686,7 +7686,159 @@ fn write_mscx_extra_event(out: &mut String, kind: &str, val: &str) {
     }
 }
 
+/// Opt-in visual uncertainty level for annotated `.mscx` export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UncertaintyLevel {
+    Amber,
+    Red,
+}
+
+impl UncertaintyLevel {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "amber" => Some(Self::Amber),
+            "red" => Some(Self::Red),
+            _ => None,
+        }
+    }
+
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Amber => (217, 119, 6), // #D97706
+            Self::Red => (234, 88, 12),   // #EA580C
+        }
+    }
+}
+
+/// One opt-in measure uncertainty annotation targeting `(part_index, measure_list_index)`.
+///
+/// For [`to_mscx_annotated`], `part_index` is the 0-based `score.parts` staff index.
+/// For `wasm::compile_musicxml_to_mscz_annotated`, `part_index` is the 0-based
+/// MusicXML `<part>` ordinal (`flatPartIndex`), expanded to every matching staff.
+/// `measure_list_index` is the 0-based [`Score::measure_windows`] slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasureUncertaintyAnnotation {
+    pub part_index: usize,
+    pub measure_list_index: usize,
+    pub level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_hints: Vec<String>,
+}
+
+/// Opt-in uncertainty overlay applied solely by [`to_mscx_annotated`] (never by
+/// default [`to_mscx`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncertaintyOverlay {
+    #[serde(default)]
+    pub annotations: Vec<MeasureUncertaintyAnnotation>,
+}
+
+struct ResolvedMeasureUncertainty {
+    level: UncertaintyLevel,
+    text: String,
+}
+
+fn format_uncertainty_label(ann: &MeasureUncertaintyAnnotation) -> String {
+    if let Some(lbl) = ann.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if lbl.starts_with('?') {
+            lbl.to_string()
+        } else {
+            format!("? {lbl}")
+        }
+    } else if !ann.note_hints.is_empty() {
+        let joined: Vec<&str> = ann
+            .note_hints
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .collect();
+        if joined.is_empty() {
+            "? Kahtlus".to_string()
+        } else {
+            format!("? {}", joined.join(" / "))
+        }
+    } else {
+        "? Kahtlus".to_string()
+    }
+}
+
+fn resolve_overlay_map(
+    overlay: Option<&UncertaintyOverlay>,
+) -> BTreeMap<(usize, usize), ResolvedMeasureUncertainty> {
+    let mut map: BTreeMap<(usize, usize), ResolvedMeasureUncertainty> = BTreeMap::new();
+    let Some(ov) = overlay else {
+        return map;
+    };
+    for ann in &ov.annotations {
+        let Some(level) = UncertaintyLevel::parse(&ann.level) else {
+            continue;
+        };
+        let text = format_uncertainty_label(ann);
+        let key = (ann.part_index, ann.measure_list_index);
+        match map.get_mut(&key) {
+            Some(existing) => {
+                if level > existing.level {
+                    existing.level = level;
+                    if text != "? Kahtlus" || existing.text == "? Kahtlus" {
+                        existing.text = text;
+                    }
+                } else if existing.text == "? Kahtlus" && text != "? Kahtlus" {
+                    existing.text = text;
+                }
+            }
+            None => {
+                map.insert(key, ResolvedMeasureUncertainty { level, text });
+            }
+        }
+    }
+    map
+}
+
+fn write_mscx_color_xml(out: &mut String, indent: &str, level: UncertaintyLevel) {
+    let (r, g, b) = level.rgb();
+    let _ = writeln!(out, "{indent}<color r=\"{r}\" g=\"{g}\" b=\"{b}\" a=\"255\"/>");
+}
+
+fn validate_mscx_color_tag(tag_src: &str) -> Result<(), String> {
+    for attr in ["r", "g", "b", "a"] {
+        let Some(val) = musicxml_import::attr_value(tag_src, attr) else {
+            return Err(format!("<color> missing required attribute {attr:?}"));
+        };
+        if val.parse::<u8>().is_err() {
+            return Err(format!(
+                "<color> attribute {attr:?} has invalid u8 value {val:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
+    to_mscx_inner(score, losses, None)
+}
+
+/// Render a MuseScore 4 `.mscx` (`version="4.20"`) with an opt-in uncertainty overlay.
+///
+/// Passing `None` (or an empty overlay) produces output byte-identical to [`to_mscx`].
+pub fn to_mscx_annotated(
+    score: &Score,
+    losses: &mut LossTable,
+    overlay: Option<&UncertaintyOverlay>,
+) -> String {
+    to_mscx_inner(score, losses, overlay)
+}
+
+fn to_mscx_inner(
+    score: &Score,
+    losses: &mut LossTable,
+    overlay: Option<&UncertaintyOverlay>,
+) -> String {
+    let overlay_map = resolve_overlay_map(overlay);
     let note_count: usize = score
         .parts
         .iter()
@@ -8523,6 +8675,10 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                 }
             }
 
+            let measure_unc = overlay_map
+                .get(&(i, m))
+                .map(|ann| (ann.level, ann.text.as_str()));
+
             // MuseScore 4 enforces a hard maximum of 4 voices per Staff;
             // emitting a 5th <voice> overflows its internal track array.
             for (vi, (voice_id, items)) in voices.iter().take(4).enumerate() {
@@ -8672,6 +8828,13 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             out.push_str("              </next>\n");
                             out.push_str("            </Spanner>\n");
                         }
+                    }
+                    // Opt-in uncertainty annotation via dedicated channel on voice 0 only
+                    // (never through `m_extra_events`, preserving vi==0 gating on dynamics/tempo/reh/dir).
+                    if let Some((_, unc_text)) = measure_unc {
+                        out.push_str("          <StaffText>\n            <text>");
+                        write_escaped_xml(&mut out, unc_text);
+                        out.push_str("</text>\n            </StaffText>\n");
                     }
                 }
 
@@ -9009,6 +9172,9 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             }
                             for (rdt, rdots) in mscx_decompose_rests(rem) {
                                 out.push_str("          <Rest>\n");
+                                if let Some((unc_lvl, _)) = measure_unc {
+                                    write_mscx_color_xml(&mut out, "            ", unc_lvl);
+                                }
                                 if rdots > 0 {
                                     let _ = writeln!(out, "            <dots>{rdots}</dots>");
                                 }
@@ -9040,6 +9206,9 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
 
                     if item.is_rest {
                         out.push_str("          <Rest>\n");
+                        if let Some((unc_lvl, _)) = measure_unc {
+                            write_mscx_color_xml(&mut out, "            ", unc_lvl);
+                        }
                         if is_measure_rest {
                             out.push_str("            <durationType>measure</durationType>\n");
                             if is_irregular_measure {
@@ -9263,6 +9432,18 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                             out.push_str("                  </next>\n");
                             out.push_str("                </Spanner>\n");
                         }
+                        let note_is_hidden = s
+                            .note
+                            .full
+                            .as_deref()
+                            .and_then(|f| f.notehead.as_deref())
+                            .and_then(mscx_notehead_group)
+                            == Some("__none__");
+                        if !note_is_hidden {
+                            if let Some((unc_lvl, _)) = measure_unc {
+                                write_mscx_color_xml(&mut out, "              ", unc_lvl);
+                            }
+                        }
                         let tpc_written = tpc(s.note.step, s.note.alter);
                         write_mscx_note_accidental_xml(
                             &mut out,
@@ -9355,6 +9536,9 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     if rem.is_positive() {
                         if vi == 0 && emitted_frac.is_zero() {
                             out.push_str("          <Rest>\n");
+                            if let Some((unc_lvl, _)) = measure_unc {
+                                write_mscx_color_xml(&mut out, "            ", unc_lvl);
+                            }
                             out.push_str("            <durationType>measure</durationType>\n");
                             if is_irregular_measure {
                                 let _ = writeln!(
@@ -9639,6 +9823,9 @@ fn check_mscx_structure(xml: &str) -> Result<(usize, usize), String> {
                 part_count += 1;
             } else if stack.last().map(String::as_str) == Some("Score") && name == "Staff" {
                 top_staff_count += 1;
+            }
+            if name == "color" {
+                validate_mscx_color_tag(name_src)?;
             }
             if !self_closing {
                 stack.push(name.to_string());
@@ -13221,5 +13408,157 @@ mod tests {
             (am_onset - 1.5).abs() < 1e-3,
             "expected Am at onset 1.5 beats after round-trip, got {am_onset}"
         );
+    }
+
+    #[test]
+    fn to_mscx_default_clean_and_opt_in_uncertainty_overlay() {
+        let mut hidden_note = NoteInput::note("D5", 0.0, 1.0);
+        hidden_note.voice = 2;
+        hidden_note.full = Some(Box::new(FullNoteExt {
+            notehead: Some("none".to_string()),
+            ..Default::default()
+        }));
+
+        let input = ScoreInput {
+            title: Some("Uncertainty Overlay Test".to_string()),
+            divisions: 480,
+            time: Some(TimeSig { beats: 4, beat_type: 4 }),
+            parts: vec![PartInput {
+                name: "Violin".to_string(),
+                notes: vec![
+                    // Measure 0: voice 1 has F#4 + quarter rest + half rest; voice 2 has hidden note (leaves hidden spacer rests)
+                    NoteInput::note("F#4", 0.0, 1.0),
+                    NoteInput::rest(1.0, 1.0),
+                    NoteInput::rest(2.0, 2.0),
+                    hidden_note,
+                    // Measure 1: empty-style whole measure rest in voice 1 + note in voice 2
+                    NoteInput::note("G4", 4.0, 2.0).with_voice(2),
+                    // Measure 2: unannotated clean measure
+                    NoteInput::note("C5", 8.0, 4.0),
+                ],
+                measure_attrs: vec![MeasureAttr {
+                    measure: 1,
+                    dynamic: Some("mf".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (score, _) = parse_score(&input).expect("parse score");
+
+        // 1. Default `to_mscx` MUST remain 100% unannotated.
+        let mut clean_losses = LossTable::default();
+        let clean_mscx = to_mscx(&score, &mut clean_losses);
+        assert!(!clean_mscx.contains("<color "));
+        assert!(!clean_mscx.contains("<StaffText>"));
+        assert_eq!(clean_mscx.matches("<subtype>mf</subtype>").count(), 1);
+
+        // Passing empty overlay is byte-identical to `to_mscx`.
+        let mut empty_ov_losses = LossTable::default();
+        let empty_ov_mscx =
+            to_mscx_annotated(&score, &mut empty_ov_losses, Some(&UncertaintyOverlay::default()));
+        assert_eq!(clean_mscx, empty_ov_mscx);
+
+        // 2. Opt-in overlay: amber on measure 0, red on measure 1.
+        let overlay = UncertaintyOverlay {
+            annotations: vec![
+                MeasureUncertaintyAnnotation {
+                    part_index: 0,
+                    measure_list_index: 0,
+                    level: "amber".to_string(),
+                    label: None,
+                    note_hints: vec!["F#4".to_string(), "G4".to_string()],
+                },
+                MeasureUncertaintyAnnotation {
+                    part_index: 0,
+                    measure_list_index: 1,
+                    level: "red".to_string(),
+                    label: Some("? Kahtlus".to_string()),
+                    note_hints: vec![],
+                },
+            ],
+        };
+        let mut ann_losses = LossTable::default();
+        let ann_mscx = to_mscx_annotated(&score, &mut ann_losses, Some(&overlay));
+        assert!(ann_mscx.contains("<color r=\"217\" g=\"119\" b=\"6\" a=\"255\"/>"));
+        assert!(ann_mscx.contains("<color r=\"234\" g=\"88\" b=\"12\" a=\"255\"/>"));
+        // Dynamic must NOT be duplicated across voice 2!
+        assert_eq!(ann_mscx.matches("<subtype>mf</subtype>").count(), 1);
+        // StaffText emitted strictly once per annotated measure (voice 0 only).
+        assert_eq!(ann_mscx.matches("<StaffText>").count(), 2);
+        assert!(ann_mscx.contains("<text>? F#4 / G4</text>"));
+        assert!(ann_mscx.contains("<text>? Kahtlus</text>"));
+
+        // Verify <color> appears BEFORE <Accidental>/<pitch> on visible <Note>.
+        let fsharp_note_pos = ann_mscx.find("<Note>\n              <color r=\"217\" g=\"119\" b=\"6\" a=\"255\"/>\n              <Accidental>").expect("color before Accidental");
+        let pitch_pos = ann_mscx[fsharp_note_pos..].find("<pitch>").expect("pitch after color");
+        assert!(pitch_pos > 0);
+
+        // Verify NO <color> inside any hidden <visible>0</visible> <Rest> or hidden <Note>.
+        for seg in ann_mscx.split("<Rest>").skip(1) {
+            let body = seg.split("</Rest>").next().unwrap();
+            if body.contains("<visible>0</visible>") {
+                assert!(!body.contains("<color "), "hidden spacer rest must not have <color>: {body}");
+            }
+        }
+        for seg in ann_mscx.split("<Note>").skip(1) {
+            let body = seg.split("</Note>").next().unwrap();
+            if body.contains("<visible>0</visible>") {
+                assert!(!body.contains("<color "), "hidden note must not have <color>: {body}");
+            }
+        }
+
+        // Verify every <StaffText> is a direct child of <voice> and appears only on vi == 0.
+        let mut stack: Vec<String> = Vec::new();
+        let mut cur_measure_voice_idx: usize = 0;
+        let mut i = 0usize;
+        let bytes = ann_mscx.as_bytes();
+        while i < bytes.len() {
+            let Some(rel) = ann_mscx[i..].find('<') else { break; };
+            i += rel;
+            let Some(gt_rel) = ann_mscx[i..].find('>') else { break; };
+            let inner = ann_mscx[i + 1..i + gt_rel].trim();
+            i += gt_rel + 1;
+            if inner.starts_with('?') || inner.starts_with('!') {
+                continue;
+            }
+            if let Some(rest) = inner.strip_prefix('/') {
+                let name = rest.split_whitespace().next().unwrap_or("");
+                stack.pop();
+                if name == "voice" {
+                    cur_measure_voice_idx += 1;
+                }
+            } else {
+                let self_closing = inner.ends_with('/');
+                let name = inner.trim_end_matches('/').split(|c: char| c.is_whitespace()).next().unwrap_or("");
+                if name == "Measure" {
+                    cur_measure_voice_idx = 0;
+                }
+                if name == "StaffText" {
+                    assert_eq!(stack.last().map(String::as_str), Some("voice"), "<StaffText> must be child of <voice>, stack={stack:?}");
+                    assert_eq!(cur_measure_voice_idx, 0, "<StaffText> must only appear in voice 0");
+                }
+                if !self_closing {
+                    stack.push(name.to_string());
+                }
+            }
+        }
+
+        // Verify valid annotated .mscz passes validator with 0 errors.
+        let mscz_bytes = pack_mscz(&score, &ann_mscx).expect("pack annotated mscz");
+        let issues = validate_mscz(&mscz_bytes);
+        assert!(
+            !has_errors(&issues),
+            "annotated mscz should have 0 errors: {issues:?}"
+        );
+
+        // Verify malformed <color> attributes fail check_mscx_structure.
+        let bad_range = ann_mscx.replace("r=\"217\"", "r=\"999\"");
+        assert!(check_mscx_structure(&bad_range).is_err(), "out-of-range r must fail");
+        let bad_missing = ann_mscx.replace(" a=\"255\"", "");
+        assert!(check_mscx_structure(&bad_missing).is_err(), "missing a must fail");
+        let bad_neg = ann_mscx.replace("g=\"119\"", "g=\"-1\"");
+        assert!(check_mscx_structure(&bad_neg).is_err(), "negative g must fail");
     }
 }

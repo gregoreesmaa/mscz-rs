@@ -27,7 +27,21 @@ pub struct PageScore {
 
 /// Whole-score import: all pages concatenated in document order.
 pub fn score_input_from_musicxml(xml: &str) -> Result<ScoreInput, String> {
-    let mut pages = score_inputs_by_page(xml)?;
+    score_input_from_musicxml_with_part_measure_counts(xml).map(|(input, _)| input)
+}
+
+/// Whole-score import that also returns each MusicXML `<part>`'s logical measure
+/// count (including expanded unbacked `<multiple-rest>` slots) for safe fallback
+/// measure-boundary verification.
+pub fn score_input_from_musicxml_with_part_measure_counts(
+    xml: &str,
+) -> Result<(ScoreInput, Vec<usize>), String> {
+    let doc = parse_document(xml)?;
+    if doc.parts.iter().all(|p| p.notes.is_empty()) {
+        return Err("no notes found".to_string());
+    }
+    let counts: Vec<usize> = doc.parts.iter().map(|p| p.logical_measure_count).collect();
+    let mut pages = score_inputs_from_doc(doc);
     if pages.is_empty() {
         return Err("no notes found".to_string());
     }
@@ -38,7 +52,7 @@ pub fn score_input_from_musicxml(xml: &str) -> Result<ScoreInput, String> {
             dst.notes.extend(src.notes.iter().cloned());
         }
     }
-    Ok(head)
+    Ok((head, counts))
 }
 
 /// Per-page import split at `<print new-page="yes">` markers.
@@ -47,6 +61,10 @@ pub fn score_inputs_by_page(xml: &str) -> Result<Vec<PageScore>, String> {
     if doc.parts.iter().all(|p| p.notes.is_empty()) {
         return Err("no notes found".to_string());
     }
+    Ok(score_inputs_from_doc(doc))
+}
+
+fn score_inputs_from_doc(doc: Doc) -> Vec<PageScore> {
     // Collect page numbers in order of first appearance.
     let mut order: Vec<u32> = Vec::new();
     for part in &doc.parts {
@@ -57,7 +75,7 @@ pub fn score_inputs_by_page(xml: &str) -> Result<Vec<PageScore>, String> {
         }
     }
     order.sort();
-    Ok(order
+    order
         .into_iter()
         .map(|page| {
             let parts = doc
@@ -117,7 +135,7 @@ pub fn score_inputs_by_page(xml: &str) -> Result<Vec<PageScore>, String> {
                 },
             }
         })
-        .collect())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +157,7 @@ struct DocPart {
     midi_program: Option<u8>,
     transpose: Option<(i32, i32)>,
     transpose_octave: Option<i32>,
+    logical_measure_count: usize,
 }
 
 struct Doc {
@@ -397,6 +416,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
             midi_program,
             transpose: None,
             transpose_octave: None,
+            logical_measure_count: 0,
         };
         let mut page: u32 = 1;
         let mut cursor_beats: f64 = 0.0; // part-level absolute beats (divisions-independent)
@@ -686,6 +706,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                 }
             }
         }
+        dp.logical_measure_count = (logical_m - 1) as usize;
         doc.parts.push(dp);
     }
     doc.measure_attrs = measure_attrs_map.into_values().collect();
