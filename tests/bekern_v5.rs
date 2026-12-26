@@ -877,3 +877,189 @@ fn v5_r5_m_before_mods_1deg_tempo_to_mscx_midbar_chords_and_empty_voices_perc_ha
         "voices.is_empty() percussion measure must suppress <harmony>:\n{perc_xml}"
     );
 }
+
+#[test]
+fn v5_exhaustive_harmony_canonicalizer_and_musicxml_roundtrip() {
+    let cases: &[(&str, &[&str])] = &[
+        // 1. omit3 / omit5 / omit1 (must not hit `o` = Dim)
+        ("Comit3", &["harm-root-C", "harm-qual-maj", "harm-omit-3"]),
+        ("Comit5", &["harm-root-C", "harm-qual-maj", "harm-omit-5"]),
+        ("Comit1", &["harm-root-C", "harm-qual-maj", "harm-omit-1"]),
+        ("C(omit3)", &["harm-root-C", "harm-qual-maj", "harm-omit-3"]),
+        ("Cm7omit5", &["harm-root-C", "harm-qual-min", "harm-ext-7", "harm-omit-5"]),
+        ("C7(omit5)", &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-omit-5"]),
+        // 2. Unicode normalization: ▲, ∅, −
+        ("C▲", &["harm-root-C", "harm-qual-maj", "harm-ext-7"]),
+        ("C▲9", &["harm-root-C", "harm-qual-maj", "harm-ext-9"]),
+        ("Cm▲", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("C−▲", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("C+(▲)", &["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#5"]),
+        ("D∅", &["harm-root-D", "harm-qual-halfdim"]),
+        ("D∅7", &["harm-root-D", "harm-qual-halfdim"]),
+        ("F#−7b5", &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"]),
+        ("C−7", &["harm-root-C", "harm-qual-min", "harm-ext-7"]),
+        // 3. Major / MinMaj shorthands
+        ("C7M", &["harm-root-C", "harm-qual-maj", "harm-ext-7"]),
+        ("C(maj7)", &["harm-root-C", "harm-qual-maj", "harm-ext-7"]),
+        ("C(maj)", &["harm-root-C", "harm-qual-maj"]),
+        ("C+(maj7)", &["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#5"]),
+        ("C+(M7)", &["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#5"]),
+        ("CmΔ", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("C-Δ", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("CminΔ7", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("CminM7", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("Cmin(M7)", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("CMin(M7)", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("Cmi(maj7)", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("Cm+7", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("Cm(♮7)", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        ("Cm7M", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        // 4. Parenthesized tensions, slash-separated alterations, pedal variants
+        ("Cm7(11)", &["harm-root-C", "harm-qual-min", "harm-ext-7", "harm-add-11"]),
+        ("C7(9)", &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-add-9"]),
+        ("C7(13)", &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-add-13"]),
+        ("C(9)", &["harm-root-C", "harm-qual-maj", "harm-add-9"]),
+        ("C(6/9)", &["harm-root-C", "harm-qual-maj", "harm-ext-69"]),
+        ("C7/9", &["harm-root-C", "harm-qual-dom", "harm-ext-9"]),
+        ("Cm7/9", &["harm-root-C", "harm-qual-min", "harm-ext-9"]),
+        ("Cmaj7/9", &["harm-root-C", "harm-qual-maj", "harm-ext-9"]),
+        ("C7/b9", &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-b9"]),
+        (
+            "C7(b9/#11)",
+            &[
+                "harm-root-C",
+                "harm-qual-dom",
+                "harm-ext-7",
+                "harm-alt-b9",
+                "harm-alt-#11",
+            ],
+        ),
+        ("C(ped)", &["harm-root-C", "harm-qual-ped"]),
+        ("C ped.", &["harm-root-C", "harm-qual-ped"]),
+        ("C pedal", &["harm-root-C", "harm-qual-ped"]),
+        ("CO", &["harm-root-C", "harm-qual-dim"]),
+        ("CO7", &["harm-root-C", "harm-qual-dim", "harm-ext-7"]),
+        // 5. Unambiguous German roots & basses (and Asus4/Esus4 non-collision)
+        ("H", &["harm-root-B", "harm-qual-maj"]),
+        ("Hm7", &["harm-root-B", "harm-qual-min", "harm-ext-7"]),
+        ("Cis7", &["harm-root-C", "harm-acc-#", "harm-qual-dom", "harm-ext-7"]),
+        ("Disdim", &["harm-root-D", "harm-acc-#", "harm-qual-dim"]),
+        ("Fism7", &["harm-root-F", "harm-acc-#", "harm-qual-min", "harm-ext-7"]),
+        ("Gis7", &["harm-root-G", "harm-acc-#", "harm-qual-dom", "harm-ext-7"]),
+        ("Ais", &["harm-root-A", "harm-acc-#", "harm-qual-maj"]),
+        ("Es7", &["harm-root-E", "harm-acc-b", "harm-qual-dom", "harm-ext-7"]),
+        ("Asmaj7", &["harm-root-A", "harm-acc-b", "harm-qual-maj", "harm-ext-7"]),
+        ("Des/F", &["harm-root-D", "harm-acc-b", "harm-qual-maj", "harm-slash", "harm-root-F"]),
+        ("Ges7", &["harm-root-G", "harm-acc-b", "harm-qual-dom", "harm-ext-7"]),
+        ("C/H", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-B"]),
+        ("C/Fis", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-F", "harm-acc-#"]),
+        ("C/Es", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-E", "harm-acc-b"]),
+        ("Asus4", &["harm-root-A", "harm-qual-sus4"]),
+        ("Esus4", &["harm-root-E", "harm-qual-sus4"]),
+        // 6. Solfège roots & basses (without breaking CMi7 or dirty leaks)
+        ("Do7", &["harm-root-C", "harm-qual-dom", "harm-ext-7"]),
+        ("Utm7", &["harm-root-C", "harm-qual-min", "harm-ext-7"]),
+        ("Ré7", &["harm-root-D", "harm-qual-dom", "harm-ext-7"]),
+        ("Rém7", &["harm-root-D", "harm-qual-min", "harm-ext-7"]),
+        ("Rem7", &["harm-root-D", "harm-qual-min", "harm-ext-7"]),
+        ("Mi7", &["harm-root-E", "harm-qual-dom", "harm-ext-7"]),
+        ("Mim7", &["harm-root-E", "harm-qual-min", "harm-ext-7"]),
+        ("Fa#m7", &["harm-root-F", "harm-acc-#", "harm-qual-min", "harm-ext-7"]),
+        ("SolM", &["harm-root-G", "harm-qual-maj"]),
+        ("Lam7", &["harm-root-A", "harm-qual-min", "harm-ext-7"]),
+        ("Sibmaj7", &["harm-root-B", "harm-acc-b", "harm-qual-maj", "harm-ext-7"]),
+        ("Sim7", &["harm-root-B", "harm-qual-min", "harm-ext-7"]),
+        ("C/Sol", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-G"]),
+        ("C/Ré", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-D"]),
+        ("C/Mi", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-E"]),
+        ("CMi7", &["harm-root-C", "harm-qual-min", "harm-ext-7"]),
+    ];
+
+    for &(raw, expected) in cases {
+        let parsed = canonicalize_harmony_to_v5(raw, 0.0)
+            .unwrap_or_else(|| panic!("failed to canonicalize chord {raw:?}"));
+        let toks = harm_v5_canonical_tokens(&parsed, false);
+        let tok_refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+        assert_eq!(tok_refs.as_slice(), expected, "chord {raw:?}");
+        parse_harm_v5_tokens(&tok_refs, false)
+            .unwrap_or_else(|e| panic!("FSA rejected {raw:?} ({toks:?}): {e}"));
+    }
+
+    // Dirty leaks & prose must still be rejected.
+    for leak in ["CSolM", "CRe7", "CMiM", "Solo", "solo", "C79", "CQuestão"] {
+        assert!(
+            canonicalize_harmony_to_v5(leak, 0.0).is_none(),
+            "dirty leak {leak:?} must be rejected"
+        );
+    }
+
+    // End-to-end MusicXML -> bekern_v5 -> decode -> MusicXML -> bekern_v5 roundtrip
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Lead</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <harmony><root><root-step text="">C</root-step></root><kind text="No Chord">none</kind></harmony>
+      <note><rest/><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>B</root-step></root><kind text="Hm7">minor-seventh</kind></harmony>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="B">major</kind></harmony>
+      <note><pitch><step>B</step><alter>-1</alter><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fism7">minor-seventh</kind></harmony>
+      <note><pitch><step>F</step><alter>1</alter><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="2">
+      <harmony><root><root-step>G</root-step></root><kind text="SolM">major</kind></harmony>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">minor-seventh</kind></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>D</root-step></root><kind text="7" use-symbols="yes">half-diminished</kind></harmony>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>G</root-step></root><kind text="7-9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="3">
+      <harmony><root><root-step>C</root-step></root><kind text="7+">augmented-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>A</root-step></root><kind text="omit3">major</kind><degree><degree-value>3</degree-value><degree-alter>0</degree-alter><degree-type>subtract</degree-type></degree></harmony>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>E</root-step></root><kind text="O">diminished</kind></harmony>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+      <harmony><root><root-step>C</root-step></root><kind text="m7(11)">minor-seventh</kind><degree><degree-value>11</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+    let ev1 = bekern_events(xml).expect("ev1");
+    let hd1 = staff_headers(xml).expect("hd1");
+    let (v5_1, _) = to_bekern_v5(&ev1, &hd1).expect("v5_1");
+    let v5_str = v5_1.join(" ");
+    assert!(v5_str.contains("<harm-open> harm-nc <harm-close>"), "No Chord dropped:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-B harm-qual-min harm-ext-7 <harm-close>"), "Hm7:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-B harm-acc-b harm-qual-maj <harm-close>"), "German B:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-F harm-acc-# harm-qual-min harm-ext-7 <harm-close>"), "Fism7:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-G harm-qual-maj <harm-close>"), "SolM:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-C harm-qual-min harm-ext-7 <harm-close>"), "use-symbols minor-seventh:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-D harm-qual-halfdim <harm-close>"), "use-symbols half-dim:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-G harm-qual-dom harm-ext-7 harm-alt-b9 <harm-close>"), "7-9:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-C harm-qual-aug harm-ext-7 <harm-close>"), "7+:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-A harm-qual-maj harm-omit-3 <harm-close>"), "omit3:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-E harm-qual-dim <harm-close>"), "O dim:\n{v5_str}");
+    assert!(v5_str.contains("<harm-open> harm-root-C harm-qual-min harm-ext-7 harm-add-11 <harm-close>"), "m7(11):\n{v5_str}");
+
+    let dec = decode_bekern_unmerged(&v5_str).expect("decode");
+    let (sc, mut l) = parse_score(&dec).expect("parse");
+    let xml2 = to_musicxml(&sc, &mut l);
+    assert!(!has_errors(&validate_musicxml(&xml2)), "XML errors:\n{xml2}");
+    let ev2 = bekern_events(&xml2).expect("ev2");
+    let hd2 = staff_headers(&xml2).expect("hd2");
+    let (v5_2, _) = to_bekern_v5(&ev2, &hd2).expect("v5_2");
+    assert_eq!(v5_1, v5_2, "exhaustive harmony roundtrip must be bit-identical");
+}

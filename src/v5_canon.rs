@@ -744,16 +744,20 @@ pub fn normalize_harmony_unicode(s: &str) -> String {
         .replace("ø7", "m7b5")
         .replace("Ø7", "m7b5")
         .replace("⌀7", "m7b5")
-        .replace(['ø', 'Ø', '⌀'], "m7b5")
+        .replace("∅7", "m7b5")
+        .replace(['ø', 'Ø', '⌀', '∅'], "m7b5")
         .replace(['°', 'º', '˚'], "dim")
-        .replace(['−', '–', '—'], "-");
-    if !pre.contains(['^', 'Δ', '∆', '△', '▵']) {
+        .replace(['−', '–', '—'], "-")
+        .replace("Ré", "Re")
+        .replace("RÉ", "RE")
+        .replace("ré", "re");
+    if !pre.contains(['^', 'Δ', '∆', '△', '▵', '▲']) {
         return pre;
     }
     let mut norm = String::with_capacity(pre.len() + 8);
     let mut it = pre.char_indices().peekable();
     while let Some((_, ch)) = it.next() {
-        if matches!(ch, '^' | 'Δ' | '∆' | '△' | '▵') {
+        if matches!(ch, '^' | 'Δ' | '∆' | '△' | '▵' | '▲') {
             let next_is_digit = it.peek().is_some_and(|&(_, nc)| nc.is_ascii_digit());
             if next_is_digit {
                 norm.push_str("maj");
@@ -801,15 +805,8 @@ fn strip_outer_decorative_delims(s: &str) -> &str {
     cur
 }
 
-fn parse_v5_pitch_class(s: &str) -> Option<(char, i32, bool)> {
-    let mut chars = s.trim().chars();
-    let first = chars.next()?;
-    let step = first.to_ascii_uppercase();
-    if !matches!(step, 'A'..='G') {
-        return None;
-    }
-    let rem = chars.as_str();
-    let (alter, explicit_nat, tail) = if let Some(r) = rem.strip_prefix("##") {
+fn parse_v5_accidental(rem: &str, allow_bare_n_before_qual: bool) -> (i32, bool, &str) {
+    if let Some(r) = rem.strip_prefix("##") {
         (2, false, r)
     } else if let Some(r) = rem.strip_prefix("bb") {
         (-2, false, r)
@@ -819,11 +816,123 @@ fn parse_v5_pitch_class(s: &str) -> Option<(char, i32, bool)> {
         (-1, false, r)
     } else if let Some(r) = rem.strip_prefix("nat") {
         (0, true, r)
-    } else if let Some(r) = rem.strip_prefix('n') {
+    } else if let Some(r) = rem.strip_prefix('n').filter(|r| {
+        r.is_empty()
+            || (allow_bare_n_before_qual
+                && (r.starts_with('/')
+                    || r.starts_with('(')
+                    || r.starts_with(['m', 'M', 'd', 'a', 's', 'p', '-', '+'])
+                    || r.as_bytes().first().is_some_and(|b| b.is_ascii_digit())))
+    }) {
         (0, true, r)
     } else {
         (0, false, rem)
-    };
+    }
+}
+
+fn parse_v5_pitch_prefix(s: &str, allow_bare_n_before_qual: bool) -> Option<(char, i32, bool, &str)> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Solfege at root/bass start (`Do`/`Ut`/`Re`/`Mi`/`Fa`/`Sol`/`La`/`Si`).
+    for &(pfx, step) in &[
+        ("sol", 'G'),
+        ("do", 'C'),
+        ("ut", 'C'),
+        ("re", 'D'),
+        ("mi", 'E'),
+        ("fa", 'F'),
+        ("la", 'A'),
+        ("si", 'B'),
+    ] {
+        if trimmed
+            .get(..pfx.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(pfx))
+        {
+            // Never treat English "min..." as Solfege Mi + n...
+            if pfx == "mi"
+                && trimmed
+                    .get(..3)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("min"))
+            {
+                continue;
+            }
+            let rem = &trimmed[pfx.len()..];
+            let (alter, explicit_nat, tail) = parse_v5_accidental(rem, allow_bare_n_before_qual);
+            return Some((step, alter, explicit_nat, tail));
+        }
+    }
+
+    // 2. Unambiguous German roots (`Cis`..`His`, `Ces`..`Ges`, `Es`/`As`, `H`).
+    for &(pfx, step, alter) in &[
+        ("cisis", 'C', 2),
+        ("disis", 'D', 2),
+        ("eisis", 'E', 2),
+        ("fisis", 'F', 2),
+        ("gisis", 'G', 2),
+        ("aisis", 'A', 2),
+        ("hisis", 'B', 2),
+        ("ceses", 'C', -2),
+        ("deses", 'D', -2),
+        ("eses", 'E', -2),
+        ("feses", 'F', -2),
+        ("geses", 'G', -2),
+        ("asas", 'A', -2),
+        ("ases", 'A', -2),
+        ("heses", 'B', -2),
+        ("beses", 'B', -2),
+        ("cis", 'C', 1),
+        ("dis", 'D', 1),
+        ("eis", 'E', 1),
+        ("fis", 'F', 1),
+        ("gis", 'G', 1),
+        ("ais", 'A', 1),
+        ("his", 'B', 1),
+        ("ces", 'C', -1),
+        ("des", 'D', -1),
+        ("fes", 'F', -1),
+        ("ges", 'G', -1),
+        ("hes", 'B', -1),
+        ("bes", 'B', -1),
+        ("es", 'E', -1),
+        ("as", 'A', -1),
+    ] {
+        if trimmed
+            .get(..pfx.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(pfx))
+        {
+            let rem = &trimmed[pfx.len()..];
+            if matches!(pfx, "es" | "as")
+                && rem.get(..2).is_some_and(|u| u.eq_ignore_ascii_case("us"))
+            {
+                continue;
+            }
+            return Some((step, alter, false, rem));
+        }
+    }
+    if let Some(rem) = trimmed.strip_prefix(['H', 'h']) {
+        if !rem.get(..3).is_some_and(|u| u.eq_ignore_ascii_case("alf")) {
+            let (alter, explicit_nat, tail) = parse_v5_accidental(rem, allow_bare_n_before_qual);
+            return Some(('B', alter, explicit_nat, tail));
+        }
+    }
+
+    // 3. Standard [A-G] root/bass.
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    let step = first.to_ascii_uppercase();
+    if !matches!(step, 'A'..='G') {
+        return None;
+    }
+    let (alter, explicit_nat, tail) =
+        parse_v5_accidental(chars.as_str(), allow_bare_n_before_qual);
+    Some((step, alter, explicit_nat, tail))
+}
+
+fn parse_v5_pitch_class(s: &str) -> Option<(char, i32, bool)> {
+    let (step, alter, explicit_nat, tail) = parse_v5_pitch_prefix(s, false)?;
     tail.is_empty().then_some((step, alter, explicit_nat))
 }
 
@@ -849,6 +958,7 @@ fn is_dirty_harmony_leak(s: &str) -> bool {
             | "moderato"
             | "fin"
             | "fine"
+            | "solo"
             | "tacet"
             | "crit."
             | "ctacet"
@@ -919,33 +1029,10 @@ pub fn canonicalize_harmony_to_v5(raw: &str, offset_beats: f64) -> Option<Parsed
         return None;
     }
 
-    let mut chars = norm.chars();
-    let first = chars.next()?;
-    let root_step = first.to_ascii_uppercase();
-    if !matches!(root_step, 'A'..='G') {
+    let Some((root_step, root_alter, root_explicit_nat, rest)) =
+        parse_v5_pitch_prefix(&norm, true)
+    else {
         return None;
-    }
-    let after_step = chars.as_str();
-    let (root_alter, root_explicit_nat, rest) = if let Some(r) = after_step.strip_prefix("##") {
-        (2, false, r)
-    } else if let Some(r) = after_step.strip_prefix("bb") {
-        (-2, false, r)
-    } else if let Some(r) = after_step.strip_prefix('#') {
-        (1, false, r)
-    } else if let Some(r) = after_step.strip_prefix('b') {
-        (-1, false, r)
-    } else if let Some(r) = after_step.strip_prefix("nat") {
-        (0, true, r)
-    } else if let Some(r) = after_step.strip_prefix('n').filter(|r| {
-        r.is_empty()
-            || r.starts_with('/')
-            || r.starts_with('(')
-            || r.starts_with(['m', 'M', 'd', 'a', 's', 'p', '-', '+'])
-            || r.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
-    }) {
-        (0, true, r)
-    } else {
-        (0, false, after_step)
     };
 
     let (mid_raw, bass) = if let Some(slash_idx) = rest.rfind('/') {
@@ -964,8 +1051,24 @@ pub fn canonicalize_harmony_to_v5(raw: &str, offset_beats: f64) -> Option<Parsed
 
     let mut mods = initial_mods;
     let mut s = rem;
+    let mut paren_depth: i32 = 0;
     while !s.is_empty() {
-        s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '(' | ')'));
+        let mut saw_delim = false;
+        while let Some(c) = s.chars().next() {
+            if c.is_ascii_whitespace() || matches!(c, ',' | '(' | ')' | '/') {
+                if matches!(c, ',' | '(' | '/') {
+                    saw_delim = true;
+                }
+                if c == '(' {
+                    paren_depth += 1;
+                } else if c == ')' {
+                    paren_depth = (paren_depth - 1).max(0);
+                }
+                s = &s[c.len_utf8()..];
+            } else {
+                break;
+            }
+        }
         if s.is_empty() {
             break;
         }
@@ -1107,6 +1210,36 @@ pub fn canonicalize_harmony_to_v5(raw: &str, offset_beats: f64) -> Option<Parsed
         } else if s.starts_with('+') && ext == Some(HarmExt::Ext7) && qual == HarmQuality::Dom {
             qual = HarmQuality::Aug;
             s = &s[1..];
+        } else if (saw_delim || paren_depth > 0) && lower_s.starts_with("13")
+            && !lower_s.as_bytes().get(2).is_some_and(|b| b.is_ascii_digit())
+        {
+            mods.push(HarmMod::Add13);
+            s = &s[2..];
+        } else if (saw_delim || paren_depth > 0) && lower_s.starts_with("11")
+            && !lower_s.as_bytes().get(2).is_some_and(|b| b.is_ascii_digit())
+        {
+            mods.push(HarmMod::Add11);
+            s = &s[2..];
+        } else if (saw_delim || paren_depth > 0) && lower_s.starts_with('9')
+            && !lower_s.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+        {
+            mods.push(HarmMod::Add9);
+            s = &s[1..];
+        } else if (saw_delim || paren_depth > 0) && lower_s.starts_with('6')
+            && !lower_s.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+        {
+            mods.push(HarmMod::Add6);
+            s = &s[1..];
+        } else if (saw_delim || paren_depth > 0) && lower_s.starts_with('4')
+            && !lower_s.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+        {
+            mods.push(HarmMod::Add4);
+            s = &s[1..];
+        } else if (saw_delim || paren_depth > 0) && lower_s.starts_with('2')
+            && !lower_s.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+        {
+            mods.push(HarmMod::Add2);
+            s = &s[1..];
         } else {
             return None;
         }
@@ -1176,6 +1309,61 @@ fn parse_harm_prefix(mid: &str) -> Option<(HarmQuality, Option<HarmExt>, &str, V
     if mid.is_empty() {
         return Some((HarmQuality::Maj, None, "", Vec::new()));
     }
+    // Augmented Major 7th (`+(maj7)`, `+(M7)`, `aug(maj7)`, etc.) -> Maj + Ext7 + #5.
+    for pfx in [
+        "+(maj9)",
+        "aug(maj9)",
+        "+maj9",
+        "augmaj9",
+    ] {
+        if mid
+            .get(..pfx.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(pfx))
+        {
+            return Some((
+                HarmQuality::Maj,
+                Some(HarmExt::Ext9),
+                &mid[pfx.len()..],
+                vec![HarmMod::AltSharp5],
+            ));
+        }
+    }
+    for pfx in [
+        "+(maj7)",
+        "aug(maj7)",
+        "+maj7",
+        "augmaj7",
+        "+(maj)",
+        "aug(maj)",
+    ] {
+        if mid
+            .get(..pfx.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(pfx))
+        {
+            return Some((
+                HarmQuality::Maj,
+                Some(HarmExt::Ext7),
+                &mid[pfx.len()..],
+                vec![HarmMod::AltSharp5],
+            ));
+        }
+    }
+    for (pfx, ext) in [
+        ("+(M9)", HarmExt::Ext9),
+        ("aug(M9)", HarmExt::Ext9),
+        ("+M9", HarmExt::Ext9),
+        ("augM9", HarmExt::Ext9),
+        ("+(M7)", HarmExt::Ext7),
+        ("aug(M7)", HarmExt::Ext7),
+        ("+M7", HarmExt::Ext7),
+        ("augM7", HarmExt::Ext7),
+        ("+(M)", HarmExt::Ext7),
+        ("aug(M)", HarmExt::Ext7),
+    ] {
+        if let Some(rem) = mid.strip_prefix(pfx) {
+            return Some((HarmQuality::Maj, Some(ext), rem, vec![HarmMod::AltSharp5]));
+        }
+    }
     // Order matters: longest / most specific prefixes first, preserving case for `M` vs `m`.
     let table: &[(&str, HarmQuality, Option<HarmExt>, bool)] = &[
         // Minor-major
@@ -1198,33 +1386,69 @@ fn parse_harm_prefix(mid: &str) -> Option<(HarmQuality, Option<HarmExt>, &str, V
         ("min(maj13)", HarmQuality::MinMaj, Some(HarmExt::Ext13), false),
         ("mmaj13", HarmQuality::MinMaj, Some(HarmExt::Ext13), false),
         ("m(M13)", HarmQuality::MinMaj, Some(HarmExt::Ext13), true),
+        ("min(M13)", HarmQuality::MinMaj, Some(HarmExt::Ext13), true),
+        ("minM13", HarmQuality::MinMaj, Some(HarmExt::Ext13), true),
         ("-(M13)", HarmQuality::MinMaj, Some(HarmExt::Ext13), true),
         ("m/maj13", HarmQuality::MinMaj, Some(HarmExt::Ext13), false),
         ("m(maj11)", HarmQuality::MinMaj, Some(HarmExt::Ext11), false),
         ("min(maj11)", HarmQuality::MinMaj, Some(HarmExt::Ext11), false),
         ("mmaj11", HarmQuality::MinMaj, Some(HarmExt::Ext11), false),
         ("m(M11)", HarmQuality::MinMaj, Some(HarmExt::Ext11), true),
+        ("min(M11)", HarmQuality::MinMaj, Some(HarmExt::Ext11), true),
+        ("minM11", HarmQuality::MinMaj, Some(HarmExt::Ext11), true),
         ("-(M11)", HarmQuality::MinMaj, Some(HarmExt::Ext11), true),
         ("m/maj11", HarmQuality::MinMaj, Some(HarmExt::Ext11), false),
+        ("m(maj7)/9", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
+        ("mmaj7/9", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
         ("m(maj9)", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
         ("min(maj9)", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
+        ("mi(maj9)", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
         ("mmaj9", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
+        ("mimaj9", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
         ("-(maj9)", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
         ("-maj9", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
         ("m(M9)", HarmQuality::MinMaj, Some(HarmExt::Ext9), true),
+        ("min(M9)", HarmQuality::MinMaj, Some(HarmExt::Ext9), true),
+        ("minM9", HarmQuality::MinMaj, Some(HarmExt::Ext9), true),
         ("-(M9)", HarmQuality::MinMaj, Some(HarmExt::Ext9), true),
         ("m/maj9", HarmQuality::MinMaj, Some(HarmExt::Ext9), false),
         ("m(maj7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
         ("min(maj7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("mi(maj7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
         ("minmaj7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
         ("mmaj7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("mimaj7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
         ("m(M7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("min(M7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("Min(M7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("mi(M7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("Mi(M7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
         ("mM7", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("minM7", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("MinM7", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("miM7", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("MiM7", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
         ("-(maj7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
         ("-maj7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
         ("-(M7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
         ("-M7", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
         ("m/maj7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("m7M", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("min7M", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("-7M", HarmQuality::MinMaj, Some(HarmExt::Ext7), true),
+        ("m(+7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("m+7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("min+7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("-+7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("m(nat7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("min(nat7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("-(nat7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("m(n7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("min(n7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("-(n7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("mn7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("m(#7)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("m#7", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
         ("m(maj6)", HarmQuality::MinMaj, Some(HarmExt::Ext6), false),
         ("min(maj6)", HarmQuality::MinMaj, Some(HarmExt::Ext6), false),
         ("mmaj6", HarmQuality::MinMaj, Some(HarmExt::Ext6), false),
@@ -1236,6 +1460,11 @@ fn parse_harm_prefix(mid: &str) -> Option<(HarmQuality, Option<HarmExt>, &str, V
         ("-M6", HarmQuality::MinMaj, Some(HarmExt::Ext6), true),
         ("m/maj6", HarmQuality::MinMaj, Some(HarmExt::Ext6), false),
         ("m(maj)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("min(maj)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("mi(maj)", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("minmaj", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("mmaj", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
+        ("-maj", HarmQuality::MinMaj, Some(HarmExt::Ext7), false),
         // Half-diminished
         ("halfdim", HarmQuality::HalfDim, None, false),
         ("m7(b5)", HarmQuality::HalfDim, None, false),
@@ -1278,6 +1507,8 @@ fn parse_harm_prefix(mid: &str) -> Option<(HarmQuality, Option<HarmExt>, &str, V
         ("sus2", HarmQuality::Sus2, None, false),
         ("sus", HarmQuality::Sus4, None, false),
         // Major extensions
+        ("maj7/9", HarmQuality::Maj, Some(HarmExt::Ext9), false),
+        ("M7/9", HarmQuality::Maj, Some(HarmExt::Ext9), true),
         ("maj13", HarmQuality::Maj, Some(HarmExt::Ext13), false),
         ("M13", HarmQuality::Maj, Some(HarmExt::Ext13), true),
         ("ma13", HarmQuality::Maj, Some(HarmExt::Ext13), false),
@@ -1289,14 +1520,30 @@ fn parse_harm_prefix(mid: &str) -> Option<(HarmQuality, Option<HarmExt>, &str, V
         ("ma9", HarmQuality::Maj, Some(HarmExt::Ext9), false),
         ("maj7", HarmQuality::Maj, Some(HarmExt::Ext7), false),
         ("M7", HarmQuality::Maj, Some(HarmExt::Ext7), true),
+        ("7M", HarmQuality::Maj, Some(HarmExt::Ext7), true),
         ("ma7", HarmQuality::Maj, Some(HarmExt::Ext7), false),
         ("maj6", HarmQuality::Maj, Some(HarmExt::Ext6), false),
         ("M6", HarmQuality::Maj, Some(HarmExt::Ext6), true),
+        ("(maj13)", HarmQuality::Maj, Some(HarmExt::Ext13), false),
+        ("(maj11)", HarmQuality::Maj, Some(HarmExt::Ext11), false),
+        ("(maj9)", HarmQuality::Maj, Some(HarmExt::Ext9), false),
+        ("(maj7)", HarmQuality::Maj, Some(HarmExt::Ext7), false),
+        ("(maj6)", HarmQuality::Maj, Some(HarmExt::Ext6), false),
+        ("(M13)", HarmQuality::Maj, Some(HarmExt::Ext13), true),
+        ("(M11)", HarmQuality::Maj, Some(HarmExt::Ext11), true),
+        ("(M9)", HarmQuality::Maj, Some(HarmExt::Ext9), true),
+        ("(M7)", HarmQuality::Maj, Some(HarmExt::Ext7), true),
+        ("(M6)", HarmQuality::Maj, Some(HarmExt::Ext6), true),
         ("(maj)", HarmQuality::Maj, None, false),
+        ("(M)", HarmQuality::Maj, None, true),
         ("maj", HarmQuality::Maj, None, false),
         ("ma", HarmQuality::Maj, None, false),
         ("M", HarmQuality::Maj, None, true),
         // Minor extensions
+        ("min7/9", HarmQuality::Min, Some(HarmExt::Ext9), false),
+        ("mi7/9", HarmQuality::Min, Some(HarmExt::Ext9), false),
+        ("m7/9", HarmQuality::Min, Some(HarmExt::Ext9), true),
+        ("-7/9", HarmQuality::Min, Some(HarmExt::Ext9), false),
         ("min13", HarmQuality::Min, Some(HarmExt::Ext13), false),
         ("mi13", HarmQuality::Min, Some(HarmExt::Ext13), false),
         ("m13", HarmQuality::Min, Some(HarmExt::Ext13), true),
@@ -1357,11 +1604,19 @@ fn parse_harm_prefix(mid: &str) -> Option<(HarmQuality, Option<HarmExt>, &str, V
         ("+", HarmQuality::Aug, None, false),
         // Dominant
         ("dom7", HarmQuality::Dom, Some(HarmExt::Ext7), false),
+        ("7/9", HarmQuality::Dom, Some(HarmExt::Ext9), false),
         ("13", HarmQuality::Dom, Some(HarmExt::Ext13), false),
         ("11", HarmQuality::Dom, Some(HarmExt::Ext11), false),
         ("9", HarmQuality::Dom, Some(HarmExt::Ext9), false),
         ("7", HarmQuality::Dom, Some(HarmExt::Ext7), false),
         // Other qualities
+        ("(pedal.)", HarmQuality::Ped, None, false),
+        ("(pedal)", HarmQuality::Ped, None, false),
+        ("(ped.)", HarmQuality::Ped, None, false),
+        ("(ped)", HarmQuality::Ped, None, false),
+        ("pedal.", HarmQuality::Ped, None, false),
+        ("pedal", HarmQuality::Ped, None, false),
+        ("ped.", HarmQuality::Ped, None, false),
         ("ped", HarmQuality::Ped, None, false),
         ("6", HarmQuality::Maj, Some(HarmExt::Ext6), false),
         ("5", HarmQuality::Pow, None, false),
@@ -1378,8 +1633,12 @@ fn parse_harm_prefix(mid: &str) -> Option<(HarmQuality, Option<HarmExt>, &str, V
             None
         };
         if let Some(rem) = matched {
-            // Do not match `m` on `ma...`, `ma` on `madd...`, `7+` on `7+5/7+9/7+11`,
+            // Check `omit` before `o` (`Dim`), and do not match `m` on `ma...`,
+            // `ma` on `madd...`, `7+` on `7+5/7+9/7+11`, `7/9` on `7/99`,
             // or `-` on `-5` (b5) / `-9` (b9) / `-13` (b13) unless exact minor.
+            if pat == "o" && mid.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("omit")) {
+                continue;
+            }
             if pat == "-" && rem.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
                 continue;
             }
@@ -1390,7 +1649,9 @@ fn parse_harm_prefix(mid: &str) -> Option<(HarmQuality, Option<HarmExt>, &str, V
             {
                 continue;
             }
-            if pat == "7+" && rem.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+            if (pat == "7+" || pat.ends_with("/9"))
+                && rem.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+            {
                 continue;
             }
             if (pat == "m" || pat == "M")

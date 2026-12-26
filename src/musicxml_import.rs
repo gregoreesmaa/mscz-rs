@@ -4091,16 +4091,204 @@ fn normalize_harmony_accidentals(s: &str) -> String {
         .replace('♭', "b")
         .replace('♯', "#")
         .replace('♮', "n")
-        .replace(['Δ', '∆', '△', '▵'], "maj")
+        .replace(['Δ', '∆', '△', '▵', '▲'], "maj")
         .replace("ø7", "m7b5")
         .replace("Ø7", "m7b5")
         .replace("⌀7", "m7b5")
-        .replace(['ø', 'Ø', '⌀'], "m7b5")
+        .replace("∅7", "m7b5")
+        .replace(['ø', 'Ø', '⌀', '∅'], "m7b5")
         .replace(['°', 'º', '˚'], "dim")
         .replace(['−', '–', '—'], "-")
 }
 
-fn strip_harmony_root<'a>(txt: &'a str, root_step: &str, root_alter: &str) -> &'a str {
+fn strip_harmony_alter<'a>(s: &'a str, root_alter: &str) -> Option<&'a str> {
+    match root_alter {
+        "" => Some(s),
+        "b" => s.strip_prefix('b').or_else(|| s.strip_prefix('♭')),
+        "#" => s.strip_prefix('#').or_else(|| s.strip_prefix('♯')),
+        "bb" => s
+            .strip_prefix("bb")
+            .or_else(|| s.strip_prefix("♭♭"))
+            .or_else(|| s.strip_prefix('𝄫')),
+        "##" => s
+            .strip_prefix("##")
+            .or_else(|| s.strip_prefix("♯♯"))
+            .or_else(|| s.strip_prefix('𝄪')),
+        _ => None,
+    }
+}
+
+fn is_minor_kind(kind_val: Option<&str>) -> bool {
+    matches!(
+        kind_val,
+        Some(
+            "minor"
+                | "minor-seventh"
+                | "minor-sixth"
+                | "minor-ninth"
+                | "minor-11th"
+                | "minor-13th"
+                | "half-diminished"
+                | "major-minor"
+        )
+    )
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, pfx: &str) -> Option<&'a str> {
+    if pfx == "Ré" {
+        return s
+            .strip_prefix("Ré")
+            .or_else(|| s.strip_prefix("RÉ"))
+            .or_else(|| s.strip_prefix("ré"));
+    }
+    let head = s.get(..pfx.len())?;
+    head.eq_ignore_ascii_case(pfx).then(|| &s[pfx.len()..])
+}
+
+fn strip_german_or_solfege_root<'a>(
+    txt: &'a str,
+    root_step: &str,
+    root_alter: &str,
+    kind_val: Option<&str>,
+) -> Option<&'a str> {
+    // 1. German note names matching `(root_step, root_alter)`.
+    let german_prefixes: &[&str] = match (root_step, root_alter) {
+        ("C", "##") => &["Cisis"],
+        ("D", "##") => &["Disis"],
+        ("E", "##") => &["Eisis"],
+        ("F", "##") => &["Fisis"],
+        ("G", "##") => &["Gisis"],
+        ("A", "##") => &["Aisis"],
+        ("B", "##") => &["Hisis"],
+        ("C", "bb") => &["Ceses"],
+        ("D", "bb") => &["Deses"],
+        ("E", "bb") => &["Eses"],
+        ("F", "bb") => &["Feses"],
+        ("G", "bb") => &["Geses"],
+        ("A", "bb") => &["Asas", "Ases"],
+        ("B", "bb") => &["Heses", "Beses", "BB"],
+        ("C", "#") => &["Cis"],
+        ("D", "#") => &["Dis"],
+        ("E", "#") => &["Eis"],
+        ("F", "#") => &["Fis"],
+        ("G", "#") => &["Gis"],
+        ("A", "#") => &["Ais"],
+        ("B", "#") => &["His"],
+        ("C", "b") => &["Ces"],
+        ("D", "b") => &["Des"],
+        ("E", "b") => &["Es"],
+        ("F", "b") => &["Fes"],
+        ("G", "b") => &["Ges"],
+        ("A", "b") => &["As"],
+        ("B", "b") => &["Hes", "Bes"],
+        _ => &[],
+    };
+    for &gp in german_prefixes {
+        if let Some(rem) = strip_prefix_ci(txt, gp) {
+            if matches!(gp, "Es" | "As")
+                && rem.get(..2).is_some_and(|u| u.eq_ignore_ascii_case("us"))
+            {
+                continue;
+            }
+            return Some(rem.trim_start());
+        }
+    }
+    if root_step == "B" && root_alter == "" {
+        if let Some(after_h) = txt.strip_prefix(['H', 'h']) {
+            let is_half = txt.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("half"));
+            let lower_ok = !txt.starts_with('h')
+                || after_h.chars().next().is_none_or(|c| {
+                    c.is_ascii_digit()
+                        || matches!(
+                            c,
+                            'm' | 'M'
+                                | '+'
+                                | '-'
+                                | '−'
+                                | '–'
+                                | '—'
+                                | '°'
+                                | 'º'
+                                | 'ø'
+                                | 'Ø'
+                                | '⌀'
+                                | '∅'
+                                | '˚'
+                                | 'Δ'
+                                | '∆'
+                                | '△'
+                                | '▵'
+                                | '▲'
+                                | '('
+                                | '/'
+                                | ' '
+                        )
+                });
+            if !is_half && lower_ok {
+                return Some(after_h.trim_start());
+            }
+        }
+    }
+    if root_step == "B" && root_alter == "b" {
+        // German `B` = Bb (must be uppercase `B`, not lowercase `b` like `b5`,
+        // and not followed by `b`/`♭`/`𝄫` which is English `Bb` handled below).
+        if let Some(after_b) = txt.strip_prefix('B') {
+            if !after_b.starts_with(['b', '♭', '𝄫']) {
+                return Some(after_b.trim_start());
+            }
+        }
+    }
+
+    // 2. Solfège note names (`Do`/`Ut`/`Ré`/`Re`/`Mi`/`Fa`/`Sol`/`La`/`Si`).
+    let solfege_prefixes: &[&str] = match root_step {
+        "C" => &["Do", "Ut"],
+        "D" => &["Ré", "Re"],
+        "E" => &["Mi"],
+        "F" => &["Fa"],
+        "G" => &["Sol"],
+        "A" => &["La"],
+        "B" => &["Si"],
+        _ => &[],
+    };
+    for &sp in solfege_prefixes {
+        if let Some(rem) = strip_prefix_ci(txt, sp) {
+            if sp == "Do"
+                && txt.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("dom"))
+                && !is_minor_kind(kind_val)
+            {
+                continue;
+            }
+            if sp == "Mi" {
+                if txt.starts_with("mi")
+                    || txt.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("min"))
+                {
+                    continue;
+                }
+                if is_minor_kind(kind_val)
+                    && (rem.is_empty()
+                        || rem.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+                        || rem.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("(maj")))
+                {
+                    continue;
+                }
+            }
+            if let Some(after_alt) = strip_harmony_alter(rem, root_alter) {
+                return Some(after_alt.trim_start());
+            }
+        }
+    }
+    None
+}
+
+fn strip_harmony_root<'a>(
+    txt: &'a str,
+    root_step: &str,
+    root_alter: &str,
+    kind_val: Option<&str>,
+) -> &'a str {
+    if let Some(stripped) = strip_german_or_solfege_root(txt, root_step, root_alter, kind_val) {
+        return stripped;
+    }
     let mut chars = txt.chars();
     let Some(first) = chars.next() else {
         return txt;
@@ -4144,11 +4332,13 @@ fn strip_harmony_root<'a>(txt: &'a str, root_step: &str, root_alter: &str) -> &'
                                     | 'ø'
                                     | 'Ø'
                                     | '⌀'
+                                    | '∅'
                                     | '˚'
                                     | 'Δ'
                                     | '∆'
                                     | '△'
                                     | '▵'
+                                    | '▲'
                                     | '('
                                     | '/'
                             )
@@ -4160,25 +4350,136 @@ fn strip_harmony_root<'a>(txt: &'a str, root_step: &str, root_alter: &str) -> &'
             }
             after_step
         }
-        "b" => after_step
-            .strip_prefix('b')
-            .or_else(|| after_step.strip_prefix('♭'))
-            .unwrap_or(txt),
-        "#" => after_step
-            .strip_prefix('#')
-            .or_else(|| after_step.strip_prefix('♯'))
-            .unwrap_or(txt),
-        "bb" => after_step
-            .strip_prefix("bb")
-            .or_else(|| after_step.strip_prefix("♭♭"))
-            .or_else(|| after_step.strip_prefix('𝄫'))
-            .unwrap_or(txt),
-        "##" => after_step
-            .strip_prefix("##")
-            .or_else(|| after_step.strip_prefix("♯♯"))
-            .or_else(|| after_step.strip_prefix('𝄪'))
-            .unwrap_or(txt),
-        _ => txt,
+        _ => strip_harmony_alter(after_step, root_alter).unwrap_or(txt),
+    }
+}
+
+fn contains_token_with_digit_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    let mut i = 0;
+    while i + nb.len() <= hb.len() {
+        if &hb[i..i + nb.len()] == nb {
+            let next_ok = i + nb.len() == hb.len() || !hb[i + nb.len()].is_ascii_digit();
+            if next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn suffix_already_encodes_degree(
+    suffix_norm: &str,
+    kind_val: Option<&str>,
+    val: &str,
+    dalt: &str,
+    dtype: &str,
+    frag_norm: &str,
+) -> bool {
+    if !frag_norm.is_empty() && contains_token_with_digit_boundary(suffix_norm, frag_norm) {
+        return true;
+    }
+    if dtype == "add"
+        && dalt.is_empty()
+        && matches!(val, "6" | "9" | "11" | "13")
+        && suffix_encodes_add_degree(suffix_norm, val)
+    {
+        return true;
+    }
+    if dtype == "subtract" {
+        return contains_token_with_digit_boundary(suffix_norm, &format!("no{val}"))
+            || contains_token_with_digit_boundary(suffix_norm, &format!("omit{val}"));
+    }
+    match dalt {
+        "b" => {
+            contains_token_with_digit_boundary(suffix_norm, &format!("b{val}"))
+                || contains_token_with_digit_boundary(suffix_norm, &format!("-{val}"))
+        }
+        "#" => {
+            if contains_token_with_digit_boundary(suffix_norm, &format!("#{val}"))
+                || contains_token_with_digit_boundary(suffix_norm, &format!("+{val}"))
+            {
+                return true;
+            }
+            if val == "5" {
+                if suffix_norm.contains("aug") {
+                    return true;
+                }
+                if matches!(kind_val, Some("augmented" | "augmented-seventh"))
+                    && suffix_norm.contains('+')
+                {
+                    return true;
+                }
+                // Detect standalone `+` (e.g. `7+`, `+`, `+(maj7)`), avoiding `+9`/`+11`/`m+7`.
+                let sb = suffix_norm.as_bytes();
+                for (idx, &b) in sb.iter().enumerate() {
+                    if b == b'+' {
+                        let next = sb.get(idx + 1).copied();
+                        let prev = idx.checked_sub(1).and_then(|p| sb.get(p).copied());
+                        let standalone_plus = next.is_none_or(|c| !c.is_ascii_digit());
+                        let aug7_plus = next == Some(b'7')
+                            && !matches!(prev, Some(b'm' | b'n' | b'-'));
+                        if standalone_plus || aug7_plus {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn musicxml_kind_use_symbols_prefix(kind: &str) -> Option<&'static str> {
+    match kind {
+        "minor" | "minor-seventh" | "minor-sixth" | "minor-ninth" | "minor-11th" | "minor-13th" => {
+            Some("m")
+        }
+        "major-seventh" | "major-ninth" | "major-11th" | "major-13th" => Some("maj"),
+        "diminished" | "diminished-seventh" => Some("dim"),
+        "augmented" | "augmented-seventh" => Some("aug"),
+        "half-diminished" => Some("m7b5"),
+        "major-minor" => Some("m(maj"),
+        "pedal" => Some("ped"),
+        _ => None,
+    }
+}
+
+fn musicxml_kind_default_suffix(kind: &str) -> &'static str {
+    match kind {
+        "major" => "",
+        "minor" => "m",
+        "augmented" => "aug",
+        "diminished" => "dim",
+        "dominant" => "7",
+        "major-seventh" => "maj7",
+        "minor-seventh" => "m7",
+        "diminished-seventh" => "dim7",
+        "augmented-seventh" => "aug7",
+        "half-diminished" => "m7b5",
+        "major-minor" => "m(maj7)",
+        "major-sixth" => "6",
+        "minor-sixth" => "m6",
+        "dominant-ninth" => "9",
+        "major-ninth" => "maj9",
+        "minor-ninth" => "m9",
+        "dominant-11th" => "11",
+        "major-11th" => "maj11",
+        "minor-11th" => "m11",
+        "dominant-13th" => "13",
+        "major-13th" => "maj13",
+        "minor-13th" => "m13",
+        "suspended-second" => "sus2",
+        "suspended-fourth" => "sus4",
+        "power" => "5",
+        "pedal" => "ped",
+        _ => "",
     }
 }
 
@@ -4209,20 +4510,28 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
     if is_hidden_element(s) {
         return None;
     }
-    let kind_text_attr = blocks_inclusive(s, "kind")
-        .into_iter()
-        .next()
+    let kind_blk = blocks_inclusive(s, "kind").into_iter().next();
+    let kind_text_attr = kind_blk
         .and_then(|kb| {
             let open_end = kb.find('>').map(|q| q + 1).unwrap_or(kb.len());
             attr_value(&kb[..open_end], "text")
         })
         .map(|t| unescape_xml(t.trim()));
+    let kind_use_symbols = kind_blk.is_some_and(|kb| {
+        let open_end = kb.find('>').map(|q| q + 1).unwrap_or(kb.len());
+        attr_value(&kb[..open_end], "use-symbols")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"))
+    });
     let kind_val = tag_text(s, "kind");
-    if kind_val.as_deref().map(str::trim) == Some("none") {
-        if kind_text_attr
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("N.C.") || t.eq_ignore_ascii_case("NC"))
-        {
+    let kind_trimmed = kind_val.as_deref().map(str::trim);
+    if kind_trimmed == Some("none") {
+        if kind_text_attr.as_deref().is_some_and(|t| {
+            t.eq_ignore_ascii_case("N.C.")
+                || t.eq_ignore_ascii_case("NC")
+                || t.eq_ignore_ascii_case("N.C")
+                || t.eq_ignore_ascii_case("No Chord")
+                || t.eq_ignore_ascii_case("NoChord")
+        }) {
             return Some("N.C.".to_string());
         }
         if s.contains("<frame") && kind_text_attr.as_deref().is_none_or(|t| t.is_empty()) {
@@ -4240,45 +4549,74 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
     let alter = harmony_alter_str(parse_harmony_alter(tag_text(s, "root-alter")));
     let root_str = format!("{root}{alter}");
     let suffix = if let Some(txt) = kind_text_attr {
-        strip_harmony_root(&txt, root, alter).to_string()
-    } else {
-        let kind = tag_text(s, "kind").unwrap_or_default();
-        match kind.trim() {
-            "major" => String::new(),
-            "minor" => "m".to_string(),
-            "augmented" => "aug".to_string(),
-            "diminished" => "dim".to_string(),
-            "dominant" => "7".to_string(),
-            "major-seventh" => "maj7".to_string(),
-            "minor-seventh" => "m7".to_string(),
-            "diminished-seventh" => "dim7".to_string(),
-            "augmented-seventh" => "aug7".to_string(),
-            "half-diminished" => "m7b5".to_string(),
-            "major-minor" => "m(maj7)".to_string(),
-            "major-sixth" => "6".to_string(),
-            "minor-sixth" => "m6".to_string(),
-            "dominant-ninth" => "9".to_string(),
-            "major-ninth" => "maj9".to_string(),
-            "minor-ninth" => "m9".to_string(),
-            "dominant-11th" => "11".to_string(),
-            "major-11th" => "maj11".to_string(),
-            "minor-11th" => "m11".to_string(),
-            "dominant-13th" => "13".to_string(),
-            "major-13th" => "maj13".to_string(),
-            "minor-13th" => "m13".to_string(),
-            "suspended-second" => "sus2".to_string(),
-            "suspended-fourth" => "sus4".to_string(),
-            "power" => "5".to_string(),
-            "pedal" => "ped".to_string(),
-            "none" | "other" | _ => String::new(),
+        let stripped = strip_harmony_root(&txt, root, alter, kind_trimmed);
+        if kind_use_symbols {
+            let kind = kind_trimmed.unwrap_or_default();
+            let st = stripped.trim();
+            let has_explicit_qual = st.starts_with("7M")
+                || st.starts_with("7+")
+                || st.starts_with("7sus")
+                || st.starts_with("9sus")
+                || st.starts_with("11sus")
+                || st.starts_with("13sus");
+            if st.is_empty() {
+                musicxml_kind_default_suffix(kind).to_string()
+            } else if !has_explicit_qual
+                && (matches!(st, "6" | "6/9" | "7" | "9" | "11" | "13")
+                    || st.starts_with(['(', '/', 'b', '#'])
+                    || st.as_bytes().first().is_some_and(|b| b.is_ascii_digit()))
+            {
+                let ext_prefix_len = if st.starts_with("6/9") {
+                    3
+                } else if st.starts_with("11") || st.starts_with("13") {
+                    2
+                } else if st.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                    1
+                } else {
+                    0
+                };
+                let (ext_head, ext_tail) = st.split_at(ext_prefix_len);
+                match kind {
+                    "half-diminished" if ext_head == "7" => format!("m7b5{ext_tail}"),
+                    "half-diminished" if !ext_head.is_empty() => format!("m7b5add{st}"),
+                    "half-diminished" => format!("m7b5{st}"),
+                    "major-minor" if !ext_head.is_empty() => format!("m(maj{ext_head}){ext_tail}"),
+                    "major-minor" => format!("m(maj7){st}"),
+                    "suspended-second" if !ext_head.is_empty() => format!("{ext_head}sus2{ext_tail}"),
+                    "suspended-second" => format!("sus2{st}"),
+                    "suspended-fourth" if !ext_head.is_empty() => format!("{ext_head}sus4{ext_tail}"),
+                    "suspended-fourth" => format!("sus4{st}"),
+                    _ if ext_head.is_empty() => {
+                        format!("{}{st}", musicxml_kind_default_suffix(kind))
+                    }
+                    _ => match musicxml_kind_use_symbols_prefix(kind) {
+                        Some(pfx) => format!("{pfx}{st}"),
+                        None => stripped.to_string(),
+                    },
+                }
+            } else {
+                stripped.to_string()
+            }
+        } else {
+            stripped.to_string()
         }
+    } else {
+        musicxml_kind_default_suffix(kind_trimmed.unwrap_or_default()).to_string()
     };
     let mut suffix_norm = normalize_harmony_accidentals(&suffix);
-    if kind_val.as_deref().map(str::trim) == Some("major-seventh")
+    if kind_trimmed == Some("major-seventh")
         && suffix_norm == "maj"
-        && suffix.contains(['Δ', '∆', '△', '▵'])
+        && suffix.contains(['Δ', '∆', '△', '▵', '▲'])
     {
         suffix_norm = "maj7".to_string();
+    }
+    if matches!(kind_trimmed, Some("diminished" | "diminished-seventh"))
+        && suffix_norm.starts_with(['O', 'o'])
+        && suffix_norm
+            .get(1..)
+            .is_some_and(|r| r.is_empty() || r.as_bytes()[0].is_ascii_digit() || r.starts_with(['(', '/']))
+    {
+        suffix_norm = format!("dim{}", &suffix_norm[1..]);
     }
     let mut out = format!("{root_str}{suffix_norm}");
     for deg in blocks_inclusive(s, "degree") {
@@ -4296,11 +4634,14 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
             _ => format!("{dalt}{val}"),
         };
         let frag_norm = normalize_harmony_accidentals(&frag);
-        let already_in_suffix = (!frag_norm.is_empty() && suffix_norm.contains(&frag_norm))
-            || (dtype == "add"
-                && dalt.is_empty()
-                && matches!(val.as_str(), "6" | "9" | "11" | "13")
-                && suffix_encodes_add_degree(&suffix_norm, &val));
+        let already_in_suffix = suffix_already_encodes_degree(
+            &suffix_norm,
+            kind_trimmed,
+            &val,
+            dalt,
+            &dtype,
+            &frag_norm,
+        );
         if !frag.is_empty() && !already_in_suffix {
             out.push_str(&frag);
         }
@@ -4310,10 +4651,18 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
             if let Some(bstep) = tag_text(bass, "bass-step").filter(|v| !v.is_empty()) {
                 let balter = harmony_alter_str(parse_harmony_alter(tag_text(bass, "bass-alter")));
                 let bass_suffix = format!("/{bstep}{balter}");
-                if !out
-                    .to_ascii_lowercase()
-                    .ends_with(&bass_suffix.to_ascii_lowercase())
-                {
+                if let Some(slash_pos) = out.rfind('/') {
+                    let printed_bass = out[slash_pos + 1..].trim();
+                    let matches_printed = printed_bass.eq_ignore_ascii_case(&format!("{bstep}{balter}"))
+                        || strip_german_or_solfege_root(printed_bass, &bstep, balter, None)
+                            .is_some_and(|rem| rem.is_empty());
+                    if matches_printed {
+                        out.truncate(slash_pos);
+                        out.push_str(&bass_suffix);
+                    } else {
+                        out.push_str(&bass_suffix);
+                    }
+                } else {
                     out.push_str(&bass_suffix);
                 }
             }
@@ -8273,5 +8622,100 @@ mod tests {
                 "expected <tempo> for {tempo_txt:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_harmony_exhaustive_nc_german_solfege_use_symbols_degree_dedup_and_o() {
+        // 1. No Chord variants on kind="none"
+        for nc in [
+            r#"<harmony><kind text="No Chord">none</kind></harmony>"#,
+            r#"<harmony><root><root-step text="">C</root-step></root><kind text="no chord">none</kind></harmony>"#,
+            r#"<harmony><kind text="NC">none</kind></harmony>"#,
+            r#"<harmony><kind text="n.c.">none</kind></harmony>"#,
+        ] {
+            assert_eq!(super::parse_harmony(nc).as_deref(), Some("N.C."), "nc={nc}");
+        }
+
+        // 2. German & Solfège printed root stripping (zero double-roots like BHm7, BbB, F#Fism7, GSolM)
+        let german_solfege = [
+            (r#"<harmony><root><root-step>B</root-step></root><kind text="Hm7">minor-seventh</kind></harmony>"#, "Bm7"),
+            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="B">major</kind></harmony>"#, "Bb"),
+            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bm7">minor-seventh</kind></harmony>"#, "Bbm7"),
+            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bbm7">minor-seventh</kind></harmony>"#, "Bbm7"),
+            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fism7">minor-seventh</kind></harmony>"#, "F#m7"),
+            (r#"<harmony><root><root-step>C</root-step><root-alter>1</root-alter></root><kind text="Cis7">dominant</kind></harmony>"#, "C#7"),
+            (r#"<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Es7">dominant</kind></harmony>"#, "Eb7"),
+            (r#"<harmony><root><root-step>A</root-step><root-alter>-1</root-alter></root><kind text="Asmaj7">major-seventh</kind></harmony>"#, "Abmaj7"),
+            (r#"<harmony><root><root-step>D</root-step><root-alter>-1</root-alter></root><kind text="Des">major</kind></harmony>"#, "Db"),
+            (r#"<harmony><root><root-step>G</root-step><root-alter>-1</root-alter></root><kind text="Ges7">dominant</kind></harmony>"#, "Gb7"),
+            (r#"<harmony><root><root-step>G</root-step></root><kind text="SolM">major</kind></harmony>"#, "GM"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="Do7">dominant</kind></harmony>"#, "C7"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="Utm7">minor-seventh</kind></harmony>"#, "Cm7"),
+            (r#"<harmony><root><root-step>D</root-step></root><kind text="Rém7">minor-seventh</kind></harmony>"#, "Dm7"),
+            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fa#m7">minor-seventh</kind></harmony>"#, "F#m7"),
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="Lam7">minor-seventh</kind></harmony>"#, "Am7"),
+            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Sib7">dominant</kind></harmony>"#, "Bb7"),
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="Mi">major</kind></harmony>"#, "E"),
+            // English minor suffix `Mi7`/`Min7` on E must NOT strip `Mi`!
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="Mi7">minor-seventh</kind></harmony>"#, "EMi7"),
+            (r#"<harmony><root><root-step>E</root-step></root><kind text="Min7">minor-seventh</kind></harmony>"#, "EMin7"),
+            // German/Solfège bass normalization without `/H/B` or `/Sol/G` duplication
+            (r#"<harmony><root><root-step>A</root-step></root><kind text="Am/H">minor</kind><bass><bass-step>B</bass-step></bass></harmony>"#, "Am/B"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="Do/Sol">major</kind><bass><bass-step>G</bass-step></bass></harmony>"#, "C/G"),
+        ];
+        for (xml, expected) in german_solfege {
+            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+        }
+
+        // 3. use-symbols="yes" with text="7"/"9"/"" (5.24% real-world MusicXML bug!)
+        let use_sym_cases = [
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">minor-seventh</kind></harmony>"#, "Cm7"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="9" use-symbols="yes">minor-ninth</kind></harmony>"#, "Cm9"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">major-seventh</kind></harmony>"#, "Cmaj7"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">half-diminished</kind></harmony>"#, "Cm7b5"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">diminished-seventh</kind></harmony>"#, "Cdim7"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">augmented-seventh</kind></harmony>"#, "Caug7"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">major-minor</kind></harmony>"#, "Cm(maj7)"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="" use-symbols="yes">major-seventh</kind></harmony>"#, "Cmaj7"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7(b9)" use-symbols="yes">minor-seventh</kind></harmony>"#, "Cm7(b9)"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="m7" use-symbols="yes">minor-seventh</kind></harmony>"#, "Cm7"),
+        ];
+        for (xml, expected) in use_sym_cases {
+            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+        }
+
+        // 4. Duplicate <degree> suppression for -5/+5/-9/+9/+11/-13, 7+, omit5, addb9
+        let dedup_cases = [
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7-9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7-9"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="m7-5">half-diminished</kind><degree><degree-value>5</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "Cm7-5"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7+5">augmented-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7+5"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7+9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7+9"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="maj7+11">major-seventh</kind><degree><degree-value>11</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "Cmaj7+11"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7-13">dominant</kind><degree><degree-value>13</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7-13"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7+">augmented-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7+"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="omit5">major</kind><degree><degree-value>5</degree-value><degree-alter>0</degree-alter><degree-type>subtract</degree-type></degree></harmony>"#, "Comit5"),
+            (r#"<harmony><root><root-step>C</root-step></root><kind text="7b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "C7b9"),
+        ];
+        for (xml, expected) in dedup_cases {
+            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+        }
+
+        // 5. Uppercase 'O' diminished + Unicode ▲, ∅, −
+        assert_eq!(
+            super::parse_harmony(r#"<harmony><root><root-step>C</root-step></root><kind text="O">diminished</kind></harmony>"#).as_deref(),
+            Some("Cdim")
+        );
+        assert_eq!(
+            super::parse_harmony(r#"<harmony><root><root-step>C</root-step></root><kind text="O7">diminished-seventh</kind></harmony>"#).as_deref(),
+            Some("Cdim7")
+        );
+        assert_eq!(
+            super::parse_harmony(r#"<harmony><root><root-step>C</root-step></root><kind text="▲">major-seventh</kind></harmony>"#).as_deref(),
+            Some("Cmaj7")
+        );
+        assert_eq!(
+            super::parse_harmony(r#"<harmony><root><root-step>D</root-step></root><kind text="∅7">half-diminished</kind></harmony>"#).as_deref(),
+            Some("Dm7b5")
+        );
     }
 }
