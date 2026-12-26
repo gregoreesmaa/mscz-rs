@@ -859,6 +859,30 @@ fn parse_v5_pitch_prefix(s: &str, allow_bare_n_before_qual: bool) -> Option<(cha
             {
                 continue;
             }
+            // Never treat English Fadd*/Faug*/Falt*, Domit*, or Solo as Solfege Fa/Do/Sol.
+            if pfx == "fa"
+                && trimmed.get(..4).is_some_and(|p| {
+                    p.eq_ignore_ascii_case("fadd")
+                        || p.eq_ignore_ascii_case("faug")
+                        || p.eq_ignore_ascii_case("falt")
+                })
+            {
+                continue;
+            }
+            if pfx == "do"
+                && trimmed
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("domit"))
+            {
+                continue;
+            }
+            if pfx == "sol"
+                && trimmed
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("solo"))
+            {
+                continue;
+            }
             let rem = &trimmed[pfx.len()..];
             let (alter, explicit_nat, tail) = parse_v5_accidental(rem, allow_bare_n_before_qual);
             return Some((step, alter, explicit_nat, tail));

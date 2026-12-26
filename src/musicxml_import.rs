@@ -4272,6 +4272,20 @@ fn strip_german_or_solfege_root<'a>(
                     continue;
                 }
             }
+            if sp == "Fa"
+                && txt.get(..4).is_some_and(|p| {
+                    p.eq_ignore_ascii_case("fadd")
+                        || p.eq_ignore_ascii_case("faug")
+                        || p.eq_ignore_ascii_case("falt")
+                })
+            {
+                continue;
+            }
+            if sp == "Sol"
+                && txt.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("solo"))
+            {
+                continue;
+            }
             if let Some(after_alt) = strip_harmony_alter(rem, root_alter) {
                 return Some(after_alt.trim_start());
             }
