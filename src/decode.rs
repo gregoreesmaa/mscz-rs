@@ -1769,7 +1769,22 @@ fn align_cutaway_staves(
                         && assigned[s].is_none_or(|t| !active_in_full[t])
                 })
                 .count();
-            if bad_pitched_alt < bad_pitched_std {
+            let is_perc_clef = |c: char| matches!(c, 'p' | 'P' | 'X');
+            let orig_perc_mismatch = (0..m_st)
+                .filter(|&s| {
+                    local_clefs[s]
+                        .is_some_and(|(ls, _, _)| is_perc_clef(ls) != is_perc_clef(score_clefs[out[s]].0))
+                })
+                .count();
+            let alt_perc_mismatch = (0..m_st)
+                .filter(|&s| {
+                    local_clefs[s].is_some_and(|(ls, _, _)| {
+                        assigned[s]
+                            .is_some_and(|t| is_perc_clef(ls) != is_perc_clef(score_clefs[t].0))
+                    })
+                })
+                .count();
+            if bad_pitched_alt < bad_pitched_std && alt_perc_mismatch <= orig_perc_mismatch {
                 let mut used = vec![false; k];
                 for t in assigned.iter().flatten() {
                     used[*t] = true;
@@ -1832,6 +1847,11 @@ fn normalize_part_name(name: &str) -> String {
     let joined = tokens.join(" ");
     if joined == "solo" || joined == "solo voice" {
         "solo voice".to_string()
+    } else if matches!(
+        joined.as_str(),
+        "drum" | "drums" | "drumset" | "drum set" | "drum kit" | "drumkit"
+    ) {
+        "drums".to_string()
     } else {
         joined
     }
@@ -2086,6 +2106,13 @@ fn align_named_cutaway_blocks(
                     cost += 40.0;
                 } else if b_name.is_none() && canon_part_len[s] >= 2 {
                     cost += 2.0;
+                }
+                if b_name.is_none()
+                    && !s_active
+                    && active_before.iter().any(|&a| a)
+                    && active_before.iter().any(|&a| !a)
+                {
+                    cost += 3.0;
                 }
             }
 
@@ -2638,7 +2665,10 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                     && a.staves[0].clef.0 == b.staves[0].clef.0
                     && part_names_similar(an, bn)
             }
-            _ => true,
+            _ => a.staves.iter().zip(&b.staves).all(|(sa, sb)| {
+                let is_perc = |c: char| matches!(c, 'p' | 'P' | 'X');
+                is_perc(sa.clef.0) == is_perc(sb.clef.0) && sa.clef.0 == sb.clef.0
+            }),
         }
     };
 
@@ -2668,6 +2698,14 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                 if let Some(ci) = (min_c..canon_blocks.len()).find(|&c| {
                     block_matches(blk, &canon_blocks[c], same_shape_sys, c == bi)
                 }) {
+                    if canon_blocks[ci].part_name.is_none() && blk.part_name.is_some() {
+                        canon_blocks[ci].part_name = blk.part_name.clone();
+                        for (cs, bs) in canon_blocks[ci].staves.iter_mut().zip(&blk.staves) {
+                            if cs.part_name.is_none() {
+                                cs.part_name = bs.part_name.clone();
+                            }
+                        }
+                    }
                     matched_canon_idx[bi] = Some(ci);
                     min_c = ci + 1;
                     continue;
@@ -4364,10 +4402,29 @@ fn decode_inner(
             }
             if tk == "<sys>" || tk == "<page>" {
                 let mut hdr_start = scan_pos + 1;
-                while hdr_start < toks.len()
-                    && matches!(toks[hdr_start], "bar-repeat-left" | "<pickup>")
-                {
-                    hdr_start += 1;
+                while hdr_start < toks.len() {
+                    let ht = toks[hdr_start];
+                    if matches!(
+                        ht,
+                        "<schema:full>"
+                            | "<schema:v1>"
+                            | "<schema:v2a>"
+                            | "bar-repeat-left"
+                            | "<pickup>"
+                    ) {
+                        hdr_start += 1;
+                    } else if ht == "<score_meta>" {
+                        hdr_start += 1;
+                        while hdr_start < toks.len() {
+                            let pt = toks[hdr_start];
+                            hdr_start += 1;
+                            if pt == "</score_meta>" {
+                                break;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
                 }
                 if toks.get(hdr_start).is_some_and(|&nt| {
                     nt.starts_with("clef-")
@@ -4511,6 +4568,9 @@ fn decode_inner(
     let mut cur_measure_had_overflow_wrap = false;
     let mut partial_bar_measure = false;
     let mut sys_staff_map: Option<Vec<usize>> = initial_sys_staff_map;
+    let mut last_mapped_sys_map: Option<Vec<usize>> = sys_staff_map.clone();
+    let mut cur_sys_saw_header = sys_staff_map.is_some();
+    let mut headerless_inherited_ranges: Vec<(u32, u32, Vec<usize>)> = Vec::new();
     let mut sys_mapped_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
     if sys_staff_map.is_some() {
         sys_mapped_measures.insert(0);
@@ -4908,7 +4968,13 @@ fn decode_inner(
             cur_measure_had_overflow_wrap = false;
             cur_measure_has_repeat_left = false;
             partial_bar_measure = false;
+            if !cur_sys_saw_header && measure > sys_start_measure {
+                if let Some(ref pm) = last_mapped_sys_map {
+                    headerless_inherited_ranges.push((sys_start_measure, measure, pm.clone()));
+                }
+            }
             sys_staff_map = None;
+            cur_sys_saw_header = false;
             sys_break_measures.insert(measure);
             if t == "<page>" {
                 page_break_measures.insert(measure);
@@ -6552,8 +6618,12 @@ fn decode_inner(
                 let has_named_cutaway = parsed_groups.len() < n_staves
                     && parsed_groups.len() < leading_clefs.len()
                     && !leading_clefs.is_empty()
-                    && (parsed_groups.iter().any(|g| g.part_name.is_some())
-                        || parsed_groups_has_multistaff_part);
+                    && (canon_expanded
+                        || parsed_groups.iter().any(|g| g.part_name.is_some())
+                        || parsed_groups_has_multistaff_part
+                        || parsed_groups
+                            .iter()
+                            .any(|g| g.part_idx.is_some() || g.staff_lines.is_some()));
                 let old_part_count = leading_part_ext
                     .iter()
                     .filter_map(|e| e.as_deref().and_then(|ext| ext.part_index))
@@ -6706,6 +6776,11 @@ fn decode_inner(
                                             && !old_pname
                                                 .zip(parsed_groups[t].part_name.as_deref())
                                                 .is_some_and(|(op, np)| !part_names_match(np, op))
+                                    })
+                                })
+                                .or_else(|| {
+                                    (search_lo..=max_slot).find(|&t| {
+                                        !used[t] && old_clef.is_some() && old_clef == new_clefs[t]
                                     })
                                 })
                                 .or_else(|| (search_lo..=max_slot).find(|&t| !used[t]))
@@ -6982,6 +7057,8 @@ fn decode_inner(
                     sys_staff_map = None;
                     (0..parsed_groups.len()).collect()
                 };
+                cur_sys_saw_header = true;
+                last_mapped_sys_map = sys_staff_map.clone();
                 let mut run_keys: Vec<(usize, i32)> = Vec::new();
                 let mut run_time: Option<TimeSig> = None;
                 let mut run_time2: Option<TimeSig> = None;
@@ -9255,7 +9332,9 @@ fn decode_inner(
     // snap `actual` identically to `bar` / `<sys>` so trailing overfull or
     // `<schema:full>` underfull measures record exact `actual_beats` without
     // truncating or leaving an un-isolated window.
+    let mut eof_measure_end = measure;
     if voices.iter().any(|&v| v > 0.0) || measure_max_dur > 0.0 {
+        eof_measure_end = measure + 1;
         let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
         if cur_staff_has_non_barrest {
             measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
@@ -9346,6 +9425,12 @@ fn decode_inner(
             is_multirest: false,
         });
     }
+
+    if !cur_sys_saw_header && eof_measure_end > sys_start_measure {
+        if let Some(ref pm) = last_mapped_sys_map {
+            headerless_inherited_ranges.push((sys_start_measure, eof_measure_end, pm.clone()));
+        }
+    }
     for ((s, o, a), stack) in pending_tie {
         for pt in stack {
             let pitch = format!("{s}{}{}", alter_suffix(a)?, o);
@@ -9384,6 +9469,85 @@ fn decode_inner(
     }
 
     if !tagged_notes.is_empty() {
+        for (m_start, m_end, map) in headerless_inherited_ranges {
+            let mut has_any = false;
+            let mut same_count = true;
+            for m in m_start..m_end {
+                let cnt = measure_staff_counts.get(m as usize).copied().unwrap_or(0);
+                let has_notes = tagged_notes.iter().any(|(nm, ..)| *nm == m);
+                if has_notes {
+                    has_any = true;
+                    if cnt != map.len() || sys_mapped_measures.contains(&m) {
+                        same_count = false;
+                        break;
+                    }
+                }
+            }
+            if !has_any || !same_count {
+                continue;
+            }
+            for (nm, st_idx, _, _) in &mut tagged_notes {
+                if *nm >= m_start && *nm < m_end {
+                    if let Some(&mapped_st) = map.get(*st_idx) {
+                        *st_idx = mapped_st;
+                    }
+                }
+            }
+            let remap_range = |nm: u32, est: &mut Option<usize>| {
+                if nm >= m_start && nm < m_end {
+                    if let Some(s) = *est {
+                        if let Some(&mapped_st) = map.get(s) {
+                            *est = Some(mapped_st);
+                        }
+                    }
+                }
+            };
+            for (nm, est, _, _, _, _) in &mut seg_clefs {
+                remap_range(*nm, est);
+            }
+            for (nm, est, _, _) in &mut seg_keys {
+                remap_range(*nm, est);
+            }
+            for (nm, est, _, _, _) in &mut seg_dyns {
+                remap_range(*nm, est);
+            }
+            for (nm, est, _, _, _) in &mut seg_hairpins {
+                remap_range(*nm, est);
+            }
+            for (nm, est, _, _) in &mut seg_timed {
+                remap_range(*nm, est);
+            }
+            for (nm, est, _) in &mut seg_inst_changes {
+                remap_range(*nm, est);
+            }
+            for (nm, est, _, _) in &mut seg_mrep {
+                remap_range(*nm, est);
+            }
+            for (nm, est, _) in &mut seg_staff_hidden {
+                remap_range(*nm, est);
+            }
+            for (nm, est, _, _, _) in &mut seg_slash_style {
+                remap_range(*nm, est);
+            }
+            for (nm, est, _, _) in &mut seg_transposes {
+                remap_range(*nm, est);
+            }
+            for raw in &mut raw_decoded_bars {
+                if raw.measure >= m_start && raw.measure < m_end {
+                    for st in &mut raw.raw_staves {
+                        if let Some(&mapped_st) = map.get(*st) {
+                            *st = mapped_st;
+                        }
+                    }
+                }
+            }
+            for m in m_start..m_end {
+                sys_mapped_measures.insert(m);
+                if canon_expanded {
+                    tacet_fill_measures.insert(m);
+                }
+            }
+        }
         if !tacet_fill_measures.is_empty() && leading_clefs.len() >= 2 {
             let n_canon = leading_clefs.len();
             let mut present_per_m: std::collections::BTreeMap<u32, Vec<bool>> =
@@ -10067,6 +10231,14 @@ fn decode_inner(
                             full_midi_acc[st].0 += midi as f64;
                             full_midi_acc[st].1 += 1;
                         }
+                    }
+                }
+            }
+            for &(m, explicit_st, _, _) in &seg_mrep {
+                if let Some(st) = explicit_st {
+                    let cnt = measure_staff_counts.get(m as usize).copied().unwrap_or(k);
+                    if cnt >= k && st < k {
+                        active_in_full[st] = true;
                     }
                 }
             }
@@ -16447,5 +16619,198 @@ mod tests {
             super::decode_bekern_unmerged_lenient_with_map(quartet).expect("decode quartet");
         let (sc_q, _) = parse_score(&dec_q).expect("parse quartet");
         assert_eq!(staff_to_xml_part(&sc_q.parts), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn frenched_big_band_13_to_14_to_13_preserves_all_14_parts_and_drums_clef_p2() {
+        use crate::{has_errors, parse_score, to_mscx, to_musicxml, validate_musicxml};
+
+        // Mirrors Sugarland Shimmy (13-staff Frenched Big Band -> 14-staff expansion -> 13-staff):
+        // Staves 0..10: winds/brass (`clef-G-2` / `clef-F-4`), staff 11 (in 14st): cutaway `Vibes` (`clef-G-2`),
+        // staff 12 (in 14st): `Bass` (`clef-F-4`), staff 13 (in 14st): `Drums` (`clef-p-2`).
+        let mk_named_hdr13 = || -> String {
+            let mut parts = Vec::new();
+            for i in 0..10 {
+                let clef = if i < 7 { "clef-G-2" } else { "clef-F-4" };
+                parts.push(format!(
+                    "<part> <part_name> Inst{i} </text_span> <staff-def> lines-5 {clef} key-2 time-4-4"
+                ));
+            }
+            parts.push("<part> <part_name> Piano </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4".to_string());
+            parts.push("<part> <part_name> Bass </text_span> <staff-def> lines-5 clef-F-4 key-2 time-4-4".to_string());
+            parts.push("<part> <part_name> Drums </text_span> <staff-def> lines-5 clef-p-2 key+0 time-4-4".to_string());
+            parts.join(" ")
+        };
+        let mk_unnamed_hdr13 = || -> String {
+            let mut parts = Vec::new();
+            for i in 0..10 {
+                let clef = if i < 7 { "clef-G-2" } else { "clef-F-4" };
+                parts.push(format!("<part> <staff-def> lines-5 {clef} key-2 time-4-4"));
+            }
+            parts.push("<part> <staff-def> lines-5 clef-G-2 key-2 time-4-4".to_string());
+            parts.push("<part> <staff-def> lines-5 clef-F-4 key-2 time-4-4".to_string());
+            parts.push("<part> <staff-def> lines-5 clef-p-2 key+0 time-4-4".to_string());
+            parts.join(" ")
+        };
+        let mk_named_hdr14 = || -> String {
+            let mut parts = Vec::new();
+            for i in 0..10 {
+                let clef = if i < 7 { "clef-G-2" } else { "clef-F-4" };
+                parts.push(format!(
+                    "<part> <part_name> Inst{i} </text_span> <staff-def> lines-5 {clef} key-2 time-4-4"
+                ));
+            }
+            parts.push("<part> <part_name> Piano </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4".to_string());
+            parts.push("<part> <part_name> Vibes </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4".to_string());
+            parts.push("<part> <part_name> Bass </text_span> <staff-def> lines-5 clef-F-4 key-2 time-4-4".to_string());
+            parts.push("<part> <part_name> Drums </text_span> <staff-def> lines-5 clef-p-2 key+0 time-4-4".to_string());
+            parts.join(" ")
+        };
+        let mk_bar13 = |drum_step: &str, drum_oct: u32, bass_step: &str| -> String {
+            let mut segs = Vec::new();
+            for i in 0..11 {
+                let pitch = if i < 7 { "C 5" } else { "D 3" };
+                if i == 0 {
+                    segs.push(format!("voice-1 whole {pitch}"));
+                } else {
+                    segs.push(format!("<staff> voice-1 whole {pitch}"));
+                }
+            }
+            segs.push(format!("<staff> voice-1 whole {bass_step} 2"));
+            segs.push(format!("<staff> voice-1 unpitched whole {drum_step} {drum_oct}"));
+            format!("{} bar", segs.join(" "))
+        };
+        let mk_bar14 = |vibes_pitch: &str, drum_step: &str, drum_oct: u32, bass_step: &str| -> String {
+            let mut segs = Vec::new();
+            for i in 0..11 {
+                let pitch = if i < 7 { "C 5" } else { "D 3" };
+                if i == 0 {
+                    segs.push(format!("voice-1 whole {pitch}"));
+                } else {
+                    segs.push(format!("<staff> voice-1 whole {pitch}"));
+                }
+            }
+            segs.push(format!("<staff> voice-1 whole {vibes_pitch}"));
+            segs.push(format!("<staff> voice-1 whole {bass_step} 2"));
+            segs.push(format!("<staff> voice-1 unpitched whole {drum_step} {drum_oct}"));
+            format!("{} bar", segs.join(" "))
+        };
+
+        // Case 1: Stitched multi-page Big Band (`stitch_pages_bekern` -> `decode_bekern_unmerged_lenient`)
+        // Page 3 (13st named) -> Page 4 (13st unnamed + headerless <sys> 13st) -> Page 7 (14st named) -> Page 8 (13st unnamed).
+        let p3 = format!("<schema:full> {} {}", mk_named_hdr13(), mk_bar13("C", 5, "F"));
+        let p4 = format!(
+            "<schema:full> {} {} <sys> {}",
+            mk_unnamed_hdr13(),
+            mk_bar13("D", 5, "G"),
+            mk_bar13("E", 5, "A")
+        );
+        let p7 = format!("<schema:full> {} {}", mk_named_hdr14(), mk_bar14("A 4", "F", 5, "B"));
+        let p8 = format!("<schema:full> {} {}", mk_unnamed_hdr13(), mk_bar13("G", 5, "C"));
+
+        let stitched = crate::bekern::stitch_pages_bekern(&[&p3, &p4, &p7, &p8]);
+        let (dec, _) = super::decode_bekern_unmerged_lenient(&stitched)
+            .expect("decode 13->14->13 stitched Big Band");
+        assert_eq!(dec.parts.len(), 14, "must expand and preserve all 14 parts");
+        assert_eq!(dec.parts[11].name, "Vibes");
+        assert_eq!(dec.parts[12].name, "Bass");
+        assert_eq!(dec.parts[13].name, "Drums");
+        assert_eq!(dec.parts[13].clef_sign, Some('p'));
+        assert_eq!(dec.parts[13].clef_line, Some(2));
+
+        let pitches_of = |st: usize| -> Vec<&str> {
+            dec.parts[st]
+                .notes
+                .iter()
+                .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+                .collect()
+        };
+        assert_eq!(pitches_of(11), vec!["A4"], "Vibes (slot 11) must only have Page 7 note");
+        assert_eq!(
+            dec.parts[11].notes.iter().filter(|n| n.rest).count(),
+            4,
+            "Vibes must have 4 hidden tacet bar-rests across Pages 3, 4 (2 sys), 8"
+        );
+        assert_eq!(
+            pitches_of(12),
+            vec!["F2", "G2", "A2", "B2", "C2"],
+            "Bass (slot 12) must preserve all 5 measures without Drums leaking in"
+        );
+        assert!(
+            dec.parts[12]
+                .measure_attrs
+                .iter()
+                .all(|a| a.clef_sign.is_none_or(|c| c == 'F')),
+            "Bass (slot 12) must NEVER receive clef-p-2: {:?}",
+            dec.parts[12].measure_attrs
+        );
+        assert_eq!(
+            pitches_of(13),
+            vec!["C5", "D5", "E5", "F5", "G5"],
+            "Drums (slot 13) must preserve all 5 measures across 13->14->13 transitions"
+        );
+
+        let (sc, mut losses) = parse_score(&dec).expect("parse 14-part Big Band");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(!has_errors(&validate_musicxml(&xml)), "XML errors:
+{xml}");
+        let p14_pos = xml.find(r#"<part id="P14">"#).expect("P14 Drums in XML");
+        assert!(
+            xml[p14_pos..].contains("<sign>percussion</sign>"),
+            "P14 must keep percussion clef in MusicXML:
+{}",
+            &xml[p14_pos..]
+        );
+        let mscx = to_mscx(&sc, &mut losses);
+        assert!(mscx.contains(r#"<Staff id="14">"#), "missing Staff 14 in MSCX");
+
+        // Case 2: Completely unnamed 13 -> 14 -> 13 stream (no <part_name> anywhere).
+        let unnamed_stream = format!(
+            "<schema:full> {} {} <page> <schema:full> {} {} <page> <schema:full> {} {} <page> <schema:full> {} {}",
+            mk_unnamed_hdr13(),
+            mk_bar13("C", 5, "F"),
+            mk_unnamed_hdr13(),
+            mk_bar13("D", 5, "G"),
+            mk_unnamed_hdr13().replacen(
+                "<part> <staff-def> lines-5 clef-F-4",
+                "<part> <staff-def> lines-5 clef-G-2 key-2 time-4-4 <part> <staff-def> lines-5 clef-F-4",
+                1
+            ),
+            mk_bar14("A 4", "E", 5, "A"),
+            mk_unnamed_hdr13(),
+            mk_bar13("F", 5, "B"),
+        );
+        let (dec_u, _) = super::decode_bekern_unmerged_lenient(&unnamed_stream)
+            .expect("decode unnamed 13->14->13");
+        assert_eq!(dec_u.parts.len(), 14);
+        assert_eq!(dec_u.parts[13].clef_sign, Some('p'));
+        let u_drums: Vec<&str> = dec_u.parts[13]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(u_drums, vec!["C5", "D5", "E5", "F5"]);
+        let u_bass: Vec<&str> = dec_u.parts[12]
+            .notes
+            .iter()
+            .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+            .collect();
+        assert_eq!(u_bass, vec!["F2", "G2", "A2", "B2"]);
+
+        // Case 3: Drum Set alias on 14-staff page matches Drums on 13-staff page.
+        let p7_alias = p7.replace("<part_name> Drums ", "<part_name> Drum Set ");
+        let stitched_alias = crate::bekern::stitch_pages_bekern(&[&p3, &p7_alias, &p8]);
+        let (dec_a, _) = super::decode_bekern_unmerged_lenient(&stitched_alias)
+            .expect("decode Drum Set alias 13->14->13");
+        assert_eq!(dec_a.parts.len(), 14);
+        assert_eq!(dec_a.parts[13].clef_sign, Some('p'));
+        assert_eq!(
+            dec_a.parts[13]
+                .notes
+                .iter()
+                .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
+                .collect::<Vec<_>>(),
+            vec!["C5", "F5", "G5"]
+        );
     }
 }

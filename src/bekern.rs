@@ -996,6 +996,29 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         break;
                     }
                 }
+            } else if t == "<group>" {
+                k += 1;
+                if toks.get(k).is_some_and(|&s| {
+                    matches!(
+                        s,
+                        "brace" | "bracket" | "barline" | "square" | "line" | "group-none"
+                    )
+                }) {
+                    k += 1;
+                }
+            } else if t == "<staff-def>" {
+                k += 1;
+                if toks.get(k) == Some(&"<staff-ossia>") {
+                    k += 1;
+                }
+                if toks.get(k).is_some_and(|s| {
+                    s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
+                }) {
+                    k += 1;
+                }
+                if toks.get(k).is_some_and(|s| is_tab_tuning_tok(s)) {
+                    k += 1;
+                }
             } else if t == "<part_name>" {
                 k += 1;
                 while k < toks.len() {
@@ -1006,7 +1029,13 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                     }
                     if matches!(
                         ptk,
-                        "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>" | "<page>"
+                        "<group>"
+                            | "<part>"
+                            | "<staff-def>"
+                            | "<transpose>"
+                            | "<sys>"
+                            | "<page>"
+                            | "<staff>"
                     ) || ptk.starts_with("clef-")
                         || is_barline_tok(ptk)
                     {
@@ -1113,6 +1142,9 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 }
             } else if t == "<staff-def>" {
                 hdr_end += 1;
+                if toks.get(hdr_end) == Some(&"<staff-ossia>") {
+                    hdr_end += 1;
+                }
                 if toks.get(hdr_end).is_some_and(|s| {
                     s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
                 }) {
@@ -1224,7 +1256,8 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 // Page p has its own opening clef(s): walk `toks[..hdr_end]` and
                 // inject any omitted per-staff key, transpose, or score time-sig
                 // right after the corresponding staff's header items (never before `<schema:*>`).
-                let is_cutaway_page = !active_clefs.is_empty() && page_clefs.len() < active_clefs.len();
+                let is_staff_count_change =
+                    !active_clefs.is_empty() && page_clefs.len() != active_clefs.len();
                 let mut cur_st: Option<usize> = None;
                 let mut st_has_key = false;
                 let mut st_has_tr = false;
@@ -1234,14 +1267,14 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                     st: usize,
                     has_k: bool,
                     has_tr: bool,
-                    is_cutaway: bool,
+                    skip_positional_key_tr: bool,
                     time_done: &mut bool,
                     active_keys: &[Option<&'a str>],
                     active_time: &[&'a str],
                     parity: usize,
                     active_transposes: &[Option<(&'a str, &'a str)>],
                 ) {
-                    if !has_k && !is_cutaway {
+                    if !has_k && !skip_positional_key_tr {
                         if let Some(k) = active_keys.get(st).copied().flatten() {
                             out.push(k);
                         }
@@ -1250,7 +1283,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         emit_carried_time(out, active_time, parity);
                         *time_done = true;
                     }
-                    if !has_tr && !is_cutaway {
+                    if !has_tr && !skip_positional_key_tr {
                         if let Some((dia, chr)) = active_transposes.get(st).copied().flatten() {
                             out.push("<transpose>");
                             out.push(dia);
@@ -1282,7 +1315,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                                     st,
                                     st_has_key,
                                     st_has_tr,
-                                    is_cutaway_page,
+                                    is_staff_count_change,
                                     &mut time_injected,
                                     &active_keys,
                                     &active_time,
@@ -1315,7 +1348,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                     } else if t == "<transpose>" {
                         if let Some(st) = cur_st {
-                            if !st_has_key && !is_cutaway_page {
+                            if !st_has_key && !is_staff_count_change {
                                 if let Some(k) = active_keys.get(st).copied().flatten() {
                                     page_out.push(k);
                                 }
@@ -1357,7 +1390,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         hi += 1;
                     } else if t == "time-open" {
                         if let Some(st) = cur_st {
-                            if !st_has_key && !is_cutaway_page {
+                            if !st_has_key && !is_staff_count_change {
                                 if let Some(k) = active_keys.get(st).copied().flatten() {
                                     page_out.push(k);
                                 }
@@ -1377,7 +1410,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                     } else if t.starts_with("time-") {
                         if let Some(st) = cur_st {
-                            if !st_has_key && !is_cutaway_page {
+                            if !st_has_key && !is_staff_count_change {
                                 if let Some(k) = active_keys.get(st).copied().flatten() {
                                     page_out.push(k);
                                 }
@@ -1398,7 +1431,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         st,
                         st_has_key,
                         st_has_tr,
-                        is_cutaway_page,
+                        is_staff_count_change,
                         &mut time_injected,
                         &active_keys,
                         &active_time,
@@ -1454,6 +1487,11 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
         let mut body_staff = 0usize;
         let mut cur_sys_is_cutaway = {
             let c = count_sys_header_clefs(&page_out, 0);
+            if c > active_clefs.len() && !active_clefs.is_empty() {
+                active_clefs.clear();
+                active_keys.clear();
+                active_transposes.clear();
+            }
             c > 0 && c < active_clefs.len()
         };
         while idx < page_out.len() {
@@ -1462,7 +1500,18 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 in_sys_header = true;
                 hdr_clef_pos = 0;
                 body_staff = 0;
-                let c = count_sys_header_clefs(&page_out, idx + 1);
+                let mut scan_c = idx + 1;
+                while scan_c < page_out.len()
+                    && matches!(page_out[scan_c], "bar-repeat-left" | "<pickup>")
+                {
+                    scan_c += 1;
+                }
+                let c = count_sys_header_clefs(&page_out, scan_c);
+                if c > active_clefs.len() && !active_clefs.is_empty() {
+                    active_clefs.clear();
+                    active_keys.clear();
+                    active_transposes.clear();
+                }
                 cur_sys_is_cutaway = c > 0 && c < active_clefs.len();
                 idx += 1;
                 continue;
@@ -1513,6 +1562,9 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                     }
                 } else if tok == "<staff-def>" {
                     idx += 1;
+                    if page_out.get(idx) == Some(&"<staff-ossia>") {
+                        idx += 1;
+                    }
                     if page_out.get(idx).is_some_and(|s| {
                         s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
                     }) {
@@ -7184,5 +7236,77 @@ mod tests {
         assert!(toks_v4_rt.iter().any(|t| t == "dyn-sp"));
         assert!(toks_v4_rt.iter().any(|t| t == "dyn-spp"));
         assert!(toks_v4_rt.iter().any(|t| t == "dyn-sff"));
+    }
+
+    #[test]
+    fn stitch_pages_bekern_13_to_14_to_13_preserves_drums_and_clears_stale_transposes() {
+        // Pages 1 (13st): slot 8 is Trumpet (Bb <transpose> -1 -2), slot 11 is Bass (clef-F-4 key-2), slot 12 is Drums (clef-p-2).
+        let p1_hdr = (0..13)
+            .map(|i| match i {
+                8 => "<part> <part_name> Trumpet </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 <transpose> -1 -2".to_string(),
+                11 => "<part> <part_name> Bass </text_span> <staff-def> lines-5 clef-F-4 key-2".to_string(),
+                12 => "<part> <part_name> Drums </text_span> <staff-def> lines-5 clef-p-2".to_string(),
+                _ => format!("<part> <part_name> Inst{i} </text_span> <staff-def> lines-5 clef-G-2 key-2"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let p1_body = format!(
+            "voice-1 whole C 5{} bar",
+            " <staff> voice-1 whole C 5".repeat(12)
+        );
+        let p1 = format!("<schema:full> {p1_hdr} {p1_body}");
+
+        // Page 2 (14st expanding): Concert Flute enters at slot 8 (no <transpose>), Trumpet moves to slot 9,
+        // Bass moves to slot 12 (omits key), Drums moves to slot 13 (clef-p-2).
+        let p2_hdr = (0..14)
+            .map(|i| match i {
+                8 => "<part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key-2".to_string(),
+                9 => "<part> <part_name> Trumpet </text_span> <staff-def> lines-5 clef-G-2 key+0 <transpose> -1 -2".to_string(),
+                12 => "<part> <part_name> Bass </text_span> <staff-def> lines-5 clef-F-4".to_string(),
+                13 => "<part> <part_name> Drums </text_span> <staff-def> lines-5 clef-p-2".to_string(),
+                _ => format!("<part> <part_name> Inst{i} </text_span> <staff-def> lines-5 clef-G-2 key-2"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let p2_body = format!(
+            "voice-1 whole D 5{} bar",
+            " <staff> voice-1 whole D 5".repeat(13)
+        );
+        let p2 = format!("<schema:full> {p2_hdr} {p2_body}");
+
+        // Page 3 (13st shrinking back): Drums at slot 12 (clef-p-2); must NOT overwrite active_clefs[13].
+        let p3_hdr = (0..13)
+            .map(|i| match i {
+                8 => "<part> <part_name> Trumpet </text_span> <staff-def> lines-5 clef-G-2 key+0 <transpose> -1 -2".to_string(),
+                11 => "<part> <part_name> Bass </text_span> <staff-def> lines-5 clef-F-4 key-2".to_string(),
+                12 => "<part> <part_name> Drums </text_span> <staff-def> lines-5 clef-p-2".to_string(),
+                _ => format!("<part> <part_name> Inst{i} </text_span> <staff-def> lines-5 clef-G-2 key-2"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let p3 = format!("<schema:full> {p3_hdr} {p1_body}");
+
+        // Page 4 (14st omitting opening headers): must inherit Page 2's 14 clefs with clef-p-2 at slot 13,
+        // and slot 8 (Flute) must NOT inherit Page 1's stale <transpose> -1 -2!
+        let p4 = format!("<schema:full> {p2_body}");
+
+        let stitched = super::stitch_pages_bekern(&[&p1, &p2, &p3, &p4]);
+        let pages: Vec<&str> = stitched.split("<page>").collect();
+        assert_eq!(pages.len(), 4);
+        let p2_out = pages[1].trim();
+        let p4_out = pages[3].trim();
+        assert!(
+            !p2_out.contains("Flute </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4 <transpose>"),
+            "expanding 13->14 Page 2 must not inject Page 1 slot-8 transpose onto Flute: {p2_out}"
+        );
+        assert!(
+            p4_out.ends_with(&format!("clef-F-4 clef-p-2 {p2_body}")),
+            "Page 4 must preserve 14-staff active_clefs with clef-p-2 at bottom after 13-staff Page 3: {p4_out}"
+        );
+        assert_eq!(
+            p4_out.matches("<transpose>").count(),
+            1,
+            "Page 4 must have only Trumpet's <transpose>, never stale slot-8 transpose on Flute: {p4_out}"
+        );
     }
 }
