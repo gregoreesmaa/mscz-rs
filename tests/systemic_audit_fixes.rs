@@ -1,3 +1,5 @@
+#![cfg(all(feature = "bekern", any(feature = "wasm", feature = "ffi")))]
+
 use mscz::bekern::{stitch_pages_bekern, to_bekern_v4};
 use mscz::decode::{decode_bekern_unmerged, decode_bekern_unmerged_lenient};
 use mscz::musicxml_import::{bekern_events, score_input_from_musicxml, staff_headers};
@@ -39,7 +41,9 @@ fn wasm_resolves_non_generic_part_names_across_all_entrypoints() {
         contents.mscx
     );
     assert!(
-        contents.mscx.contains("<transposeChromatic>-9</transposeChromatic>"),
+        contents
+            .mscx
+            .contains("<transposeChromatic>-9</transposeChromatic>"),
         "expected alto sax transposition in mscx:\n{}",
         contents.mscx
     );
@@ -269,7 +273,12 @@ fn repeat_both_and_percussion_lines_and_stem_and_hairpins() {
     assert!(mscx_perc.contains("<lines>1</lines>"));
     assert!(mscx_perc.contains("<name>perc3Line</name>"));
     assert!(mscx_perc.contains("<lines>3</lines>"));
-    assert_eq!(mscx_perc.matches("<concertClefType>PERC</concertClefType>").count(), 2);
+    assert_eq!(
+        mscx_perc
+            .matches("<concertClefType>PERC</concertClefType>")
+            .count(),
+        2
+    );
 
     // 3. Invalid `<stem>sprechgesang</stem>` is never emitted; valid `<stem>up</stem>` is emitted.
     let mut sprech_note = NoteInput::note("C4", 0.0, 4.0);
@@ -292,20 +301,39 @@ fn repeat_both_and_percussion_lines_and_stem_and_hairpins() {
     let (sc_sp, mut losses_sp) = parse_score(&sprech_in).expect("parse sprech");
     let xml_sp = to_musicxml(&sc_sp, &mut losses_sp);
     assert!(!has_errors(&validate_musicxml(&xml_sp)));
-    assert!(!xml_sp.contains("sprechgesang"), "invalid stem enum:\n{xml_sp}");
+    assert!(
+        !xml_sp.contains("sprechgesang"),
+        "invalid stem enum:\n{xml_sp}"
+    );
     assert!(xml_sp.contains("<stem>up</stem>"));
 
     // 4. `hairpin-in` + `hairpin-niente` and `hairpin-out` + `hairpin-dashed`.
     let bekern_hp = "clef-G-2 key+0 time-4-4 hairpin-in hairpin-niente quarter C 4 hairpin-stop quarter D 4 \
                      hairpin-out hairpin-dashed quarter E 4 hairpin-stop quarter F 4 bar-light-heavy";
     let (dec_hp, w_hp) = decode_bekern_unmerged_lenient(bekern_hp).expect("decode hp");
-    assert_eq!(w_hp.orphan_closers, 0, "stop should not be dropped: {w_hp:?}");
-    assert_eq!(w_hp.unclosed_spans, 0, "in/out should be closed cleanly: {w_hp:?}");
+    assert_eq!(
+        w_hp.orphan_closers, 0,
+        "stop should not be dropped: {w_hp:?}"
+    );
+    assert_eq!(
+        w_hp.unclosed_spans, 0,
+        "in/out should be closed cleanly: {w_hp:?}"
+    );
     let (sc_hp, mut losses_hp) = parse_score(&dec_hp).expect("parse hp");
     let xml_hp = to_musicxml(&sc_hp, &mut losses_hp);
-    assert!(xml_hp.contains("<wedge type=\"crescendo\" niente=\"yes\"/>"), "{xml_hp}");
-    assert!(xml_hp.contains("<wedge type=\"diminuendo\" line-type=\"dashed\"/>"), "{xml_hp}");
-    assert_eq!(xml_hp.matches("<wedge type=\"stop\"/>").count(), 2, "{xml_hp}");
+    assert!(
+        xml_hp.contains("<wedge type=\"crescendo\" niente=\"yes\"/>"),
+        "{xml_hp}"
+    );
+    assert!(
+        xml_hp.contains("<wedge type=\"diminuendo\" line-type=\"dashed\"/>"),
+        "{xml_hp}"
+    );
+    assert_eq!(
+        xml_hp.matches("<wedge type=\"stop\"/>").count(),
+        2,
+        "{xml_hp}"
+    );
 }
 
 #[test]
@@ -357,9 +385,18 @@ fn cross_bar_tied_accidental_suppressed_and_compound_accidental_canonicalized() 
     let evs = bekern_events(src_xml).expect("bekern events");
     let (bk_toks, _) = to_bekern_v4(&evs, &hdrs).expect("to_bekern_v4");
     let bk_str = bk_toks.join(" ");
-    assert!(bk_str.contains("a0#"), "expected a0# in bekern_v4: {bk_str}");
-    assert!(bk_str.contains("a0b"), "expected a0b in bekern_v4: {bk_str}");
-    assert!(!bk_str.contains("natural-sharp"), "invalid bekern token leaked: {bk_str}");
+    assert!(
+        bk_str.contains("a0#"),
+        "expected a0# in bekern_v4: {bk_str}"
+    );
+    assert!(
+        bk_str.contains("a0b"),
+        "expected a0b in bekern_v4: {bk_str}"
+    );
+    assert!(
+        !bk_str.contains("natural-sharp"),
+        "invalid bekern token leaked: {bk_str}"
+    );
     let dec_bk = decode_bekern_unmerged(&bk_str).expect("decode v4 compound acc");
     let (sc_bk, mut losses_bk) = parse_score(&dec_bk).expect("parse v4 compound acc");
     let xml_bk = to_musicxml(&sc_bk, &mut losses_bk);
@@ -373,12 +410,22 @@ fn decode_lenient_hairpin_lines_volta_guards_and_partial_bar_grace_remap() {
     let raw_hp = "clef-G-2 key+0 time-4-4 hairpin-cresc-line quarter C 4 hairpin-stop quarter D 4 \
                   hairpin-dim-line quarter E 4 hairpin-stop quarter F 4 bar-light-heavy";
     let (dec_hp, w_hp) = decode_bekern_unmerged_lenient(raw_hp).expect("lenient decode hp");
-    assert_eq!(w_hp.orphan_closers, 0, "cresc-line/dim-line stop dropped: {w_hp:?}");
-    assert_eq!(w_hp.unclosed_spans, 0, "cresc-line/dim-line left open: {w_hp:?}");
+    assert_eq!(
+        w_hp.orphan_closers, 0,
+        "cresc-line/dim-line stop dropped: {w_hp:?}"
+    );
+    assert_eq!(
+        w_hp.unclosed_spans, 0,
+        "cresc-line/dim-line left open: {w_hp:?}"
+    );
     assert_eq!(w_hp.skipped_tokens, 0, "unexpected skipped token: {w_hp:?}");
     let (sc_hp, mut l_hp) = parse_score(&dec_hp).expect("parse hp");
     let xml_hp = to_musicxml(&sc_hp, &mut l_hp);
-    assert_eq!(xml_hp.matches("<wedge type=\"stop\"/>").count(), 2, "{xml_hp}");
+    assert_eq!(
+        xml_hp.matches("<wedge type=\"stop\"/>").count(),
+        2,
+        "{xml_hp}"
+    );
 
     // 2. Orphan `volta-comma` / `volta-close` are ignored rather than setting `volta="comma"|"close"`.
     let raw_volta = "clef-G-2 key+0 time-4-4 volta-comma volta-close whole G 4 bar-light-heavy";
@@ -418,7 +465,11 @@ fn tab_default_6str_guitar_reconciliation_and_c_major_chromatic_spelling() {
         quarter D 3 str-4 fret-1 \
         quarter G 3 a+1 str-3 fret-3 bar";
     let (dec, _) = decode_bekern_unmerged_lenient(bekern).expect("decode untuned 6-str TAB");
-    let pitches: Vec<Option<&str>> = dec.parts[0].notes.iter().map(|n| n.pitch.as_deref()).collect();
+    let pitches: Vec<Option<&str>> = dec.parts[0]
+        .notes
+        .iter()
+        .map(|n| n.pitch.as_deref())
+        .collect();
     assert_eq!(
         pitches,
         vec![Some("G2"), Some("Bb2"), Some("Eb3"), Some("Bb3")],
@@ -427,7 +478,11 @@ fn tab_default_6str_guitar_reconciliation_and_c_major_chromatic_spelling() {
     let (sc, mut losses) = parse_score(&dec).expect("parse TAB");
     let xml = to_musicxml(&sc, &mut losses);
     assert!(!has_errors(&validate_musicxml(&xml)));
-    assert_eq!(xml.matches("<staff-tuning ").count(), 6, "missing 6 default <staff-tuning>:\n{xml}");
+    assert_eq!(
+        xml.matches("<staff-tuning ").count(),
+        6,
+        "missing 6 default <staff-tuning>:\n{xml}"
+    );
     assert!(xml.contains(r#"<staff-tuning line="1"><tuning-step>E</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>"#));
     assert!(xml.contains(r#"<staff-tuning line="6"><tuning-step>E</tuning-step><tuning-octave>4</tuning-octave></staff-tuning>"#));
 }
@@ -442,9 +497,19 @@ fn harmony_major_triad_emits_major_kind_and_nc_emits_none() {
     let (sc, mut losses) = parse_score(&dec).expect("parse harmony stream");
     let xml = to_musicxml(&sc, &mut losses);
     assert!(!has_errors(&validate_musicxml(&xml)));
-    assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"\">major</kind></harmony>"), "{xml}");
+    assert!(
+        xml.contains(
+            "<harmony><root><root-step>C</root-step></root><kind text=\"\">major</kind></harmony>"
+        ),
+        "{xml}"
+    );
     assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"maj\">major</kind></harmony>"), "{xml}");
-    assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"M\">major</kind></harmony>"), "{xml}");
+    assert!(
+        xml.contains(
+            "<harmony><root><root-step>C</root-step></root><kind text=\"M\">major</kind></harmony>"
+        ),
+        "{xml}"
+    );
     assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind text=\"(maj)\">major</kind></harmony>"), "{xml}");
     assert!(xml.contains("<harmony><root><root-step text=\"\">C</root-step></root><kind text=\"N.C.\">none</kind></harmony>"), "{xml}");
 
@@ -495,13 +560,17 @@ fn mid_piece_incomplete_split_bar_and_light_heavy_split_preserve_durations() {
         "split bars must preserve exact tick durations without rest padding"
     );
     let xml = to_musicxml(&sc, &mut losses);
-    assert!(!xml.contains("<rest"), "split bars must emit zero phantom rests:\n{xml}");
+    assert!(
+        !xml.contains("<rest"),
+        "split bars must emit zero phantom rests:\n{xml}"
+    );
     assert!(!has_errors(&validate_musicxml(&xml)));
 }
 
 #[test]
 fn lenient_all_bar_rest_score_preserves_measures_and_measure_rests() {
-    let bekern = "<schema:full> <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+    let bekern =
+        "<schema:full> <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
         <part> <part_name> Oboe </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
         bar-rest <staff> bar-rest bar \
         bar-rest <staff> bar-rest bar \
@@ -511,8 +580,16 @@ fn lenient_all_bar_rest_score_preserves_measures_and_measure_rests() {
     assert!(!mscz::is_empty_score_input(&dec_len));
     let (sc, mut losses) = parse_score(&dec_len).expect("parse all-bar-rest score");
     let xml = to_musicxml(&sc, &mut losses);
-    assert_eq!(xml.matches("<measure ").count(), 6, "expected 3 measures x 2 parts:\n{xml}");
-    assert_eq!(xml.matches(r#"<rest measure="yes"/>"#).count(), 6, "expected 6 measure rests:\n{xml}");
+    assert_eq!(
+        xml.matches("<measure ").count(),
+        6,
+        "expected 3 measures x 2 parts:\n{xml}"
+    );
+    assert_eq!(
+        xml.matches(r#"<rest measure="yes"/>"#).count(),
+        6,
+        "expected 6 measure rests:\n{xml}"
+    );
     assert!(!has_errors(&validate_musicxml(&xml)));
 
     // Strict mode keeps abstaining to empty ScoreInput.

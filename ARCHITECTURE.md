@@ -1,6 +1,6 @@
-# Architecture — `mscz` (`mscz-rs`)
+# Architecture - `mscz` (`mscz-rs`)
 
-`mscz` is a pure-Rust, zero-GPL symbolic music notation engine. Every format — JSON note lists, MusicXML 3.1/4.0, native MuseScore 4 `.mscx`/`.mscz`, and `bekern+` token streams — converges on a single deterministic **480-tick intermediate representation (`Score`)** accompanied by an explicit **`LossTable`** and three-stage validators.
+`mscz` is a pure-Rust, zero-GPL symbolic music notation engine. Every format - JSON note lists, MusicXML 3.1/4.0, native MuseScore 4 `.mscx`/`.mscz`, and `bekern+` token streams - converges on a single deterministic **480-tick intermediate representation (`Score`)** accompanied by an explicit **`LossTable`** and three-stage validators.
 
 ---
 
@@ -122,14 +122,17 @@ Zero temporary files are created on disk, making the exact same code path work n
 
 Every stage has an independent validator returning `Vec<Issue>` (`severity`: `"error"` | `"warning"`, stable `code`, human-readable `message`):
 
-1. **`validate_notes(&ScoreInput)`** — checks divisions, time signature, finite non-negative onsets, positive durations, voice ≥ 1, pitch syntax/MIDI range, plus warnings for unsorted onsets, microtones, and onset gaps.
-2. **`validate_musicxml(&str)`** — verifies XML declaration, `<score-partwise version="3.1">`, entity escaping, and runs a full per-measure tick accumulator honoring `<backup>`, `<forward>`, `<chord/>` (zero advance), and `<grace/>` (zero duration).
-3. **`validate_mscz(&[u8])`** — opens the ZIP archive, enforces `MAX_MSCZ_ENTRY_BYTES` and `META-INF/container.xml` path-traversal guards (rejecting `..`, leading slashes, and drive-prefixed paths), verifies rootfiles exist inside the archive, and structurally checks that the `.mscx` entry contains `<museScore`, `<Score>`, `<Part>`, `<Staff id="N">`, and at least one `<Measure>`.
+1. **`validate_notes(&ScoreInput)`**: checks divisions, time signature, finite non-negative onsets, positive durations, voice ≥ 1, pitch syntax/MIDI range, plus warnings for unsorted onsets, microtones, and onset gaps.
+2. **`validate_musicxml(&str)`**: verifies XML declaration, `<score-partwise version="3.1">`, entity escaping, and runs a full per-measure tick accumulator honoring `<backup>`, `<forward>`, `<chord/>` (zero advance), and `<grace/>` (zero duration).
+3. **`validate_mscz(&[u8])`**: opens the ZIP archive, enforces `MAX_MSCZ_ENTRY_BYTES` and `META-INF/container.xml` path-traversal guards (rejecting `..`, leading slashes, and drive-prefixed paths), verifies rootfiles exist inside the archive, and structurally checks that the `.mscx` entry contains `<museScore`, `<Score>`, `<Part>`, `<Staff id="N">`, and at least one `<Measure>`.
 
-### 6. `bekern-full` 4-Layer Decoding & WASM Memory Safety
+### 6. `bekern-full` 4-Layer Decoding & Dual-Target C-ABI v2 (`wasm` / `ffi`)
 
 - **`bekern` / `decode`**: Supports `bekern+`, `bekern+v2`, and 4-layer `bekern-full` (`<schema:full>`). The decoder maintains `PendingTie` backpatching for Layer-3 `@i` tied-note anchors, unclosed `<part_name>` and Layer-3 stop guards, per-number lenient slur tracking, enharmonic chord tie-breaking, `U+26A0`/`\uFFFD` and empty-span stripping, and standard piano damper `<pedal type="start|change|stop"/>` decode/export.
-- **WASM C-ABI (`src/wasm.rs`)**: Uses `std::alloc::Layout`-based `wasm_alloc` / `wasm_free` and exposes `wasm_clear()` to release cached output/error buffers deterministically between browser calls.
+- **Dual-Target C-ABI v2 (`src/wasm.rs`, `mscz_abi_version() == 2`)**: One Rust `#[no_mangle] extern "C"` surface serves both browser WebAssembly (`--no-default-features --features wasm --target wasm32-unknown-unknown` -> `mscz_wasm.wasm`, built with `[profile.wasm-release]`) and native shared libraries (`--no-default-features --features ffi` -> `mscz.dll` / `libmscz.so` for Python/C callers):
+  - **Memory & Result Framing**: Inputs are copied into buffers allocated via `std::alloc::Layout`-based `wasm_alloc` / `wasm_free`; outputs and errors are read via `wasm_result_ptr` / `wasm_result_len` and `wasm_error_ptr` / `wasm_error_len` (stored in `thread_local!` `LAST_RESULT` / `LAST_ERROR`, reset deterministically via `wasm_clear()`).
+  - **Target-Adaptive Arenas & Vocab Caching**: On `wasm32`, `FsaArena`, `MonitorArena`, and content-hashed (FNV-1a) `VOCAB_INDEX_CACHE` / `VOCAB_META_CACHE` live in `thread_local!` `RefCell`s; on native `ffi` targets, they are wrapped in `OnceLock<Mutex<...>>` so concurrent host threads share immutable `Arc<VocabIndex>` / `Arc<VocabMeta>` tables behind generational `u32` handles.
+  - **ABI v2 Entrypoints**: Covers `bekern+` / MusicXML -> `.mscz` & MusicXML compilers (including `bekern_to_mscz_and_musicxml_with_metadata_v2`, `validate_bekern_syntax`, `stitch_pages_bekern`), `fsa_*` constrained decoding (`fsa_allow_mask`, `fsa_select_next_token[_with_stats]`, `#[repr(C)] FsaStateSummary`), `monitor_*` / `guard_*`, `ocr_*`, `bekern_*` sanitization, `prose_decode_regions_json`, and `geom_plan_page_geometry_json`.
 
 ---
 
@@ -145,8 +148,15 @@ Every stage has an independent validator returning `Vec<Issue>` (`severity`: `"e
 | [`src/mscx_import.rs`](src/mscx_import.rs) | Native MuseScore 3/4 `.mscx` XML → `ScoreInput` std-only importer |
 | [`src/bekern.rs`](src/bekern.rs) | Canonical `bekern+`, `bekern+v2`, and 4-layer `bekern-full` encoders (`to_bekern`, `to_bekern_v2`, `to_bekern_full`) |
 | [`src/decode.rs`](src/decode.rs) | `bekern+` / `bekern-full` decoders (`decode_bekern`, `decode_bekern_unmerged`, `decode_bekern_lenient`, `decode_bekern_unmerged_lenient`) with `PendingTie` backpatching, stop guards, per-number slur tracking, and damper pedal support |
+| [`src/token_class.rs`](src/token_class.rs) | Shared pure-`std` `bekern+` (v1–v5) token predicates and 29-bit `CLS_*` bitmask table consumed by `fsa`, `sanitize`, and `wasm` |
+| [`src/sanitize.rs`](src/sanitize.rs) | Shared post-decode `bekern+` sanitization, cross-page header carryover, and measure-by-measure compile fallback candidate builder |
+| [`src/fsa.rs`](src/fsa.rs) | Shared v3/v4/v5 syntax & rational bar-duration grammar (`BekernFsa`, `Arc<VocabIndex>`, `#[repr(C)] FsaStateSummary`, generational `FsaArena`) with `<harm-open>`/`<tempo-open>`, `<sys_lyr>` Always-OCR spans, and lazy-softmax token selection |
+| [`src/ocr_metadata.rs`](src/ocr_metadata.rs) | Shared zero-regex OCR lexicons, tag validators, multi-chord splitting, page metadata extraction/merging, and MusicXML metadata injection |
+| [`src/decode_guards.rs`](src/decode_guards.rs) | Shared `VocabMeta` bitflags, dynamic bar-token caps, early-EOS suppression, repetition-loop detection, rewind-gate evaluation, and `BarAnchorMonitor` (`MonitorArena`) |
+| [`src/ocr_regions.rs`](src/ocr_regions.rs) | Shared 12-class `ProseLayoutHead` (`ProseV6`) heatmap box decoder, orientation decoding, and class/class-agnostic NMS |
+| [`src/geometry.rs`](src/geometry.rs) | Shared Two-Gear resolution planner, effective staff-space (`compute_effective_sp`), Mode-A/Mode-B Band-Tiler, and O(1)-RAM stem-tile geometry planner |
 | [`src/lattice.rs`](src/lattice.rs) | Measure-atomic top-2 candidate lattice sidecar validator & ranker (`cluster_size * (1.0 - confidence)`) for OMR human-in-the-loop review |
-| [`src/wasm.rs`](src/wasm.rs) | Feature-gated (`wasm`) zero-bundler C-ABI WebAssembly FFI (`Layout`-based `wasm_alloc`/`wasm_free`, `wasm_clear`, fused `bekern_to_mscz_and_musicxml`, `validate_bekern_syntax`, `stitch_pages_bekern`) |
+| [`src/wasm.rs`](src/wasm.rs) | Dual-target (`wasm` / `ffi`) C-ABI v2 layer (`wasm_alloc`/`wasm_free`, `wasm_clear`, `mscz_abi_version`, compilers, `fsa_*`, `monitor_*`, `guard_*`, `ocr_*`, `bekern_*`, `prose_*`, `geom_*`) |
 | [`src/main.rs`](src/main.rs) | Thin `clap` CLI wiring all 12 subcommands onto the library API |
 
 ---

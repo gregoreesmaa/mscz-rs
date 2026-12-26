@@ -194,7 +194,11 @@ pub fn duration_token(dur_beats: f64) -> Option<(&'static str, u8)> {
 }
 
 fn duration_token_with_v4(dur_beats: f64, v4: bool) -> Option<(&'static str, u8)> {
-    let table = if v4 { DURATION_TABLE_V4 } else { DURATION_TABLE };
+    let table = if v4 {
+        DURATION_TABLE_V4
+    } else {
+        DURATION_TABLE
+    };
     let mut best: Option<(&'static str, u8)> = None;
     let mut best_dist = f64::INFINITY;
     for (t, d, dots) in table {
@@ -388,7 +392,12 @@ fn emit_time_tokens(
             out.push("time-close".to_string());
         } else {
             out.push("time-open".to_string());
-            for (idx, term) in expr.split('+').map(str::trim).filter(|t| !t.is_empty()).enumerate() {
+            for (idx, term) in expr
+                .split('+')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .enumerate()
+            {
                 if idx > 0 {
                     out.push("time-plus".to_string());
                 }
@@ -721,7 +730,13 @@ fn header_end_of_sys(toks: &[String]) -> usize {
                 }
                 if matches!(
                     p,
-                    "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>" | "<page>" | "<staff>"
+                    "<group>"
+                        | "<part>"
+                        | "<staff-def>"
+                        | "<transpose>"
+                        | "<sys>"
+                        | "<page>"
+                        | "<staff>"
                 ) || p.starts_with("clef-")
                     || is_barline_tok(p)
                 {
@@ -768,8 +783,13 @@ fn try_merge_partial_bar(prev_page: &mut Vec<String>, next_page: &mut Vec<String
     let (s_last_music, s_last_l3) = split_sys_music_and_l3(s_last_slice);
     // Find `<partial_bar>` after the last closing barline in `s_last_music`.
     let last_bar_pos = s_last_music.iter().rposition(|t| is_barline_tok(t));
-    let tail_start = last_bar_pos.map(|p| p + 1).unwrap_or(header_end_of_sys(&s_last_music));
-    let Some(pb_rel) = s_last_music[tail_start..].iter().position(|t| t == "<partial_bar>") else {
+    let tail_start = last_bar_pos
+        .map(|p| p + 1)
+        .unwrap_or(header_end_of_sys(&s_last_music));
+    let Some(pb_rel) = s_last_music[tail_start..]
+        .iter()
+        .position(|t| t == "<partial_bar>")
+    else {
         return false;
     };
     let pb_pos = tail_start + pb_rel;
@@ -814,8 +834,14 @@ fn try_merge_partial_bar(prev_page: &mut Vec<String>, next_page: &mut Vec<String
     };
     let a_staves = split_staves(&s_last_music[pb_pos + 1..]);
     let c_staves = split_staves(&s1_music[s1_pb_start..s1_pb_end]);
-    let a_counts: Vec<usize> = a_staves.iter().map(|s| count_noteheads_in_slice(s)).collect();
-    let c_counts: Vec<usize> = c_staves.iter().map(|s| count_noteheads_in_slice(s)).collect();
+    let a_counts: Vec<usize> = a_staves
+        .iter()
+        .map(|s| count_noteheads_in_slice(s))
+        .collect();
+    let c_counts: Vec<usize> = c_staves
+        .iter()
+        .map(|s| count_noteheads_in_slice(s))
+        .collect();
     let k_partial: usize = c_counts.iter().sum();
 
     let n_staves = a_staves.len().max(c_staves.len());
@@ -1200,8 +1226,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
         }
 
         let parity = measures_since_time_change % 2;
-        let mut page_out: Vec<&str> =
-            Vec::with_capacity(toks.len() + active_clefs.len() * 5 + 4);
+        let mut page_out: Vec<&str> = Vec::with_capacity(toks.len() + active_clefs.len() * 5 + 4);
         if !stitched_pages.is_empty() {
             if page_clefs.is_empty() {
                 // Keep any leading `<schema:*>` token(s) first (skip duplicate `<score_meta>`).
@@ -1223,8 +1248,8 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 }
                 let had_explicit_key = page_keys.iter().any(Option::is_some);
                 let had_explicit_tr = page_transposes.iter().any(Option::is_some);
-                for st in 0..active_clefs.len() {
-                    page_out.push(active_clefs[st]);
+                for (st, &clef) in active_clefs.iter().enumerate() {
+                    page_out.push(clef);
                     if !had_explicit_key {
                         if let Some(k) = active_keys.get(st).copied().flatten() {
                             page_out.push(k);
@@ -1262,6 +1287,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 let mut st_has_key = false;
                 let mut st_has_tr = false;
                 let mut time_injected = has_time;
+                #[allow(clippy::too_many_arguments)]
                 fn flush_staff_missing<'a>(
                     out: &mut Vec<&'a str>,
                     st: usize,
@@ -1309,7 +1335,9 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         || t.starts_with("clef-")
                     {
                         if let Some(st) = cur_st {
-                            if t.starts_with("clef-") || matches!(t, "<group>" | "<part>" | "<staff-def>") {
+                            if t.starts_with("clef-")
+                                || matches!(t, "<group>" | "<part>" | "<staff-def>")
+                            {
                                 flush_staff_missing(
                                     &mut page_out,
                                     st,
@@ -1336,10 +1364,8 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                                 hi += 1;
                                 break;
                             }
-                            if matches!(
-                                ptk,
-                                "<group>" | "<part>" | "<staff-def>" | "<transpose>"
-                            ) || ptk.starts_with("clef-")
+                            if matches!(ptk, "<group>" | "<part>" | "<staff-def>" | "<transpose>")
+                                || ptk.starts_with("clef-")
                             {
                                 break;
                             }
@@ -1552,7 +1578,12 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                         }
                         if matches!(
                             ptk,
-                            "<group>" | "<part>" | "<staff-def>" | "<transpose>" | "<sys>" | "<page>"
+                            "<group>"
+                                | "<part>"
+                                | "<staff-def>"
+                                | "<transpose>"
+                                | "<sys>"
+                                | "<page>"
                         ) || ptk.starts_with("clef-")
                             || is_barline_tok(ptk)
                         {
@@ -1614,7 +1645,10 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
                 } else if tok.starts_with("time-") {
                     let mut pair = vec![tok];
                     idx += 1;
-                    if let Some(&t2) = page_out.get(idx).filter(|s| s.starts_with("time-") && **s != tok) {
+                    if let Some(&t2) = page_out
+                        .get(idx)
+                        .filter(|s| s.starts_with("time-") && **s != tok)
+                    {
                         pair.push(t2);
                         idx += 1;
                     }
@@ -1695,11 +1729,7 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
             }
             if matches!(
                 tok,
-                "<fret-grid>"
-                    | "<tempo-eq>"
-                    | "key-custom-open"
-                    | "<harm-open>"
-                    | "<tempo-open>"
+                "<fret-grid>" | "<tempo-eq>" | "key-custom-open" | "<harm-open>" | "<tempo-open>"
             ) {
                 let closer = match tok {
                     "<fret-grid>" => "</fret-grid>",
@@ -1762,7 +1792,10 @@ pub fn stitch_pages_bekern(pages: &[&str]) -> String {
             } else if tok.starts_with("time-") {
                 let mut pair = vec![tok];
                 idx += 1;
-                if let Some(&t2) = page_out.get(idx).filter(|s| s.starts_with("time-") && **s != tok) {
+                if let Some(&t2) = page_out
+                    .get(idx)
+                    .filter(|s| s.starts_with("time-") && **s != tok)
+                {
                     pair.push(t2);
                     idx += 1;
                 }
@@ -1880,7 +1913,11 @@ fn emit_rest_with_v4(
     // cross-bar spills on triplet-grid late entries). Record `mark` and
     // truncate `out` on error to avoid staging into a separate Vec.
     let mark = out.len();
-    let table = if v4 { DURATION_TABLE_V4 } else { DURATION_TABLE };
+    let table = if v4 {
+        DURATION_TABLE_V4
+    } else {
+        DURATION_TABLE
+    };
     let mut rem = written;
     while rem > tol {
         // Match within the tolerance: quantum-rounded values land on
@@ -1893,8 +1930,7 @@ fn emit_rest_with_v4(
         // gaps under nested brackets (ds0134: 0.498 vs an eighth under
         // a (3,2) wrapper). Decoded timing shifts stay within one
         // gap-space quantum either way.
-        let Some(&(typ, val, dots)) = table.iter().find(|(_, v, _)| *v <= rem + tol)
-        else {
+        let Some(&(typ, val, dots)) = table.iter().find(|(_, v, _)| *v <= rem + tol) else {
             // Greedy is stuck with a sub-128th remainder (failure implies
             // `rem < 128th - tol`: anything larger would have matched the
             // 128th row). Inside a real tuplet span this is quantum dust
@@ -1932,7 +1968,9 @@ fn emit_rest_with_v4(
 /// gap times this.
 fn span_scale_an(open: &TupletSpans, key: (u32, u32)) -> f64 {
     open.get(&key).map_or(1.0, |s| {
-        s.iter().map(|((a, n), _, _)| *a as f64 / *n as f64).product()
+        s.iter()
+            .map(|((a, n), _, _)| *a as f64 / *n as f64)
+            .product()
     })
 }
 
@@ -2334,10 +2372,7 @@ fn to_bekern_inner(
 ) -> Result<(Vec<String>, usize), String> {
     let v2 = matches!(
         dialect,
-        BekernDialect::V2
-            | BekernDialect::Full
-            | BekernDialect::FullV4
-            | BekernDialect::FullV5
+        BekernDialect::V2 | BekernDialect::Full | BekernDialect::FullV4 | BekernDialect::FullV5
     );
     let full = matches!(
         dialect,
@@ -2357,7 +2392,13 @@ fn to_bekern_inner(
                     if v4 {
                         if matches!(
                             gs.as_str(),
-                            "brace" | "bracket" | "barline" | "square" | "line" | "group-none" | "none"
+                            "brace"
+                                | "bracket"
+                                | "barline"
+                                | "square"
+                                | "line"
+                                | "group-none"
+                                | "none"
                         ) {
                             out.push("<group>".to_string());
                             out.push(if gs == "none" {
@@ -2482,8 +2523,10 @@ fn to_bekern_inner(
         std::collections::HashMap::new();
     let mut skipped_time: std::collections::HashMap<(u32, u32), (u32, u32)> =
         std::collections::HashMap::new();
-    let mut skipped_time_v4: std::collections::HashMap<(u32, u32), (Option<String>, Option<String>)> =
-        std::collections::HashMap::new();
+    let mut skipped_time_v4: std::collections::HashMap<
+        (u32, u32),
+        (Option<String>, Option<String>),
+    > = std::collections::HashMap::new();
     let mut skipped_dyn: std::collections::HashMap<(u32, u32), Vec<String>> =
         std::collections::HashMap::new();
     let mut skipped_v4_dyns: std::collections::HashMap<(u32, u32), Vec<String>> =
@@ -2531,8 +2574,8 @@ fn to_bekern_inner(
         std::collections::HashMap::new();
     let mut skipped_v4_dirs: std::collections::HashMap<(u32, u32), Vec<String>> =
         std::collections::HashMap::new();
-    let mut skipped_text_spans: std::collections::HashMap<(u32, u32), Vec<(String, String, f64)>> =
-        std::collections::HashMap::new();
+    type SkippedTextSpansMap = std::collections::HashMap<(u32, u32), Vec<(String, String, f64)>>;
+    let mut skipped_text_spans: SkippedTextSpansMap = std::collections::HashMap::new();
     let mut stash_skipped = |e: &BekernNote| {
         let ms = (e.measure, e.staff);
         if let Some(c) = e.clef_change {
@@ -2557,7 +2600,11 @@ fn to_bekern_inner(
         } else if let Some(d) = &e.dynamic {
             skipped_dyn.entry(ms).or_default().push(d.clone());
         }
-        if !(full && e.full.as_deref().is_some_and(|f| !f.numbered_hairpins.is_empty())) {
+        if !(full
+            && e.full
+                .as_deref()
+                .is_some_and(|f| !f.numbered_hairpins.is_empty()))
+        {
             if v2 && !e.extra_hairpins.is_empty() {
                 skipped_hairpin
                     .entry(ms)
@@ -2565,10 +2612,7 @@ fn to_bekern_inner(
                     .extend(e.extra_hairpins.iter().cloned());
             }
             if let Some(h) = &e.hairpin {
-                skipped_hairpin
-                    .entry(ms)
-                    .or_default()
-                    .push(h.clone());
+                skipped_hairpin.entry(ms).or_default().push(h.clone());
             }
         }
         if let Some(o) = &e.ottava {
@@ -2655,15 +2699,9 @@ fn to_bekern_inner(
                 if !ef.v4_directions.is_empty() {
                     for d in &ef.v4_directions {
                         if is_v4_nav_dir(d) {
-                            skipped_v4_nav
-                                .entry(e.measure)
-                                .or_default()
-                                .push(d.clone());
+                            skipped_v4_nav.entry(e.measure).or_default().push(d.clone());
                         } else {
-                            skipped_v4_dirs
-                                .entry(ms)
-                                .or_default()
-                                .push(d.clone());
+                            skipped_v4_dirs.entry(ms).or_default().push(d.clone());
                         }
                     }
                 }
@@ -3024,58 +3062,52 @@ fn to_bekern_inner(
                 out.push(format!("multirest-{mr}"));
             }
             if v4 {
-                let has_dc_compound = skipped_v4_nav
-                    .get(&e.measure)
-                    .is_some_and(|v| v.iter().any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda"))
-                    || e.full.as_deref().is_some_and(|ef| {
-                        ef.v4_directions
-                            .iter()
-                            .any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda")
-                    });
-                let has_ds_compound = skipped_v4_nav
-                    .get(&e.measure)
-                    .is_some_and(|v| {
-                        v.iter().any(|d| {
-                            matches!(
-                                d.as_str(),
-                                "nav-ds-al-fine"
-                                    | "nav-ds-al-coda"
-                                    | "nav-dss-al-fine"
-                                    | "nav-dss-al-coda"
-                                    | "nav-ds-al-double-coda"
-                            )
-                        })
+                let has_dc_compound = skipped_v4_nav.get(&e.measure).is_some_and(|v| {
+                    v.iter()
+                        .any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda")
+                }) || e.full.as_deref().is_some_and(|ef| {
+                    ef.v4_directions
+                        .iter()
+                        .any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda")
+                });
+                let has_ds_compound = skipped_v4_nav.get(&e.measure).is_some_and(|v| {
+                    v.iter().any(|d| {
+                        matches!(
+                            d.as_str(),
+                            "nav-ds-al-fine"
+                                | "nav-ds-al-coda"
+                                | "nav-dss-al-fine"
+                                | "nav-dss-al-coda"
+                                | "nav-ds-al-double-coda"
+                        )
                     })
-                    || e.full.as_deref().is_some_and(|ef| {
-                        ef.v4_directions.iter().any(|d| {
-                            matches!(
-                                d.as_str(),
-                                "nav-ds-al-fine"
-                                    | "nav-ds-al-coda"
-                                    | "nav-dss-al-fine"
-                                    | "nav-dss-al-coda"
-                                    | "nav-ds-al-double-coda"
-                            )
-                        })
-                    });
-                let has_fine_compound = skipped_v4_nav
-                    .get(&e.measure)
-                    .is_some_and(|v| {
-                        v.iter().any(|d| {
-                            matches!(
-                                d.as_str(),
-                                "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
-                            )
-                        })
+                }) || e.full.as_deref().is_some_and(|ef| {
+                    ef.v4_directions.iter().any(|d| {
+                        matches!(
+                            d.as_str(),
+                            "nav-ds-al-fine"
+                                | "nav-ds-al-coda"
+                                | "nav-dss-al-fine"
+                                | "nav-dss-al-coda"
+                                | "nav-ds-al-double-coda"
+                        )
                     })
-                    || e.full.as_deref().is_some_and(|ef| {
-                        ef.v4_directions.iter().any(|d| {
-                            matches!(
-                                d.as_str(),
-                                "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
-                            )
-                        })
-                    });
+                });
+                let has_fine_compound = skipped_v4_nav.get(&e.measure).is_some_and(|v| {
+                    v.iter().any(|d| {
+                        matches!(
+                            d.as_str(),
+                            "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
+                        )
+                    })
+                }) || e.full.as_deref().is_some_and(|ef| {
+                    ef.v4_directions.iter().any(|d| {
+                        matches!(
+                            d.as_str(),
+                            "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
+                        )
+                    })
+                });
                 let has_double_segno = skipped_v4_nav
                     .get(&e.measure)
                     .is_some_and(|v| v.iter().any(|d| d == "segno-double"))
@@ -3134,7 +3166,8 @@ fn to_bekern_inner(
                 }
             }
             if let Some(ef) = e.full.as_deref() {
-                let mut collected: Vec<(String, String, f64)> = Vec::with_capacity(ef.text_spans.len());
+                let mut collected: Vec<(String, String, f64)> =
+                    Vec::with_capacity(ef.text_spans.len());
                 for (si, (tag, text)) in ef.text_spans.iter().enumerate() {
                     let off = if tag == "<harm>" {
                         ef.harm_offsets
@@ -3184,67 +3217,61 @@ fn to_bekern_inner(
                     out.push(format!("multirest-{mr}"));
                 }
                 let has_dc_compound = v4
-                    && (skipped_v4_nav
-                        .get(&e.measure)
-                        .is_some_and(|v| v.iter().any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda"))
-                        || e.full.as_deref().is_some_and(|ef| {
-                            ef.v4_directions
-                                .iter()
-                                .any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda")
-                        }));
+                    && (skipped_v4_nav.get(&e.measure).is_some_and(|v| {
+                        v.iter()
+                            .any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda")
+                    }) || e.full.as_deref().is_some_and(|ef| {
+                        ef.v4_directions
+                            .iter()
+                            .any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda")
+                    }));
                 let has_ds_compound = v4
-                    && (skipped_v4_nav
-                        .get(&e.measure)
-                        .is_some_and(|v| {
-                            v.iter().any(|d| {
-                                matches!(
-                                    d.as_str(),
-                                    "nav-ds-al-fine"
-                                        | "nav-ds-al-coda"
-                                        | "nav-dss-al-fine"
-                                        | "nav-dss-al-coda"
-                                        | "nav-ds-al-double-coda"
-                                )
-                            })
+                    && (skipped_v4_nav.get(&e.measure).is_some_and(|v| {
+                        v.iter().any(|d| {
+                            matches!(
+                                d.as_str(),
+                                "nav-ds-al-fine"
+                                    | "nav-ds-al-coda"
+                                    | "nav-dss-al-fine"
+                                    | "nav-dss-al-coda"
+                                    | "nav-ds-al-double-coda"
+                            )
                         })
-                        || e.full.as_deref().is_some_and(|ef| {
-                            ef.v4_directions.iter().any(|d| {
-                                matches!(
-                                    d.as_str(),
-                                    "nav-ds-al-fine"
-                                        | "nav-ds-al-coda"
-                                        | "nav-dss-al-fine"
-                                        | "nav-dss-al-coda"
-                                        | "nav-ds-al-double-coda"
-                                )
-                            })
-                        }));
+                    }) || e.full.as_deref().is_some_and(|ef| {
+                        ef.v4_directions.iter().any(|d| {
+                            matches!(
+                                d.as_str(),
+                                "nav-ds-al-fine"
+                                    | "nav-ds-al-coda"
+                                    | "nav-dss-al-fine"
+                                    | "nav-dss-al-coda"
+                                    | "nav-ds-al-double-coda"
+                            )
+                        })
+                    }));
                 let has_fine_compound = v4
-                    && (skipped_v4_nav
-                        .get(&e.measure)
-                        .is_some_and(|v| {
-                            v.iter().any(|d| {
-                                matches!(
-                                    d.as_str(),
-                                    "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
-                                )
-                            })
+                    && (skipped_v4_nav.get(&e.measure).is_some_and(|v| {
+                        v.iter().any(|d| {
+                            matches!(
+                                d.as_str(),
+                                "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
+                            )
                         })
-                        || e.full.as_deref().is_some_and(|ef| {
-                            ef.v4_directions.iter().any(|d| {
-                                matches!(
-                                    d.as_str(),
-                                    "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
-                                )
-                            })
-                        }));
+                    }) || e.full.as_deref().is_some_and(|ef| {
+                        ef.v4_directions.iter().any(|d| {
+                            matches!(
+                                d.as_str(),
+                                "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
+                            )
+                        })
+                    }));
                 let has_double_segno = v4
                     && (skipped_v4_nav
                         .get(&e.measure)
                         .is_some_and(|v| v.iter().any(|d| d == "segno-double"))
-                        || e.full
-                            .as_deref()
-                            .is_some_and(|ef| ef.v4_directions.iter().any(|d| d == "segno-double")));
+                        || e.full.as_deref().is_some_and(|ef| {
+                            ef.v4_directions.iter().any(|d| d == "segno-double")
+                        }));
                 let has_double_coda = v4
                     && (skipped_v4_nav
                         .get(&e.measure)
@@ -3395,10 +3422,7 @@ fn to_bekern_inner(
                 out.push("<inst-change>".to_string());
                 emitted_inst_change = true;
             }
-            if !emitted_inst_change
-                && e.full
-                    .as_deref()
-                    .is_some_and(|ef| ef.inst_change.is_some())
+            if !emitted_inst_change && e.full.as_deref().is_some_and(|ef| ef.inst_change.is_some())
             {
                 out.push("<inst-change>".to_string());
             }
@@ -3457,18 +3481,13 @@ fn to_bekern_inner(
                             && (!v4
                                 || (h.full.as_deref().and_then(|f| f.time_symbol.as_deref())
                                     == tsym.as_deref()
-                                    && h.full.as_deref().and_then(|f| f.time_beats_expr.as_deref())
+                                    && h.full
+                                        .as_deref()
+                                        .and_then(|f| f.time_beats_expr.as_deref())
                                         == tex.as_deref()))
                     });
                     if !matches_open {
-                        emit_time_tokens(
-                            &mut out,
-                            b,
-                            t,
-                            tsym.as_deref(),
-                            tex.as_deref(),
-                            v4,
-                        );
+                        emit_time_tokens(&mut out, b, t, tsym.as_deref(), tex.as_deref(), v4);
                     }
                 }
                 if let Some((b, t)) = e.time_change {
@@ -3479,7 +3498,9 @@ fn to_bekern_inner(
                             && (!v4
                                 || (h.full.as_deref().and_then(|f| f.time_symbol.as_deref())
                                     == tsym
-                                    && h.full.as_deref().and_then(|f| f.time_beats_expr.as_deref())
+                                    && h.full
+                                        .as_deref()
+                                        .and_then(|f| f.time_beats_expr.as_deref())
                                         == tex))
                     });
                     if !matches_open {
@@ -3514,7 +3535,11 @@ fn to_bekern_inner(
                     if let Some(nh) = skipped_num_hp.remove(&ms) {
                         out.extend(nh);
                     }
-                    if let Some(ef) = e.full.as_deref().filter(|f| !f.numbered_hairpins.is_empty()) {
+                    if let Some(ef) = e
+                        .full
+                        .as_deref()
+                        .filter(|f| !f.numbered_hairpins.is_empty())
+                    {
                         out.extend(ef.numbered_hairpins.iter().cloned());
                     } else {
                         out.extend(e.extra_hairpins.iter().cloned());
@@ -3565,14 +3590,15 @@ fn to_bekern_inner(
                     if let Some(o15) = skipped_ott15.remove(&ms) {
                         out.extend(o15);
                     }
-                    let has_pedal_line = v4
-                        && v4_inline_dirs
-                            .iter()
-                            .any(|d| d.starts_with("pedal-line-"));
+                    let has_pedal_line =
+                        v4 && v4_inline_dirs.iter().any(|d| d.starts_with("pedal-line-"));
                     if let Some(peds) = skipped_pedals.remove(&ms) {
                         for p in peds {
                             if has_pedal_line
-                                && matches!(p.as_str(), "pedal-start" | "pedal-change" | "pedal-stop")
+                                && matches!(
+                                    p.as_str(),
+                                    "pedal-start" | "pedal-change" | "pedal-stop"
+                                )
                             {
                                 continue;
                             }
@@ -3583,7 +3609,10 @@ fn to_bekern_inner(
                         out.extend(ef.ottava_15.iter().cloned());
                         for p in &ef.pedals {
                             if has_pedal_line
-                                && matches!(p.as_str(), "pedal-start" | "pedal-change" | "pedal-stop")
+                                && matches!(
+                                    p.as_str(),
+                                    "pedal-start" | "pedal-change" | "pedal-stop"
+                                )
                             {
                                 continue;
                             }
@@ -3918,9 +3947,9 @@ fn to_bekern_inner(
                     let already_matches = top.is_some_and(|(tr, tn, _)| {
                         tn == num
                             && (tr == ratio
-                                || open
-                                    .get(&key)
-                                    .is_some_and(|s| reduce_ratio(span_scale_rat(s)) == reduce_ratio(ratio)))
+                                || open.get(&key).is_some_and(|s| {
+                                    reduce_ratio(span_scale_rat(s)) == reduce_ratio(ratio)
+                                }))
                     });
                     if already_matches {
                         continue;
@@ -4119,7 +4148,12 @@ fn to_bekern_inner(
             } else if let Some(nh) = &f.notehead {
                 if matches!(
                     nh.as_str(),
-                    "nh-x" | "nh-diamond" | "nh-slash" | "nh-triangle" | "nh-circle-x" | "nh-square"
+                    "nh-x"
+                        | "nh-diamond"
+                        | "nh-slash"
+                        | "nh-triangle"
+                        | "nh-circle-x"
+                        | "nh-square"
                 ) {
                     out.push(nh.clone());
                 }
@@ -4133,10 +4167,7 @@ fn to_bekern_inner(
                 out.push(format!("fret-{fr}"));
             }
             if f.tab_bend {
-                let has_v4_bend = v4
-                    && f.v4_articulations
-                        .iter()
-                        .any(|a| a.starts_with("bend-"));
+                let has_v4_bend = v4 && f.v4_articulations.iter().any(|a| a.starts_with("bend-"));
                 if !has_v4_bend {
                     out.push("bend".to_string());
                 }
@@ -4160,7 +4191,8 @@ fn to_bekern_inner(
                     out.push("slur-1-close".to_string());
                 }
             }
-            let has_marcato = ef.is_some_and(|f| f.full_articulations.iter().any(|a| a == "marcato"));
+            let has_marcato =
+                ef.is_some_and(|f| f.full_articulations.iter().any(|a| a == "marcato"));
             let has_v4_fermata = v4
                 && ef.is_some_and(|f| {
                     f.v4_articulations.iter().any(|a| {
@@ -4214,7 +4246,8 @@ fn to_bekern_inner(
                 out.push(a.clone());
             }
             if let Some(f) = ef {
-                let has_v4_breath_tick = v4 && f.v4_articulations.iter().any(|a| a == "breath-tick");
+                let has_v4_breath_tick =
+                    v4 && f.v4_articulations.iter().any(|a| a == "breath-tick");
                 let has_v4_trem = v4
                     && f.v4_articulations
                         .iter()
@@ -4235,9 +4268,14 @@ fn to_bekern_inner(
                         .iter()
                         .any(|a| matches!(a.as_str(), "arp-non-top" | "arp-non-bot"));
                 let has_v4_slide_open = v4 && f.v4_articulations.iter().any(|a| a == "slide-open");
-                let has_v4_slide_close = v4 && f.v4_articulations.iter().any(|a| a == "slide-close");
-                let has_v4_del_turn = v4 && f.v4_articulations.iter().any(|a| a == "orn-turn-delayed");
-                let has_v4_del_turn_inv = v4 && f.v4_articulations.iter().any(|a| a == "orn-turn-delayed-inv");
+                let has_v4_slide_close =
+                    v4 && f.v4_articulations.iter().any(|a| a == "slide-close");
+                let has_v4_del_turn =
+                    v4 && f.v4_articulations.iter().any(|a| a == "orn-turn-delayed");
+                let has_v4_del_turn_inv = v4
+                    && f.v4_articulations
+                        .iter()
+                        .any(|a| a == "orn-turn-delayed-inv");
                 for a in &f.full_articulations {
                     if (has_v4_breath_tick && a == "breath")
                         || (has_v4_trem && a == "tremolo-3")
@@ -4315,10 +4353,11 @@ fn to_bekern_inner(
             // Collect Layer 3 anchored lyrics keyed by 0-based system note index.
             if let Some(f) = ef {
                 for (verse, syl, text) in &f.lyrics {
-                    sys_lyrics
-                        .entry(*verse)
-                        .or_default()
-                        .push((sys_note_idx, syl.clone(), text.clone()));
+                    sys_lyrics.entry(*verse).or_default().push((
+                        sys_note_idx,
+                        syl.clone(),
+                        text.clone(),
+                    ));
                 }
             }
             sys_note_idx += 1;
@@ -4943,8 +4982,11 @@ fn extract_gt_sidecar_inner(
                                         }
                                         break;
                                     }
-                                    let open_end = inner.find('>').map(|q| q + 1).unwrap_or(inner.len());
-                                    let child_hidden = super::musicxml_import::is_hidden_element(&inner[..open_end]);
+                                    let open_end =
+                                        inner.find('>').map(|q| q + 1).unwrap_or(inner.len());
+                                    let child_hidden = super::musicxml_import::is_hidden_element(
+                                        &inner[..open_end],
+                                    );
                                     let name: String = inner[1..]
                                         .chars()
                                         .take_while(|c| {
@@ -6314,10 +6356,7 @@ mod tests {
             .text_directions
             .iter()
             .any(|t| t.kind == "words" && t.text == "Rock & Roll B♭"));
-        assert!(!sc
-            .text_directions
-            .iter()
-            .any(|t| t.text == "HiddenDir"));
+        assert!(!sc.text_directions.iter().any(|t| t.text == "HiddenDir"));
         assert!(sc
             .text_directions
             .iter()
@@ -6662,11 +6701,17 @@ mod tests {
         // and 3 distinct (part, voice) streams in measure 1.
         assert_eq!(dec_unmerged.parts.len(), 2);
         assert_eq!(
-            (dec_unmerged.parts[0].clef_sign, dec_unmerged.parts[0].clef_line),
+            (
+                dec_unmerged.parts[0].clef_sign,
+                dec_unmerged.parts[0].clef_line
+            ),
             (Some('G'), Some(2))
         );
         assert_eq!(
-            (dec_unmerged.parts[1].clef_sign, dec_unmerged.parts[1].clef_line),
+            (
+                dec_unmerged.parts[1].clef_sign,
+                dec_unmerged.parts[1].clef_line
+            ),
             (Some('F'), Some(4))
         );
         let part_voices_m1: std::collections::BTreeSet<(usize, u32)> = dec_unmerged
@@ -6792,8 +6837,12 @@ mod tests {
         let dec = super::super::decode::decode_bekern_unmerged(&toks.join(" ")).unwrap();
         let (score, mut losses) = super::super::parse_score(&dec).unwrap();
         let out_xml = super::super::to_musicxml(&score, &mut losses);
-        assert!(out_xml.contains("<clef><sign>F</sign><line>4</line><clef-octave-change>-1</clef-octave-change></clef>"));
-        assert!(out_xml.contains("<clef><sign>F</sign><line>4</line><clef-octave-change>1</clef-octave-change></clef>"));
+        assert!(out_xml.contains(
+            "<clef><sign>F</sign><line>4</line><clef-octave-change>-1</clef-octave-change></clef>"
+        ));
+        assert!(out_xml.contains(
+            "<clef><sign>F</sign><line>4</line><clef-octave-change>1</clef-octave-change></clef>"
+        ));
         let mscx = super::super::to_mscx(&score, &mut losses);
         assert!(mscx.contains("<concertClefType>F8vb</concertClefType>"));
         assert!(mscx.contains("<concertClefType>F8va</concertClefType>"));
@@ -6869,8 +6918,7 @@ mod tests {
     </measure>
   </part>
 </score-partwise>"#;
-        let headers_m2 =
-            super::super::musicxml_import::staff_headers_at_measure(xml, 2).unwrap();
+        let headers_m2 = super::super::musicxml_import::staff_headers_at_measure(xml, 2).unwrap();
         let events_m2: Vec<_> = super::super::musicxml_import::bekern_events(xml)
             .unwrap()
             .into_iter()
@@ -6928,9 +6976,16 @@ mod tests {
         let (toks, _) = super::to_bekern_full(&events, &headers).unwrap();
         let joined = toks.join(" ");
         let staff_pos = joined.find("<staff>").expect("expected <staff>");
-        let inst_pos = joined.find("<inst-change>").expect("expected <inst-change>");
-        let tr_pos = joined.find("<transpose> -1 -2").expect("expected <transpose> -1 -2");
-        assert!(inst_pos > staff_pos, "inst-change leaked to staff 1: {joined}");
+        let inst_pos = joined
+            .find("<inst-change>")
+            .expect("expected <inst-change>");
+        let tr_pos = joined
+            .find("<transpose> -1 -2")
+            .expect("expected <transpose> -1 -2");
+        assert!(
+            inst_pos > staff_pos,
+            "inst-change leaked to staff 1: {joined}"
+        );
         assert!(tr_pos > staff_pos, "transpose leaked to staff 1: {joined}");
     }
 
@@ -6963,7 +7018,8 @@ mod tests {
 
     #[test]
     fn stitch_pages_text_span_with_word_bar_does_not_break_out() {
-        let p1 = "clef-G-2 key+0 time-4-4 voice-1 whole C 5 <dir> @0 next bar key+5 </text_span> bar";
+        let p1 =
+            "clef-G-2 key+0 time-4-4 voice-1 whole C 5 <dir> @0 next bar key+5 </text_span> bar";
         let p2 = "clef-G-2 voice-1 whole D 5 bar-light-heavy";
         let stitched = super::stitch_pages_bekern(&[p1, p2]);
         let parts: Vec<&str> = stitched.split("<page>").collect();
@@ -7023,11 +7079,26 @@ mod tests {
         let hds = super::super::musicxml_import::staff_headers(xml).unwrap();
         let (toks, _) = super::to_bekern_v4(&evs, &hds).unwrap();
         let joined = toks.join(" ");
-        assert!(toks.iter().any(|t| t == "nav-dc-al-fine"), "missing nav-dc-al-fine: {joined}");
-        assert!(toks.iter().any(|t| t == "nav-ds-al-fine"), "missing nav-ds-al-fine: {joined}");
-        assert!(!toks.iter().any(|t| t == "Fine"), "phantom Fine emitted: {joined}");
-        assert!(!toks.iter().any(|t| t == "D.C."), "phantom D.C. emitted: {joined}");
-        assert!(!toks.iter().any(|t| t == "D.S."), "phantom D.S. emitted: {joined}");
+        assert!(
+            toks.iter().any(|t| t == "nav-dc-al-fine"),
+            "missing nav-dc-al-fine: {joined}"
+        );
+        assert!(
+            toks.iter().any(|t| t == "nav-ds-al-fine"),
+            "missing nav-ds-al-fine: {joined}"
+        );
+        assert!(
+            !toks.iter().any(|t| t == "Fine"),
+            "phantom Fine emitted: {joined}"
+        );
+        assert!(
+            !toks.iter().any(|t| t == "D.C."),
+            "phantom D.C. emitted: {joined}"
+        );
+        assert!(
+            !toks.iter().any(|t| t == "D.S."),
+            "phantom D.S. emitted: {joined}"
+        );
     }
 
     #[test]
@@ -7093,7 +7164,10 @@ mod tests {
             joined.contains("time-open 3 2 time-slash 4 time-close"),
             "missing decomposed 32/4 meter: {joined}"
         );
-        assert!(toks.iter().any(|t| t == "maxima"), "missing maxima: {joined}");
+        assert!(
+            toks.iter().any(|t| t == "maxima"),
+            "missing maxima: {joined}"
+        );
         assert!(toks.iter().any(|t| t == "longa"), "missing longa: {joined}");
         assert_eq!(
             toks.iter().filter(|t| t.as_str() == "256th").count(),
@@ -7144,9 +7218,18 @@ mod tests {
         let hds = super::super::musicxml_import::staff_headers(xml).unwrap();
         let (toks, _) = super::to_bekern_v4(&evs, &hds).unwrap();
         let joined = toks.join(" ");
-        assert!(joined.contains("tup-open-3:2"), "missing outer 3:2: {joined}");
-        assert!(joined.contains("tup-open-5:4"), "missing relative inner 5:4: {joined}");
-        assert!(!joined.contains("tup-open-15:8"), "should decompose nested 15:8 under 3:2 to 5:4: {joined}");
+        assert!(
+            joined.contains("tup-open-3:2"),
+            "missing outer 3:2: {joined}"
+        );
+        assert!(
+            joined.contains("tup-open-5:4"),
+            "missing relative inner 5:4: {joined}"
+        );
+        assert!(
+            !joined.contains("tup-open-15:8"),
+            "should decompose nested 15:8 under 3:2 to 5:4: {joined}"
+        );
         assert_eq!(
             toks.iter().filter(|t| t.as_str() == "tup-close").count(),
             2,
@@ -7169,7 +7252,13 @@ mod tests {
         let (v1_toks, _) = super::to_bekern(&evs, &hds).unwrap();
         assert!(v1_toks.iter().any(|t| t == "tuplet-start-3-2"));
         assert!(v1_toks.iter().any(|t| t == "tuplet-start-5-4"));
-        assert_eq!(v1_toks.iter().filter(|t| t.as_str() == "tuplet-stop").count(), 2);
+        assert_eq!(
+            v1_toks
+                .iter()
+                .filter(|t| t.as_str() == "tuplet-stop")
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -7201,9 +7290,18 @@ mod tests {
         let hds = super::super::musicxml_import::staff_headers(xml).unwrap();
         let (toks_v4, _) = super::to_bekern_v4(&evs, &hds).unwrap();
         let joined = toks_v4.join(" ");
-        assert!(toks_v4.iter().any(|t| t == "dyn-sp"), "missing dyn-sp: {joined}");
-        assert!(toks_v4.iter().any(|t| t == "dyn-spp"), "missing dyn-spp: {joined}");
-        assert!(toks_v4.iter().any(|t| t == "dyn-sff"), "missing dyn-sff: {joined}");
+        assert!(
+            toks_v4.iter().any(|t| t == "dyn-sp"),
+            "missing dyn-sp: {joined}"
+        );
+        assert!(
+            toks_v4.iter().any(|t| t == "dyn-spp"),
+            "missing dyn-spp: {joined}"
+        );
+        assert!(
+            toks_v4.iter().any(|t| t == "dyn-sff"),
+            "missing dyn-sff: {joined}"
+        );
         assert!(
             toks_v4.iter().any(|t| t == "bar-rest-hidden"),
             "missing bar-rest-hidden in v4: {joined}"
@@ -7219,14 +7317,26 @@ mod tests {
         assert!(!toks_v3.iter().any(|t| t == "bar-rest-hidden"));
 
         // Full roundtrip: v4 bekern -> decode -> MusicXML -> re-import -> v4 bekern.
-        let dec = super::super::decode::decode_bekern(&joined).expect("decode v4 sp/spp/sff/bar-rest-hidden");
+        let dec = super::super::decode::decode_bekern(&joined)
+            .expect("decode v4 sp/spp/sff/bar-rest-hidden");
         let (sc, mut losses) = super::super::parse_score(&dec).expect("parse score");
         let out_xml = super::super::to_musicxml(&sc, &mut losses);
-        assert!(out_xml.contains("<other-dynamics>sp</other-dynamics>"), "XML:\n{out_xml}");
-        assert!(out_xml.contains("<other-dynamics>spp</other-dynamics>"), "XML:\n{out_xml}");
-        assert!(out_xml.contains("<other-dynamics>sff</other-dynamics>"), "XML:\n{out_xml}");
         assert!(
-            out_xml.contains("<note print-object=\"no\" print-spacing=\"yes\">\n        <rest measure=\"yes\"/>"),
+            out_xml.contains("<other-dynamics>sp</other-dynamics>"),
+            "XML:\n{out_xml}"
+        );
+        assert!(
+            out_xml.contains("<other-dynamics>spp</other-dynamics>"),
+            "XML:\n{out_xml}"
+        );
+        assert!(
+            out_xml.contains("<other-dynamics>sff</other-dynamics>"),
+            "XML:\n{out_xml}"
+        );
+        assert!(
+            out_xml.contains(
+                "<note print-object=\"no\" print-spacing=\"yes\">\n        <rest measure=\"yes\"/>"
+            ),
             "roundtrip XML lost hidden bar-rest:\n{out_xml}"
         );
         let evs2 = super::super::musicxml_import::bekern_events(&out_xml).unwrap();
@@ -7296,7 +7406,9 @@ mod tests {
         let p2_out = pages[1].trim();
         let p4_out = pages[3].trim();
         assert!(
-            !p2_out.contains("Flute </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4 <transpose>"),
+            !p2_out.contains(
+                "Flute </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4 <transpose>"
+            ),
             "expanding 13->14 Page 2 must not inject Page 1 slot-8 transpose onto Flute: {p2_out}"
         );
         assert!(

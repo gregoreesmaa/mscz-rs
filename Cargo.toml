@@ -18,7 +18,8 @@ default = ["cli", "bekern", "lattice"]
 cli = ["dep:clap", "dep:serde_json", "bekern", "lattice"]
 bekern = []
 lattice = ["dep:serde_json"]
-wasm = ["bekern"]
+wasm = ["bekern", "dep:serde_json"]
+ffi = ["bekern", "dep:serde_json"]
 
 [lib]
 name = "mscz"
@@ -45,3 +46,11 @@ serde_json = "1"
 
 [package.metadata.docs.rs]
 all-features = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -46,6 +46,15 @@ jobs:
       - name: Run tests (no default features)
         run: cargo test --no-default-features
 
+      - name: Run library tests (ffi feature)
+        run: cargo test --features ffi --lib
+
+      - name: Check host target (wasm feature, no default features)
+        run: cargo check --no-default-features --features wasm
+
+      - name: Check host target (ffi feature, no default features)
+        run: cargo check --no-default-features --features ffi
+
       - name: Build docs (warnings denied)
         env:
           RUSTDOCFLAGS: "-D warnings"

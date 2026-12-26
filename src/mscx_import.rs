@@ -239,15 +239,15 @@ fn direct_children(body: &str) -> Vec<XmlChild<'_>> {
         };
         let lt = pos + rel;
         let rem = &body[lt..];
-        if rem.starts_with("<!--") {
-            if let Some(ec) = rem[4..].find("-->") {
+        if let Some(after_comment) = rem.strip_prefix("<!--") {
+            if let Some(ec) = after_comment.find("-->") {
                 pos = lt + 4 + ec + 3;
                 continue;
             }
             break;
         }
-        if rem.starts_with("<?") {
-            if let Some(ec) = rem[2..].find("?>") {
+        if let Some(after_pi) = rem.strip_prefix("<?") {
+            if let Some(ec) = after_pi.find("?>") {
                 pos = lt + 2 + ec + 2;
                 continue;
             }
@@ -671,7 +671,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
             }
             m_idx += 1;
             let meas_children = direct_children(ch.inner);
-            let meas_len_beats = attr_value(ch.attrs, "len").and_then(|s| parse_fraction_beats(&s));
+            let meas_len_beats = attr_value(ch.attrs, "len").and_then(parse_fraction_beats);
             let is_irregular = meas_children
                 .iter()
                 .any(|mc| mc.name == "irregular" && mc.inner.trim() != "0");
@@ -714,7 +714,10 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
             let nominal_barlen = cur_time.beats as f64 * 4.0 / cur_time.beat_type.max(1) as f64;
             let barlen = meas_len_beats.unwrap_or(nominal_barlen);
             let mut bar_advance = nominal_barlen;
-            if m_idx == 1 && barlen < nominal_barlen - 1e-6 && (is_irregular || meas_len_beats.is_some()) {
+            if m_idx == 1
+                && barlen < nominal_barlen - 1e-6
+                && (is_irregular || meas_len_beats.is_some())
+            {
                 let mf = attr_for(&mut p_measure_attrs, m_idx)
                     .full
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
@@ -756,13 +759,13 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                     Some(1) => format!("{sign}-{line}-8va"),
                                     _ => format!("{sign}-{line}"),
                                 };
-                                attr_for(&mut p_measure_attrs, m_idx)
-                                    .timed_events
-                                    .push(TimedEvent {
+                                attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                    TimedEvent {
                                         onset_beats: cursor,
                                         kind: "clef".to_string(),
                                         value: val,
-                                    });
+                                    },
+                                );
                             } else {
                                 let a = attr_for(&mut p_measure_attrs, m_idx);
                                 a.clef_sign = Some(sign);
@@ -782,13 +785,13 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                         score_key_fifths = Some(fifths);
                                     }
                                 } else if cursor > 1e-6 {
-                                    attr_for(&mut p_measure_attrs, m_idx)
-                                        .timed_events
-                                        .push(TimedEvent {
+                                    attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                        TimedEvent {
                                             onset_beats: cursor,
                                             kind: "key".to_string(),
                                             value: fifths.to_string(),
-                                        });
+                                        },
+                                    );
                                 } else {
                                     attr_for(&mut p_measure_attrs, m_idx).key_fifths = Some(fifths);
                                 }
@@ -805,13 +808,13 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                         .and_then(|s| s.parse::<u32>().ok()),
                                 ) {
                                     if n > 0 && d > 0 {
-                                        attr_for(&mut p_measure_attrs, m_idx)
-                                            .timed_events
-                                            .push(TimedEvent {
+                                        attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                            TimedEvent {
                                                 onset_beats: cursor,
                                                 kind: "time".to_string(),
                                                 value: format!("{n}-{d}"),
-                                            });
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -831,13 +834,13 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                         }
                         "Harmony" => {
                             if let Some(sym) = parse_harmony_symbol(vc.inner) {
-                                attr_for(&mut p_measure_attrs, m_idx)
-                                    .timed_events
-                                    .push(TimedEvent {
+                                attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                    TimedEvent {
                                         onset_beats: cursor,
                                         kind: "harmony".to_string(),
                                         value: sym,
-                                    });
+                                    },
+                                );
                             }
                         }
                         "Tempo" => {
@@ -855,13 +858,13 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 (None, None) => String::new(),
                             };
                             if !val.is_empty() {
-                                attr_for(&mut p_measure_attrs, m_idx)
-                                    .timed_events
-                                    .push(TimedEvent {
+                                attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                    TimedEvent {
                                         onset_beats: cursor,
                                         kind: "tempo".to_string(),
                                         value: val,
-                                    });
+                                    },
+                                );
                             }
                         }
                         "RehearsalMark" => {
@@ -869,13 +872,13 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 .map(|t| strip_inline_tags(&t))
                                 .filter(|s| !s.is_empty())
                             {
-                                attr_for(&mut p_measure_attrs, m_idx)
-                                    .timed_events
-                                    .push(TimedEvent {
+                                attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                    TimedEvent {
                                         onset_beats: cursor,
                                         kind: "reh".to_string(),
                                         value: txt,
-                                    });
+                                    },
+                                );
                             }
                         }
                         "Spanner" => {
@@ -922,13 +925,13 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                             "ottava"
                                         };
                                         open_ottava_kind = kind;
-                                        attr_for(&mut p_measure_attrs, m_idx)
-                                            .timed_events
-                                            .push(TimedEvent {
+                                        attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                            TimedEvent {
                                                 onset_beats: cursor,
                                                 kind: kind.to_string(),
                                                 value: sub,
-                                            });
+                                            },
+                                        );
                                     } else if has_prev {
                                         let sub_15 = sp_children
                                             .iter()
@@ -941,49 +944,47 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                             "ottava"
                                         };
                                         open_ottava_kind = "ottava";
-                                        attr_for(&mut p_measure_attrs, m_idx)
-                                            .timed_events
-                                            .push(TimedEvent {
+                                        attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                            TimedEvent {
                                                 onset_beats: cursor,
                                                 kind: kind.to_string(),
                                                 value: "stop".to_string(),
-                                            });
+                                            },
+                                        );
                                     }
                                 }
                                 "Pedal" => {
                                     if has_prev {
-                                        attr_for(&mut p_measure_attrs, m_idx)
-                                            .timed_events
-                                            .push(TimedEvent {
+                                        attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                            TimedEvent {
                                                 onset_beats: cursor,
                                                 kind: "pedal".to_string(),
                                                 value: "stop".to_string(),
-                                            });
+                                            },
+                                        );
                                     }
                                     if has_next {
-                                        attr_for(&mut p_measure_attrs, m_idx)
-                                            .timed_events
-                                            .push(TimedEvent {
+                                        attr_for(&mut p_measure_attrs, m_idx).timed_events.push(
+                                            TimedEvent {
                                                 onset_beats: cursor,
                                                 kind: "pedal".to_string(),
                                                 value: "start".to_string(),
-                                            });
+                                            },
+                                        );
                                     }
                                 }
-                                "Volta" => {
-                                    if has_next {
-                                        let ending = sp_children
-                                            .iter()
-                                            .find(|c| c.name == "Volta")
-                                            .and_then(|v| {
-                                                child_text(v.inner, "endings").or_else(|| {
-                                                    child_text(v.inner, "beginText")
-                                                        .map(|t| t.trim_end_matches('.').to_string())
-                                                })
+                                "Volta" if has_next => {
+                                    let ending = sp_children
+                                        .iter()
+                                        .find(|c| c.name == "Volta")
+                                        .and_then(|v| {
+                                            child_text(v.inner, "endings").or_else(|| {
+                                                child_text(v.inner, "beginText")
+                                                    .map(|t| t.trim_end_matches('.').to_string())
                                             })
-                                            .unwrap_or_else(|| "1".to_string());
-                                        attr_for(&mut p_measure_attrs, m_idx).volta = Some(ending);
-                                    }
+                                        })
+                                        .unwrap_or_else(|| "1".to_string());
+                                    attr_for(&mut p_measure_attrs, m_idx).volta = Some(ending);
                                 }
                                 _ => {}
                             }
@@ -1066,8 +1067,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 a.timed_events.push(TimedEvent {
                                     onset_beats: cursor,
                                     kind: "inst-change".to_string(),
-                                    value: inst_name
-                                        .unwrap_or_else(|| "inst-change".to_string()),
+                                    value: inst_name.unwrap_or_else(|| "inst-change".to_string()),
                                 });
                                 if let Some((dia, chr)) = tr {
                                     a.timed_events.push(TimedEvent {
@@ -1251,8 +1251,8 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
                                 else {
                                     continue;
                                 };
-                                let tpc_opt = child_text(cc.inner, "tpc")
-                                    .and_then(|s| s.parse::<i32>().ok());
+                                let tpc_opt =
+                                    child_text(cc.inner, "tpc").and_then(|s| s.parse::<i32>().ok());
                                 let pitch_str = mscx_pitch_string(midi, tpc_opt, cur_key);
                                 let note_cue = chord_cue
                                     || child_text(cc.inner, "small").as_deref() == Some("1");

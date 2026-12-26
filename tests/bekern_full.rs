@@ -1,6 +1,8 @@
 //! Comprehensive 4-layer `bekern-full` (Iter 16 Pillar 1) emission, decoding,
 //! MusicXML round-trip, and strict `v1`/`v2` backward-compatibility tests.
 
+#![cfg(feature = "bekern")]
+
 use mscz::{
     bekern::{to_bekern, to_bekern_full, to_bekern_v2, to_bekern_with_dialect, BekernDialect},
     decode::{decode_bekern, decode_bekern_lenient, decode_bekern_unmerged},
@@ -272,7 +274,9 @@ fn bekern_full_layer1_core_extensions_roundtrip() {
     assert!(xml.contains("<beam number=\"1\">end</beam>"));
     assert!(xml.contains("<beam number=\"1\">backward hook</beam>"));
     assert!(xml.contains("<beam number=\"1\">forward hook</beam>"));
-    assert!(xml.contains("<unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched>"));
+    assert!(xml.contains(
+        "<unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched>"
+    ));
     assert!(xml.contains("<notehead>x</notehead>"));
     assert!(xml.contains("<notehead>diamond</notehead>"));
     assert!(xml.contains("<notehead>slash</notehead>"));
@@ -501,7 +505,9 @@ fn bekern_full_layer3_anchored_lyrics_and_text_spans_roundtrip() {
     let s = toks.join(" ");
 
     // Lyrics & text spans must appear AFTER the final `bar` token (end-of-system).
-    let bar_pos = s.find(" bar ").expect("bar token before end-of-system text");
+    let bar_pos = s
+        .find(" bar ")
+        .expect("bar token before end-of-system text");
     let tail = &s[bar_pos..];
     for expected in [
         "<sys_lyr> v=1",
@@ -528,8 +534,12 @@ fn bekern_full_layer3_anchored_lyrics_and_text_spans_roundtrip() {
     let (score, mut losses) = parse_score(&input).expect("parse Layer 3 score");
     let xml = to_musicxml(&score, &mut losses);
     assert!(xml.contains("<lyric number=\"1\"><syllabic>begin</syllabic><text>Früh</text></lyric>"));
-    assert!(xml.contains("<lyric number=\"2\"><syllabic>single</syllabic><text>Spring</text><extend/></lyric>"));
-    assert!(xml.contains("<lyric number=\"1\"><syllabic>middle</syllabic><text>lings</text></lyric>"));
+    assert!(xml.contains(
+        "<lyric number=\"2\"><syllabic>single</syllabic><text>Spring</text><extend/></lyric>"
+    ));
+    assert!(
+        xml.contains("<lyric number=\"1\"><syllabic>middle</syllabic><text>lings</text></lyric>")
+    );
     assert!(xml.contains("<lyric number=\"1\"><syllabic>end</syllabic><text>lied</text></lyric>"));
     assert!(xml.contains("<rehearsal>A</rehearsal>"));
     assert!(xml.contains("<words>Allegro ma non troppo</words>"));
@@ -651,10 +661,22 @@ fn regression_r1_to_coda_stays_direction_and_xml_entities_roundtrip() {
     let events = bekern_events(xml).unwrap();
     let (toks, _) = to_bekern_full(&events, &headers).unwrap();
     let s = toks.join(" ");
-    assert!(!s.contains("<inst-change>"), "To Coda must not be <inst-change>: {s}");
-    assert!(s.contains("<dir> @0 To Coda </text_span>"), "missing To Coda dir: {s}");
-    assert!(s.contains("<dir> @0 dolce & espressivo </text_span>"), "unescaped & dir: {s}");
-    assert!(s.contains("<sys_lyr> v=1 @0 A & B </text_span>"), "plain single lyric without lyr-end: {s}");
+    assert!(
+        !s.contains("<inst-change>"),
+        "To Coda must not be <inst-change>: {s}"
+    );
+    assert!(
+        s.contains("<dir> @0 To Coda </text_span>"),
+        "missing To Coda dir: {s}"
+    );
+    assert!(
+        s.contains("<dir> @0 dolce & espressivo </text_span>"),
+        "unescaped & dir: {s}"
+    );
+    assert!(
+        s.contains("<sys_lyr> v=1 @0 A & B </text_span>"),
+        "plain single lyric without lyr-end: {s}"
+    );
 
     let input = decode_bekern_unmerged(&s).expect("decode entity stream");
     let (score, mut losses) = parse_score(&input).expect("parse entity score");
@@ -662,7 +684,10 @@ fn regression_r1_to_coda_stays_direction_and_xml_entities_roundtrip() {
     assert!(out_xml.contains("<words>To Coda</words>"));
     assert!(out_xml.contains("<words>dolce &amp; espressivo</words>"));
     assert!(out_xml.contains("<text>A &amp; B</text>"));
-    assert!(!out_xml.contains("&amp;amp;"), "double-escaped entity in:\n{out_xml}");
+    assert!(
+        !out_xml.contains("&amp;amp;"),
+        "double-escaped entity in:\n{out_xml}"
+    );
 }
 
 #[test]
@@ -673,11 +698,16 @@ fn regression_r1_part_group_stop_and_distinct_part_index() {
     let input = decode_bekern_unmerged(stream).expect("decode two distinct parts");
     let (score, mut losses) = parse_score(&input).expect("parse two parts");
     let xml = to_musicxml(&score, &mut losses);
-    assert!(xml.contains("<part-group type=\"start\" number=\"1\"><group-symbol>bracket</group-symbol></part-group>"));
+    assert!(xml.contains(
+        "<part-group type=\"start\" number=\"1\"><group-symbol>bracket</group-symbol></part-group>"
+    ));
     assert!(xml.contains("<part-group type=\"stop\" number=\"1\"/>"));
     assert!(xml.contains("<part id=\"P1\">"));
     assert!(xml.contains("<part id=\"P2\">"));
-    assert!(!xml.contains("<staves>2</staves>"), "distinct parts must not merge into grand staff");
+    assert!(
+        !xml.contains("<staves>2</staves>"),
+        "distinct parts must not merge into grand staff"
+    );
     let issues = validate_musicxml(&xml);
     assert!(!has_errors(&issues), "MusicXML errors: {issues:?}");
 }
@@ -722,7 +752,10 @@ fn regression_r1_15ma_15mb_close_tremolo_toggle_pickup_and_dual_accent() {
     let s = toks.join(" ");
     assert!(s.contains("15ma-open"));
     assert!(s.contains("15ma-close"));
-    assert!(s.contains("accent") && s.contains("marcato"), "both accent and marcato must be preserved: {s}");
+    assert!(
+        s.contains("accent") && s.contains("marcato"),
+        "both accent and marcato must be preserved: {s}"
+    );
 
     let input = decode_bekern_unmerged(&s).expect("decode stream");
     let (score, mut losses) = parse_score(&input).expect("parse score");
@@ -838,8 +871,8 @@ fn regression_r1_measures_slice_dedups_beat0_header_changes() {
 
 #[test]
 fn bekern_v4_all_117_tokens_roundtrip_and_v3_backward_compat() {
-    use std::collections::HashSet;
     use mscz::bekern::to_bekern_v4;
+    use std::collections::HashSet;
 
     const PHASE6_V4_TOKENS: [&str; 117] = [
         // A. Meters & Time Signatures (7)
@@ -1408,10 +1441,22 @@ fn bekern_v4_all_117_tokens_roundtrip_and_v3_backward_compat() {
 
     // v3 backwards compatibility on `xml_dfgj` (excluding longa/256th durations which fail closed in v3):
     let xml_v3_compat = xml_dfgj
-        .replace("<duration>1024</duration><voice>1</voice><type>long</type>", "<duration>256</duration><voice>1</voice><type>whole</type>")
-        .replace("<duration>1</duration><voice>1</voice><type>256th</type>", "<duration>8</duration><voice>1</voice><type>32nd</type>")
-        .replace("<duration>63</duration><voice>1</voice><type>eighth</type><dot/><dot/><dot/>", "<duration>56</duration><voice>1</voice><type>eighth</type><dot/><dot/>")
-        .replace("<beats>4</beats><beat-type>1</beat-type>", "<beats>4</beats><beat-type>4</beat-type>");
+        .replace(
+            "<duration>1024</duration><voice>1</voice><type>long</type>",
+            "<duration>256</duration><voice>1</voice><type>whole</type>",
+        )
+        .replace(
+            "<duration>1</duration><voice>1</voice><type>256th</type>",
+            "<duration>8</duration><voice>1</voice><type>32nd</type>",
+        )
+        .replace(
+            "<duration>63</duration><voice>1</voice><type>eighth</type><dot/><dot/><dot/>",
+            "<duration>56</duration><voice>1</voice><type>eighth</type><dot/><dot/>",
+        )
+        .replace(
+            "<beats>4</beats><beat-type>1</beat-type>",
+            "<beats>4</beats><beat-type>4</beat-type>",
+        );
     let h3 = staff_headers(&xml_v3_compat).unwrap();
     let e3 = bekern_events(&xml_v3_compat).unwrap();
     let (toks_v3_2, _) = to_bekern_full(&e3, &h3).unwrap();
@@ -1434,10 +1479,22 @@ fn bekern_v4_bonus_4_bug_fixes() {
     let inp1 = decode_bekern_unmerged(stream1).expect("decode bugfix 1");
     let (sc1, mut l1) = parse_score(&inp1).expect("parse bugfix 1");
     let mscx1 = to_mscx(&sc1, &mut l1);
-    assert!(mscx1.contains("<subtype>articSoftAccentAbove</subtype>"), "missing soft-accent in mscx:\n{mscx1}");
-    assert!(mscx1.contains("<symbol>breathMarkComma</symbol>"), "missing breath in mscx:\n{mscx1}");
-    assert!(mscx1.contains("<symbol>breathMarkTick</symbol>"), "missing breath-tick in mscx:\n{mscx1}");
-    assert!(mscx1.contains("<symbol>caesura</symbol>"), "missing caesura in mscx:\n{mscx1}");
+    assert!(
+        mscx1.contains("<subtype>articSoftAccentAbove</subtype>"),
+        "missing soft-accent in mscx:\n{mscx1}"
+    );
+    assert!(
+        mscx1.contains("<symbol>breathMarkComma</symbol>"),
+        "missing breath in mscx:\n{mscx1}"
+    );
+    assert!(
+        mscx1.contains("<symbol>breathMarkTick</symbol>"),
+        "missing breath-tick in mscx:\n{mscx1}"
+    );
+    assert!(
+        mscx1.contains("<symbol>caesura</symbol>"),
+        "missing caesura in mscx:\n{mscx1}"
+    );
 
     // Bug fix 2: `to_musicxml` emits `<pedal type="sostenuto"/>` + `<pedal type="stop" sostenuto="yes"/>` (never `type="sost"`).
     let stream2 = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
@@ -1445,9 +1502,18 @@ fn bekern_v4_bonus_4_bug_fixes() {
     let inp2 = decode_bekern_unmerged(stream2).expect("decode bugfix 2");
     let (sc2, mut l2) = parse_score(&inp2).expect("parse bugfix 2");
     let xml2 = to_musicxml(&sc2, &mut l2);
-    assert!(xml2.contains("<pedal type=\"sostenuto\"/>"), "missing sostenuto start:\n{xml2}");
-    assert!(xml2.contains("<pedal type=\"stop\" sostenuto=\"yes\"/>"), "missing sostenuto stop:\n{xml2}");
-    assert!(!xml2.contains("type=\"sost\""), "invalid type=\"sost\" emitted:\n{xml2}");
+    assert!(
+        xml2.contains("<pedal type=\"sostenuto\"/>"),
+        "missing sostenuto start:\n{xml2}"
+    );
+    assert!(
+        xml2.contains("<pedal type=\"stop\" sostenuto=\"yes\"/>"),
+        "missing sostenuto stop:\n{xml2}"
+    );
+    assert!(
+        !xml2.contains("type=\"sost\""),
+        "invalid type=\"sost\" emitted:\n{xml2}"
+    );
 
     // Bug fix 3: `import_mscx` maps `Marcato` to `"marcato"` (not `"accent"`).
     let mscx3 = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1531,8 +1597,14 @@ fn bekern_v4_sys_header_and_stitch_compat() {
     let p1 = "<schema:full> <group> bracket <part> <staff-def> lines-5 clef-G-2 key+0 time-open 3 time-plus 2 time-slash 8 time-close <group-stop> voice-1 half C 5 eighth D 5 bar";
     let p2 = "<schema:full> voice-1 half E 5 eighth F 5 bar-light-heavy";
     let stitched = stitch_pages_bekern(&[p1, p2]);
-    assert!(stitched.contains("time-open 3 time-plus 2 time-slash 8 time-close"), "stitch dropped time-open: {stitched}");
-    assert!(stitched.contains("<group-stop>"), "stitch dropped <group-stop>: {stitched}");
+    assert!(
+        stitched.contains("time-open 3 time-plus 2 time-slash 8 time-close"),
+        "stitch dropped time-open: {stitched}"
+    );
+    assert!(
+        stitched.contains("<group-stop>"),
+        "stitch dropped <group-stop>: {stitched}"
+    );
 }
 
 #[test]

@@ -1,3 +1,5 @@
+#![cfg(feature = "bekern")]
+
 use mscz::bekern::{to_bekern_v4, to_bekern_v5};
 use mscz::decode::{decode_bekern, decode_bekern_unmerged, decode_bekern_unmerged_lenient};
 use mscz::musicxml_import::{bekern_events, staff_headers};
@@ -15,11 +17,20 @@ fn v5_real_book_and_unicode_chords_canonicalize_losslessly() {
     let cases: &[(&str, &[&str])] = &[
         ("A-7", &["harm-root-A", "harm-qual-min", "harm-ext-7"]),
         ("E-", &["harm-root-E", "harm-qual-min"]),
-        ("F#-7b5", &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"]),
-        ("B7b9", &["harm-root-B", "harm-qual-dom", "harm-ext-7", "harm-alt-b9"]),
+        (
+            "F#-7b5",
+            &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"],
+        ),
+        (
+            "B7b9",
+            &["harm-root-B", "harm-qual-dom", "harm-ext-7", "harm-alt-b9"],
+        ),
         ("Gmaj7", &["harm-root-G", "harm-qual-maj", "harm-ext-7"]),
         ("N.C.", &["harm-nc"]),
-        ("C/E", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-E"]),
+        (
+            "C/E",
+            &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-E"],
+        ),
         (
             "G7(#9b13)",
             &[
@@ -47,15 +58,27 @@ fn v5_real_book_and_unicode_chords_canonicalize_losslessly() {
         ("F#⌀7", &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"]),
         ("Dø", &["harm-root-D", "harm-qual-halfdim"]),
         ("D˚7", &["harm-root-D", "harm-qual-dim", "harm-ext-7"]),
-        ("C♭maj7", &["harm-root-C", "harm-acc-b", "harm-qual-maj", "harm-ext-7"]),
-        ("F♯m7♭5", &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"]),
+        (
+            "C♭maj7",
+            &["harm-root-C", "harm-acc-b", "harm-qual-maj", "harm-ext-7"],
+        ),
+        (
+            "F♯m7♭5",
+            &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"],
+        ),
         // Extended qualities & modifiers
         ("C6/9", &["harm-root-C", "harm-qual-maj", "harm-ext-69"]),
-        ("Cm(maj7)", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        (
+            "Cm(maj7)",
+            &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"],
+        ),
         ("Bbsus4", &["harm-root-B", "harm-acc-b", "harm-qual-sus4"]),
         ("Csus2", &["harm-root-C", "harm-qual-sus2"]),
         ("E7sus4", &["harm-root-E", "harm-qual-sus4", "harm-ext-7"]),
-        ("G7alt", &["harm-root-G", "harm-qual-dom", "harm-ext-7", "harm-alt-alt"]),
+        (
+            "G7alt",
+            &["harm-root-G", "harm-qual-dom", "harm-ext-7", "harm-alt-alt"],
+        ),
         ("Cadd9", &["harm-root-C", "harm-qual-maj", "harm-add-9"]),
         ("D(no3)", &["harm-root-D", "harm-qual-maj", "harm-omit-3"]),
         ("C5", &["harm-root-C", "harm-qual-pow"]),
@@ -76,7 +99,10 @@ fn v5_real_book_and_unicode_chords_canonicalize_losslessly() {
         ("CMi7", &["harm-root-C", "harm-qual-min", "harm-ext-7"]),
         ("CMin7", &["harm-root-C", "harm-qual-min", "harm-ext-7"]),
         ("C6add9", &["harm-root-C", "harm-qual-maj", "harm-ext-69"]),
-        ("Dm7b5add9", &["harm-root-D", "harm-qual-halfdim", "harm-add-9"]),
+        (
+            "Dm7b5add9",
+            &["harm-root-D", "harm-qual-halfdim", "harm-add-9"],
+        ),
     ];
 
     for &(raw, expected) in cases {
@@ -91,7 +117,19 @@ fn v5_real_book_and_unicode_chords_canonicalize_losslessly() {
     }
 
     // Dirty PDMX leaks must be rejected (never coerced into bogus chords).
-    for leak in ["CI", "CV", "Cii", "C.bVII", "CSolM", "CRe7", "CMiM", "Andante", "Ctacet", "C?", "CQuestão"] {
+    for leak in [
+        "CI",
+        "CV",
+        "Cii",
+        "C.bVII",
+        "CSolM",
+        "CRe7",
+        "CMiM",
+        "Andante",
+        "Ctacet",
+        "C?",
+        "CQuestão",
+    ] {
         assert!(
             canonicalize_harmony_to_v5(leak, 0.0).is_none(),
             "dirty leak {leak:?} must be rejected"
@@ -104,18 +142,29 @@ fn v5_harm_fsa_rejects_invalid_and_preserves_legacy_compat() {
     // Empty span
     assert!(parse_harm_v5_tokens(&[], false).is_err());
     // Extension after halfdim forbidden
-    assert!(parse_harm_v5_tokens(&["harm-root-D", "harm-qual-halfdim", "harm-ext-7"], false).is_err());
-    // Out-of-order modifiers forbidden
     assert!(
-        parse_harm_v5_tokens(
-            &["harm-root-G", "harm-qual-dom", "harm-ext-7", "harm-alt-b13", "harm-alt-#9"],
-            false
-        )
-        .is_err()
+        parse_harm_v5_tokens(&["harm-root-D", "harm-qual-halfdim", "harm-ext-7"], false).is_err()
     );
+    // Out-of-order modifiers forbidden
+    assert!(parse_harm_v5_tokens(
+        &[
+            "harm-root-G",
+            "harm-qual-dom",
+            "harm-ext-7",
+            "harm-alt-b13",
+            "harm-alt-#9"
+        ],
+        false
+    )
+    .is_err());
     // Strict decode fails on unclosed <harm-open> and orphan <harm-close>
-    assert!(decode_bekern("<schema:full> clef-G-2 key+0 time-4-4 <harm-open> harm-root-C harm-qual-maj whole C 4 bar").is_err());
-    assert!(decode_bekern("<schema:full> clef-G-2 key+0 time-4-4 <harm-close> whole C 4 bar").is_err());
+    assert!(decode_bekern(
+        "<schema:full> clef-G-2 key+0 time-4-4 <harm-open> harm-root-C harm-qual-maj whole C 4 bar"
+    )
+    .is_err());
+    assert!(
+        decode_bekern("<schema:full> clef-G-2 key+0 time-4-4 <harm-close> whole C 4 bar").is_err()
+    );
 
     // Lenient mode recovers cleanly
     let (dec, w) = decode_bekern_unmerged_lenient(
@@ -123,10 +172,14 @@ fn v5_harm_fsa_rejects_invalid_and_preserves_legacy_compat() {
     )
     .expect("lenient recover");
     assert_eq!(w.orphan_closers, 1);
-    assert!(dec.measure_attrs[0].timed_events.iter().any(|te| te.kind == "harm_v5"));
+    assert!(dec.measure_attrs[0]
+        .timed_events
+        .iter()
+        .any(|te| te.kind == "harm_v5"));
 
     // Legacy <harm> @0 ... </text_span> still works 100% identically!
-    let legacy = "<schema:full> clef-G-2 key+0 time-4-4 voice-1 whole C 4 bar <harm> @0 C6/9 </text_span>";
+    let legacy =
+        "<schema:full> clef-G-2 key+0 time-4-4 voice-1 whole C 4 bar <harm> @0 C6/9 </text_span>";
     let dec_leg = decode_bekern(legacy).expect("decode legacy <harm>");
     let (sc, mut losses) = parse_score(&dec_leg).expect("parse legacy");
     let xml = to_musicxml(&sc, &mut losses);
@@ -166,7 +219,10 @@ fn v5_harm_off_2_and_sub_note_turnaround_roundtrip() {
     let (v5_toks, _) = to_bekern_v5(&events, &headers).expect("to_bekern_v5");
     let v5_str = v5_toks.join(" ");
 
-    assert!(!v5_str.contains("<harm>"), "v5 must emit zero legacy <harm>:\n{v5_str}");
+    assert!(
+        !v5_str.contains("<harm>"),
+        "v5 must emit zero legacy <harm>:\n{v5_str}"
+    );
     assert!(
         v5_str.contains("<harm-open> harm-root-E harm-qual-min harm-ext-7 <harm-close> <harm-open> harm-off-2 harm-root-A harm-qual-dom harm-ext-7 <harm-close>"),
         "expected Em7 + harm-off-2 A7 before whole C 5:\n{v5_str}"
@@ -180,9 +236,16 @@ fn v5_harm_off_2_and_sub_note_turnaround_roundtrip() {
     let dec = decode_bekern_unmerged(&v5_str).expect("decode v5");
     let (sc, mut losses) = parse_score(&dec).expect("parse v5");
     let xml_out = to_musicxml(&sc, &mut losses);
-    assert!(!has_errors(&validate_musicxml(&xml_out)), "XML errors:\n{xml_out}");
+    assert!(
+        !has_errors(&validate_musicxml(&xml_out)),
+        "XML errors:\n{xml_out}"
+    );
     let off2 = format!("<offset>{}</offset>", 2 * sc.divisions as i64);
-    assert_eq!(xml_out.matches(&off2).count(), 2, "expected 2 beat-2 offsets:\n{xml_out}");
+    assert_eq!(
+        xml_out.matches(&off2).count(),
+        2,
+        "expected 2 beat-2 offsets:\n{xml_out}"
+    );
     assert!(
         xml_out.contains(&format!(
             "<harmony><root><root-step>A</root-step></root><kind text=\"7\">dominant</kind>{off2}</harmony>"
@@ -256,7 +319,16 @@ fn v5_metronomes_and_tempo_words_and_prose_fallback() {
     };
     assert_eq!(
         p_rng.canonical_tokens(),
-        vec!["tempo-unit-quarter", "bpm-1", "bpm-0", "bpm-8", "bpm-dash", "bpm-1", "bpm-2", "bpm-0"]
+        vec![
+            "tempo-unit-quarter",
+            "bpm-1",
+            "bpm-0",
+            "bpm-8",
+            "bpm-dash",
+            "bpm-1",
+            "bpm-2",
+            "bpm-0"
+        ]
     );
 
     // 5. Standard tempo words: Allegro ma non troppo, Med. Jazz, Tempo Di Marcia
@@ -268,7 +340,10 @@ fn v5_metronomes_and_tempo_words_and_prose_fallback() {
         p_it.canonical_tokens(),
         vec!["tempo-allegro", "tempo-ma", "tempo-non", "tempo-troppo"]
     );
-    assert_eq!(p_it.format_words().as_deref(), Some("Allegro ma non troppo"));
+    assert_eq!(
+        p_it.format_words().as_deref(),
+        Some("Allegro ma non troppo")
+    );
 
     let r_jazz = canonicalize_tempo_items_v5(&["Med. Jazz"]);
     let TempoV5Routing::Native(p_jazz) = &r_jazz[0] else {
@@ -320,18 +395,32 @@ fn v5_metronomes_and_tempo_words_and_prose_fallback() {
     // 7. Corrupt fragments dropped + metric modulation routed to <tempo-eq>
     assert!(canonicalize_tempo_items_v5(&[".5", "T", "quarter="]).is_empty());
     let r_eq = canonicalize_tempo_items_v5(&["♪ = ♪"]);
-    assert_eq!(r_eq, vec![TempoV5Routing::TempoEq("eighth eq-equals eighth".to_string())]);
+    assert_eq!(
+        r_eq,
+        vec![TempoV5Routing::TempoEq(
+            "eighth eq-equals eighth".to_string()
+        )]
+    );
 
     // 8. Strict tempo FSA accepts 420..500 and rejects invalid spans (> 500 BPM)
     assert!(parse_tempo_v5_tokens(&[], false).is_err());
-    assert!(parse_tempo_v5_tokens(&["tempo-unit-quarter", "bpm-0", "bpm-9", "bpm-0"], false).is_err());
     assert!(
-        parse_tempo_v5_tokens(
-            &["tempo-unit-quarter", "bpm-1", "bpm-2", "bpm-0", "bpm-dash", "bpm-1", "bpm-0", "bpm-0"],
-            false
-        )
-        .is_err()
+        parse_tempo_v5_tokens(&["tempo-unit-quarter", "bpm-0", "bpm-9", "bpm-0"], false).is_err()
     );
+    assert!(parse_tempo_v5_tokens(
+        &[
+            "tempo-unit-quarter",
+            "bpm-1",
+            "bpm-2",
+            "bpm-0",
+            "bpm-dash",
+            "bpm-1",
+            "bpm-0",
+            "bpm-0"
+        ],
+        false
+    )
+    .is_err());
     assert!(
         parse_tempo_v5_tokens(&["tempo-unit-eighth", "bpm-4", "bpm-4", "bpm-0"], false).is_ok()
     );
@@ -339,11 +428,7 @@ fn v5_metronomes_and_tempo_words_and_prose_fallback() {
         parse_tempo_v5_tokens(&["tempo-unit-eighth", "bpm-5", "bpm-0", "bpm-0"], false).is_ok()
     );
     assert!(
-        parse_tempo_v5_tokens(
-            &["tempo-unit-quarter", "bpm-5", "bpm-0", "bpm-1"],
-            false
-        )
-        .is_err()
+        parse_tempo_v5_tokens(&["tempo-unit-quarter", "bpm-5", "bpm-0", "bpm-1"], false).is_err()
     );
 
     // 9. TEMPO-999 multi-language expansion, 40 zero-cost normalization aliases, and BPM 420..500
@@ -366,16 +451,12 @@ fn v5_metronomes_and_tempo_words_and_prose_fallback() {
     assert_eq!(
         r_fr,
         vec![TempoV5Routing::Native(mscz::v5_canon::ParsedTempoV5 {
-            word_tokens: vec![
-                "tempo-tres",
-                "tempo-modere",
-                "tempo-sans",
-                "tempo-lenteur",
-            ],
+            word_tokens: vec!["tempo-tres", "tempo-modere", "tempo-sans", "tempo-lenteur",],
             metronome: None,
         })]
     );
-    let r_alias = canonicalize_tempo_items_v5(&["L’istesso tempo, commodo, appassionata, fröhlich"]);
+    let r_alias =
+        canonicalize_tempo_items_v5(&["L’istesso tempo, commodo, appassionata, fröhlich"]);
     assert_eq!(
         r_alias,
         vec![TempoV5Routing::Native(mscz::v5_canon::ParsedTempoV5 {
@@ -403,9 +484,13 @@ fn v5_metronomes_and_tempo_words_and_prose_fallback() {
         })]
     );
     let r_about = canonicalize_tempo_items_v5(&["Medium-Up Swing quarter=about 240"]);
-    assert!(matches!(r_about.as_slice(), [TempoV5Routing::Native(p)] if p.word_tokens == ["tempo-medium-up", "tempo-swing"] && p.metronome.is_some_and(|m| m.circa && m.bpm1 == 240)));
+    assert!(
+        matches!(r_about.as_slice(), [TempoV5Routing::Native(p)] if p.word_tokens == ["tempo-medium-up", "tempo-swing"] && p.metronome.is_some_and(|m| m.circa && m.bpm1 == 240))
+    );
     let r_around = canonicalize_tempo_items_v5(&["quarter=around 132"]);
-    assert!(matches!(r_around.as_slice(), [TempoV5Routing::Native(p)] if p.metronome.is_some_and(|m| m.circa && m.bpm1 == 132)));
+    assert!(
+        matches!(r_around.as_slice(), [TempoV5Routing::Native(p)] if p.metronome.is_some_and(|m| m.circa && m.bpm1 == 132))
+    );
 }
 
 #[test]
@@ -497,26 +582,50 @@ fn v5_full_musicxml_to_bekern_v5_to_musicxml_and_mscz_roundtrip() {
     // zero <harm>, and routes ONLY "Through the mist" to <tempo> while keeping 108-120 native!
     let (v5_toks, _) = to_bekern_v5(&events, &headers).expect("to_bekern_v5");
     let v5_str = v5_toks.join(" ");
-    assert!(!v5_str.contains("<harm>"), "v5 must not emit legacy <harm>:\n{v5_str}");
+    assert!(
+        !v5_str.contains("<harm>"),
+        "v5 must not emit legacy <harm>:\n{v5_str}"
+    );
     assert!(v5_str.contains("<tempo-open> tempo-allegro tempo-ma tempo-non tempo-troppo tempo-unit-half bpm-1 bpm-1 bpm-2 <tempo-close>"), "m1 tempo:\n{v5_str}");
-    assert!(v5_str.contains("<tempo-open> tempo-med tempo-jazz tempo-unit-quarter-dot bpm-8 bpm-4 <tempo-close>"), "m2 tempo:\n{v5_str}");
-    assert!(v5_str.contains("<tempo-open> tempo-unit-quarter bpm-ca bpm-9 bpm-6 <tempo-close>"), "m3 tempo:\n{v5_str}");
+    assert!(
+        v5_str.contains(
+            "<tempo-open> tempo-med tempo-jazz tempo-unit-quarter-dot bpm-8 bpm-4 <tempo-close>"
+        ),
+        "m2 tempo:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<tempo-open> tempo-unit-quarter bpm-ca bpm-9 bpm-6 <tempo-close>"),
+        "m3 tempo:\n{v5_str}"
+    );
     assert!(v5_str.contains("<tempo-open> tempo-unit-quarter bpm-1 bpm-0 bpm-8 bpm-dash bpm-1 bpm-2 bpm-0 <tempo-close>"), "m4 native metronome:\n{v5_str}");
-    assert!(v5_str.contains("<tempo> @"), "m4 unusual prose fallback:\n{v5_str}");
-    assert!(v5_str.contains("Through the mist"), "m4 prose text:\n{v5_str}");
+    assert!(
+        v5_str.contains("<tempo> @"),
+        "m4 unusual prose fallback:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("Through the mist"),
+        "m4 prose text:\n{v5_str}"
+    );
     assert!(v5_str.contains("<harm-open> harm-root-A harm-qual-min harm-ext-7 <harm-close> <harm-open> harm-off-2 harm-root-E harm-qual-min <harm-close>"));
     assert!(v5_str.contains("<harm-open> harm-root-F harm-acc-# harm-qual-halfdim <harm-close>"));
-    assert!(v5_str.contains("<harm-open> harm-root-B harm-qual-dom harm-ext-7 harm-alt-b9 <harm-close>"));
+    assert!(v5_str
+        .contains("<harm-open> harm-root-B harm-qual-dom harm-ext-7 harm-alt-b9 <harm-close>"));
     assert!(v5_str.contains("<harm-open> harm-root-G harm-qual-maj harm-ext-7 <harm-close>"));
     assert!(v5_str.contains("<harm-open> harm-nc <harm-close>"));
-    assert!(v5_str.contains("<harm-open> harm-root-C harm-qual-maj harm-slash harm-root-E <harm-close>"));
-    assert!(v5_str.contains("<harm-open> harm-root-G harm-qual-dom harm-ext-7 harm-alt-#9 harm-alt-b13 <harm-close>"));
+    assert!(v5_str
+        .contains("<harm-open> harm-root-C harm-qual-maj harm-slash harm-root-E <harm-close>"));
+    assert!(v5_str.contains(
+        "<harm-open> harm-root-G harm-qual-dom harm-ext-7 harm-alt-#9 harm-alt-b13 <harm-close>"
+    ));
 
     // Decode v5 -> MusicXML 3.1 + MSCX + MSCZ
     let dec = decode_bekern_unmerged(&v5_str).expect("decode v5");
     let (sc, mut losses) = parse_score(&dec).expect("parse v5");
     let xml_out = to_musicxml(&sc, &mut losses);
-    assert!(!has_errors(&validate_musicxml(&xml_out)), "XML errors:\n{xml_out}");
+    assert!(
+        !has_errors(&validate_musicxml(&xml_out)),
+        "XML errors:\n{xml_out}"
+    );
 
     // Verify MusicXML 3.1 contains all rich harmony & tempo elements!
     assert!(xml_out.contains("<direction-type><words>Allegro ma non troppo</words></direction-type><direction-type><metronome><beat-unit>half</beat-unit><per-minute>112</per-minute></metronome></direction-type>"));
@@ -537,8 +646,14 @@ fn v5_full_musicxml_to_bekern_v5_to_musicxml_and_mscz_roundtrip() {
     // Verify MSCX + MSCZ valid
     let mut mscx_losses = LossTable::default();
     let mscx = to_mscx(&sc, &mut mscx_losses);
-    assert!(mscx.contains("<sym>metNoteHalfUp</sym> = 112"), "MSCX half=112:\n{mscx}");
-    assert!(mscx.contains("<sym>metNoteQuarterUp</sym><sym>metAugmentationDot</sym> = 84"), "MSCX quarter.=84:\n{mscx}");
+    assert!(
+        mscx.contains("<sym>metNoteHalfUp</sym> = 112"),
+        "MSCX half=112:\n{mscx}"
+    );
+    assert!(
+        mscx.contains("<sym>metNoteQuarterUp</sym><sym>metAugmentationDot</sym> = 84"),
+        "MSCX quarter.=84:\n{mscx}"
+    );
     assert!(mscx.contains("<Harmony>\n            <name>N.C.</name>\n            </Harmony>"));
     assert!(mscx.contains("<Harmony>\n            <root>14</root>\n            <base>18</base>\n            </Harmony>"));
     let mscz = pack_mscz(&sc, &mscx).expect("pack mscz");
@@ -548,12 +663,17 @@ fn v5_full_musicxml_to_bekern_v5_to_musicxml_and_mscz_roundtrip() {
     let rt_events = bekern_events(&xml_out).expect("re-import events");
     let rt_headers = staff_headers(&xml_out).expect("re-import headers");
     let (rt_v5_toks, _) = to_bekern_v5(&rt_events, &rt_headers).expect("re-emit v5");
-    assert_eq!(rt_v5_toks, v5_toks, "MusicXML -> v5 -> MusicXML -> v5 must be bit-identical!");
+    assert_eq!(
+        rt_v5_toks, v5_toks,
+        "MusicXML -> v5 -> MusicXML -> v5 must be bit-identical!"
+    );
 }
 
 #[test]
 fn v5_r2_chord_tempo_edge_cases_and_musicxml_roundtrip_idempotency() {
-    use mscz::v5_canon::{HarmExt, HarmMod, HarmQuality, ParsedMetronomeV5, ParsedTempoV5, TempoUnit, TempoV5Routing};
+    use mscz::v5_canon::{
+        HarmExt, HarmMod, HarmQuality, ParsedMetronomeV5, ParsedTempoV5, TempoUnit, TempoV5Routing,
+    };
 
     // 1. "quarter = 16" must parse as 16 BPM (not <tempo-eq> quarter = 16th), while "quarter = 16th" is <tempo-eq>.
     assert_eq!(
@@ -570,7 +690,9 @@ fn v5_r2_chord_tempo_edge_cases_and_musicxml_roundtrip_idempotency() {
     );
     assert_eq!(
         canonicalize_tempo_items_v5(&["quarter = 16th"]),
-        vec![TempoV5Routing::TempoEq("quarter eq-equals 16th".to_string())]
+        vec![TempoV5Routing::TempoEq(
+            "quarter eq-equals 16th".to_string()
+        )]
     );
 
     // 2. Cmadd* ("ma" vs "madd"), C7+* ("7+" vs "7+9"), Calt(b5), C7(sus2)/(sus4), and ext->add folding.
@@ -578,19 +700,55 @@ fn v5_r2_chord_tempo_edge_cases_and_musicxml_roundtrip_idempotency() {
         ("Cmadd9", vec!["harm-root-C", "harm-qual-min", "harm-add-9"]),
         ("Cmadd4", vec!["harm-root-C", "harm-qual-min", "harm-add-4"]),
         ("Cmadd2", vec!["harm-root-C", "harm-qual-min", "harm-add-2"]),
-        ("Cmadd11", vec!["harm-root-C", "harm-qual-min", "harm-add-11"]),
-        ("Cmadd13", vec!["harm-root-C", "harm-qual-min", "harm-add-13"]),
+        (
+            "Cmadd11",
+            vec!["harm-root-C", "harm-qual-min", "harm-add-11"],
+        ),
+        (
+            "Cmadd13",
+            vec!["harm-root-C", "harm-qual-min", "harm-add-13"],
+        ),
         ("C7+5", vec!["harm-root-C", "harm-qual-aug", "harm-ext-7"]),
-        ("C7+9", vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-#9"]),
-        ("C7+11", vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-#11"]),
-        ("Calt(b5)", vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-b5", "harm-alt-alt"]),
-        ("C7(sus4)", vec!["harm-root-C", "harm-qual-sus4", "harm-ext-7"]),
-        ("C7(sus2)", vec!["harm-root-C", "harm-qual-sus2", "harm-ext-7"]),
-        ("C6/9add9", vec!["harm-root-C", "harm-qual-maj", "harm-ext-69"]),
+        (
+            "C7+9",
+            vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-#9"],
+        ),
+        (
+            "C7+11",
+            vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-#11"],
+        ),
+        (
+            "Calt(b5)",
+            vec![
+                "harm-root-C",
+                "harm-qual-dom",
+                "harm-ext-7",
+                "harm-alt-b5",
+                "harm-alt-alt",
+            ],
+        ),
+        (
+            "C7(sus4)",
+            vec!["harm-root-C", "harm-qual-sus4", "harm-ext-7"],
+        ),
+        (
+            "C7(sus2)",
+            vec!["harm-root-C", "harm-qual-sus2", "harm-ext-7"],
+        ),
+        (
+            "C6/9add9",
+            vec!["harm-root-C", "harm-qual-maj", "harm-ext-69"],
+        ),
         ("C6add6", vec!["harm-root-C", "harm-qual-maj", "harm-ext-6"]),
         ("C9add9", vec!["harm-root-C", "harm-qual-dom", "harm-ext-9"]),
-        ("C11add11", vec!["harm-root-C", "harm-qual-dom", "harm-ext-11"]),
-        ("C13add13", vec!["harm-root-C", "harm-qual-dom", "harm-ext-13"]),
+        (
+            "C11add11",
+            vec!["harm-root-C", "harm-qual-dom", "harm-ext-11"],
+        ),
+        (
+            "C13add13",
+            vec!["harm-root-C", "harm-qual-dom", "harm-ext-13"],
+        ),
     ] {
         let p = canonicalize_harmony_to_v5(lbl, 0.0)
             .unwrap_or_else(|| panic!("expected valid v5 parse for {lbl}"));
@@ -634,14 +792,20 @@ fn v5_r2_chord_tempo_edge_cases_and_musicxml_roundtrip_idempotency() {
     let hd1 = staff_headers(xml_chords).expect("hd1");
     let (v5_1, _) = to_bekern_v5(&ev1, &hd1).expect("v5_1");
     let v5_1_str = v5_1.join(" ");
-    assert!(!v5_1_str.contains("harm-add-9"), "redundant harm-add-9 leaked:\n{v5_1_str}");
+    assert!(
+        !v5_1_str.contains("harm-add-9"),
+        "redundant harm-add-9 leaked:\n{v5_1_str}"
+    );
     let dec1 = decode_bekern_unmerged(&v5_1_str).expect("dec1");
     let (sc1, mut l1) = parse_score(&dec1).expect("sc1");
     let xml_rt = to_musicxml(&sc1, &mut l1);
     let ev2 = bekern_events(&xml_rt).expect("ev2");
     let hd2 = staff_headers(&xml_rt).expect("hd2");
     let (v5_2, _) = to_bekern_v5(&ev2, &hd2).expect("v5_2");
-    assert_eq!(v5_1, v5_2, "C6/9, Cm(maj9), C9sus4, Caug9, Cdim9 must round-trip idempotently");
+    assert_eq!(
+        v5_1, v5_2,
+        "C6/9, Cm(maj9), C9sus4, Caug9, Cdim9 must round-trip idempotently"
+    );
 }
 
 #[test]
@@ -656,7 +820,10 @@ fn v5_r3_dom6_musicxml_valid_and_precomposed_unicode_tempo_units() {
     let (sc, mut losses) = parse_score(&dec).expect("parse dom6/69");
     let xml = to_musicxml(&sc, &mut losses);
     assert!(!has_errors(&validate_musicxml(&xml)), "XML errors:\n{xml}");
-    assert!(xml.contains("<kind text=\"6\">major-sixth</kind>"), "xml:\n{xml}");
+    assert!(
+        xml.contains("<kind text=\"6\">major-sixth</kind>"),
+        "xml:\n{xml}"
+    );
     assert!(
         xml.contains("<kind text=\"6/9\">major-sixth</kind>")
             && xml.contains("<degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree>"),
@@ -686,36 +853,96 @@ fn v5_r3_dom6_musicxml_valid_and_precomposed_unicode_tempo_units() {
 
 #[test]
 fn v5_r4_dim_aug_minmaj_roundtrip_add_alt_sync_and_tempo_ca_dot() {
-    use mscz::v5_canon::{HarmMod, HarmQuality, ParsedMetronomeV5, ParsedTempoV5, TempoUnit, TempoV5Routing};
+    use mscz::v5_canon::{
+        HarmMod, HarmQuality, ParsedMetronomeV5, ParsedTempoV5, TempoUnit, TempoV5Routing,
+    };
 
     // 1. Dim/Aug/MinMaj extensions, add[b#+-](5|9|11|13), -b5/-(b5), m(M7)/-(M7)
     for (lbl, exp) in [
         ("Cdim6", vec!["harm-root-C", "harm-qual-dim", "harm-ext-6"]),
-        ("Cdim6/9", vec!["harm-root-C", "harm-qual-dim", "harm-ext-69"]),
+        (
+            "Cdim6/9",
+            vec!["harm-root-C", "harm-qual-dim", "harm-ext-69"],
+        ),
         ("Cdim9", vec!["harm-root-C", "harm-qual-dim", "harm-ext-9"]),
-        ("Cdim11", vec!["harm-root-C", "harm-qual-dim", "harm-ext-11"]),
-        ("Cdim13", vec!["harm-root-C", "harm-qual-dim", "harm-ext-13"]),
+        (
+            "Cdim11",
+            vec!["harm-root-C", "harm-qual-dim", "harm-ext-11"],
+        ),
+        (
+            "Cdim13",
+            vec!["harm-root-C", "harm-qual-dim", "harm-ext-13"],
+        ),
         ("Caug6", vec!["harm-root-C", "harm-qual-aug", "harm-ext-6"]),
-        ("Caug6/9", vec!["harm-root-C", "harm-qual-aug", "harm-ext-69"]),
-        ("Caug11", vec!["harm-root-C", "harm-qual-aug", "harm-ext-11"]),
-        ("Caug13", vec!["harm-root-C", "harm-qual-aug", "harm-ext-13"]),
-        ("Cm(maj6)", vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-6"]),
-        ("Cm(maj6/9)", vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-69"]),
-        ("Cm(maj7)6/9", vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-69"]),
-        ("Cm(M7)", vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
-        ("C-(M7)", vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
-        ("C7addb9", vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-b9"]),
-        ("Cmaj7add#11", vec!["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#11"]),
-        ("Caddb5", vec!["harm-root-C", "harm-qual-maj", "harm-alt-b5"]),
-        ("C7add#5", vec!["harm-root-C", "harm-qual-aug", "harm-ext-7"]),
-        ("C7add+9", vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-#9"]),
-        ("C7add-13", vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-b13"]),
+        (
+            "Caug6/9",
+            vec!["harm-root-C", "harm-qual-aug", "harm-ext-69"],
+        ),
+        (
+            "Caug11",
+            vec!["harm-root-C", "harm-qual-aug", "harm-ext-11"],
+        ),
+        (
+            "Caug13",
+            vec!["harm-root-C", "harm-qual-aug", "harm-ext-13"],
+        ),
+        (
+            "Cm(maj6)",
+            vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-6"],
+        ),
+        (
+            "Cm(maj6/9)",
+            vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-69"],
+        ),
+        (
+            "Cm(maj7)6/9",
+            vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-69"],
+        ),
+        (
+            "Cm(M7)",
+            vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-7"],
+        ),
+        (
+            "C-(M7)",
+            vec!["harm-root-C", "harm-qual-minmaj", "harm-ext-7"],
+        ),
+        (
+            "C7addb9",
+            vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-b9"],
+        ),
+        (
+            "Cmaj7add#11",
+            vec!["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#11"],
+        ),
+        (
+            "Caddb5",
+            vec!["harm-root-C", "harm-qual-maj", "harm-alt-b5"],
+        ),
+        (
+            "C7add#5",
+            vec!["harm-root-C", "harm-qual-aug", "harm-ext-7"],
+        ),
+        (
+            "C7add+9",
+            vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-#9"],
+        ),
+        (
+            "C7add-13",
+            vec!["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-b13"],
+        ),
         ("C-b5", vec!["harm-root-C", "harm-qual-min", "harm-alt-b5"]),
-        ("C-(b5)", vec!["harm-root-C", "harm-qual-min", "harm-alt-b5"]),
+        (
+            "C-(b5)",
+            vec!["harm-root-C", "harm-qual-min", "harm-alt-b5"],
+        ),
     ] {
         let p = canonicalize_harmony_to_v5(lbl, 0.0)
             .unwrap_or_else(|| panic!("expected valid v5 parse for {lbl}"));
-        assert_eq!(harm_v5_canonical_tokens(&p, false), exp, "mismatch for {lbl}");
+        assert_eq!(
+            harm_v5_canonical_tokens(&p, false),
+            exp,
+            "mismatch for {lbl}"
+        );
     }
     let p_min_b5 = canonicalize_harmony_to_v5("C-b5", 0.0).unwrap();
     assert_eq!(p_min_b5.qual, HarmQuality::Min);
@@ -739,8 +966,14 @@ fn v5_r4_dim_aug_minmaj_roundtrip_add_alt_sync_and_tempo_ca_dot() {
     let (sc, mut losses) = parse_score(&dec).expect("parse ext");
     let xml = to_musicxml(&sc, &mut losses);
     assert!(!has_errors(&validate_musicxml(&xml)), "XML errors:\n{xml}");
-    assert!(xml.contains("<kind text=\"m(maj6)\">major-minor</kind>"), "xml:\n{xml}");
-    assert!(xml.contains("<kind text=\"m(maj6/9)\">major-minor</kind>"), "xml:\n{xml}");
+    assert!(
+        xml.contains("<kind text=\"m(maj6)\">major-minor</kind>"),
+        "xml:\n{xml}"
+    );
+    assert!(
+        xml.contains("<kind text=\"m(maj6/9)\">major-minor</kind>"),
+        "xml:\n{xml}"
+    );
     let ev1 = bekern_events(&xml).expect("ev1");
     let hd1 = staff_headers(&xml).expect("hd1");
     let (v5_1, _) = to_bekern_v5(&ev1, &hd1).expect("v5_1");
@@ -750,7 +983,10 @@ fn v5_r4_dim_aug_minmaj_roundtrip_add_alt_sync_and_tempo_ca_dot() {
     let ev2 = bekern_events(&xml2).expect("ev2");
     let hd2 = staff_headers(&xml2).expect("hd2");
     let (v5_2, _) = to_bekern_v5(&ev2, &hd2).expect("v5_2");
-    assert_eq!(v5_1, v5_2, "Dim/Aug/MinMaj extension roundtrip must be bit-identical");
+    assert_eq!(
+        v5_1, v5_2,
+        "Dim/Aug/MinMaj extension roundtrip must be bit-identical"
+    );
     assert!(v5_1.iter().any(|t| t == "harm-ext-69") && v5_1.iter().any(|t| t == "harm-ext-13"));
 
     // 3. Leading `ca.` before unit & trailing `.` on BPM
@@ -784,7 +1020,7 @@ fn v5_r4_dim_aug_minmaj_roundtrip_add_alt_sync_and_tempo_ca_dot() {
 fn v5_r5_m_before_mods_1deg_tempo_to_mscx_midbar_chords_and_empty_voices_perc_harm() {
     use mscz::mscx_import::import_mscx;
     use mscz::v5_canon::{ParsedTempoV5, TempoV5Routing};
-    use mscz::{FullPartExt, MeasureAttr, PartInput, ScoreInput, TimedEvent, TimeSig};
+    use mscz::{FullPartExt, MeasureAttr, PartInput, ScoreInput, TimeSig, TimedEvent};
 
     // 1. parse_harm_prefix keeps m/M before b5/b9/sus4/no3/alt
     for (lbl, exp) in [
@@ -792,12 +1028,19 @@ fn v5_r5_m_before_mods_1deg_tempo_to_mscx_midbar_chords_and_empty_voices_perc_ha
         ("Dmb9", vec!["harm-root-D", "harm-qual-min", "harm-alt-b9"]),
         ("Cmsus4", vec!["harm-root-C", "harm-qual-min"]),
         ("Cmno3", vec!["harm-root-C", "harm-qual-min", "harm-omit-3"]),
-        ("Cmalt", vec!["harm-root-C", "harm-qual-min", "harm-alt-alt"]),
+        (
+            "Cmalt",
+            vec!["harm-root-C", "harm-qual-min", "harm-alt-alt"],
+        ),
         ("CMb5", vec!["harm-root-C", "harm-qual-maj", "harm-alt-b5"]),
     ] {
         let p = canonicalize_harmony_to_v5(lbl, 0.0)
             .unwrap_or_else(|| panic!("expected valid v5 parse for {lbl}"));
-        assert_eq!(harm_v5_canonical_tokens(&p, false), exp, "mismatch for {lbl}");
+        assert_eq!(
+            harm_v5_canonical_tokens(&p, false),
+            exp,
+            "mismatch for {lbl}"
+        );
     }
 
     // 2. "1° Tempo" / "1º Tempo" / "1o Tempo" -> tempo-tempo-i
@@ -823,7 +1066,11 @@ fn v5_r5_m_before_mods_1deg_tempo_to_mscx_midbar_chords_and_empty_voices_perc_ha
     let dec = decode_bekern_unmerged(bek_sustain).expect("decode sustain");
     let (sc, mut losses) = parse_score(&dec).expect("parse sustain");
     let mscx = to_mscx(&sc, &mut losses);
-    assert_eq!(mscx.matches("<Harmony>").count(), 6, "expected 6 <Harmony> in MSCX:\n{mscx}");
+    assert_eq!(
+        mscx.matches("<Harmony>").count(),
+        6,
+        "expected 6 <Harmony> in MSCX:\n{mscx}"
+    );
     let re_sc_in = import_mscx(&mscx).expect("import_mscx");
     let mut harm_pairs: Vec<(u32, f64, String)> = Vec::new();
     for ma in &re_sc_in.parts[0].measure_attrs {
@@ -833,15 +1080,28 @@ fn v5_r5_m_before_mods_1deg_tempo_to_mscx_midbar_chords_and_empty_voices_perc_ha
             }
         }
     }
-    assert_eq!(harm_pairs.len(), 6, "expected 6 imported harmonies: {harm_pairs:?}");
-    assert!(harm_pairs.iter().any(|(m, on, v)| *m == 1 && (*on - 2.0).abs() < 1e-4 && v == "G7"));
-    assert!(harm_pairs.iter().any(|(m, on, v)| *m == 2 && (*on - 2.0).abs() < 1e-4 && v == "G7"));
-    assert!(harm_pairs.iter().any(|(m, on, v)| *m == 3 && (*on - 2.0).abs() < 1e-4 && v == "E7"));
+    assert_eq!(
+        harm_pairs.len(),
+        6,
+        "expected 6 imported harmonies: {harm_pairs:?}"
+    );
+    assert!(harm_pairs
+        .iter()
+        .any(|(m, on, v)| *m == 1 && (*on - 2.0).abs() < 1e-4 && v == "G7"));
+    assert!(harm_pairs
+        .iter()
+        .any(|(m, on, v)| *m == 2 && (*on - 2.0).abs() < 1e-4 && v == "G7"));
+    assert!(harm_pairs
+        .iter()
+        .any(|(m, on, v)| *m == 3 && (*on - 2.0).abs() < 1e-4 && v == "E7"));
 
     // 4. to_musicxml percussion harm suppression runs even when voices.is_empty()
     let perc_empty = ScoreInput {
         divisions: 480,
-        time: Some(TimeSig { beats: 4, beat_type: 4 }),
+        time: Some(TimeSig {
+            beats: 4,
+            beat_type: 4,
+        }),
         parts: vec![PartInput {
             name: "Drums".to_string(),
             clef_sign: Some('p'),
@@ -886,44 +1146,83 @@ fn v5_exhaustive_harmony_canonicalizer_and_musicxml_roundtrip() {
         ("Comit5", &["harm-root-C", "harm-qual-maj", "harm-omit-5"]),
         ("Comit1", &["harm-root-C", "harm-qual-maj", "harm-omit-1"]),
         ("C(omit3)", &["harm-root-C", "harm-qual-maj", "harm-omit-3"]),
-        ("Cm7omit5", &["harm-root-C", "harm-qual-min", "harm-ext-7", "harm-omit-5"]),
-        ("C7(omit5)", &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-omit-5"]),
+        (
+            "Cm7omit5",
+            &["harm-root-C", "harm-qual-min", "harm-ext-7", "harm-omit-5"],
+        ),
+        (
+            "C7(omit5)",
+            &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-omit-5"],
+        ),
         // 2. Unicode normalization: ▲, ∅, −
         ("C▲", &["harm-root-C", "harm-qual-maj", "harm-ext-7"]),
         ("C▲9", &["harm-root-C", "harm-qual-maj", "harm-ext-9"]),
         ("Cm▲", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
         ("C−▲", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
-        ("C+(▲)", &["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#5"]),
+        (
+            "C+(▲)",
+            &["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#5"],
+        ),
         ("D∅", &["harm-root-D", "harm-qual-halfdim"]),
         ("D∅7", &["harm-root-D", "harm-qual-halfdim"]),
-        ("F#−7b5", &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"]),
+        (
+            "F#−7b5",
+            &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"],
+        ),
         ("C−7", &["harm-root-C", "harm-qual-min", "harm-ext-7"]),
         // 3. Major / MinMaj shorthands
         ("C7M", &["harm-root-C", "harm-qual-maj", "harm-ext-7"]),
         ("C(maj7)", &["harm-root-C", "harm-qual-maj", "harm-ext-7"]),
         ("C(maj)", &["harm-root-C", "harm-qual-maj"]),
-        ("C+(maj7)", &["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#5"]),
-        ("C+(M7)", &["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#5"]),
+        (
+            "C+(maj7)",
+            &["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#5"],
+        ),
+        (
+            "C+(M7)",
+            &["harm-root-C", "harm-qual-maj", "harm-ext-7", "harm-alt-#5"],
+        ),
         ("CmΔ", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
         ("C-Δ", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
         ("CminΔ7", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
         ("CminM7", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
-        ("Cmin(M7)", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
-        ("CMin(M7)", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
-        ("Cmi(maj7)", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
+        (
+            "Cmin(M7)",
+            &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"],
+        ),
+        (
+            "CMin(M7)",
+            &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"],
+        ),
+        (
+            "Cmi(maj7)",
+            &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"],
+        ),
         ("Cm+7", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
         ("Cm(♮7)", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
         ("Cm7M", &["harm-root-C", "harm-qual-minmaj", "harm-ext-7"]),
         // 4. Parenthesized tensions, slash-separated alterations, pedal variants
-        ("Cm7(11)", &["harm-root-C", "harm-qual-min", "harm-ext-7", "harm-add-11"]),
-        ("C7(9)", &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-add-9"]),
-        ("C7(13)", &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-add-13"]),
+        (
+            "Cm7(11)",
+            &["harm-root-C", "harm-qual-min", "harm-ext-7", "harm-add-11"],
+        ),
+        (
+            "C7(9)",
+            &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-add-9"],
+        ),
+        (
+            "C7(13)",
+            &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-add-13"],
+        ),
         ("C(9)", &["harm-root-C", "harm-qual-maj", "harm-add-9"]),
         ("C(6/9)", &["harm-root-C", "harm-qual-maj", "harm-ext-69"]),
         ("C7/9", &["harm-root-C", "harm-qual-dom", "harm-ext-9"]),
         ("Cm7/9", &["harm-root-C", "harm-qual-min", "harm-ext-9"]),
         ("Cmaj7/9", &["harm-root-C", "harm-qual-maj", "harm-ext-9"]),
-        ("C7/b9", &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-b9"]),
+        (
+            "C7/b9",
+            &["harm-root-C", "harm-qual-dom", "harm-ext-7", "harm-alt-b9"],
+        ),
         (
             "C7(b9/#11)",
             &[
@@ -942,18 +1241,66 @@ fn v5_exhaustive_harmony_canonicalizer_and_musicxml_roundtrip() {
         // 5. Unambiguous German roots & basses (and Asus4/Esus4 non-collision)
         ("H", &["harm-root-B", "harm-qual-maj"]),
         ("Hm7", &["harm-root-B", "harm-qual-min", "harm-ext-7"]),
-        ("Cis7", &["harm-root-C", "harm-acc-#", "harm-qual-dom", "harm-ext-7"]),
+        (
+            "Cis7",
+            &["harm-root-C", "harm-acc-#", "harm-qual-dom", "harm-ext-7"],
+        ),
         ("Disdim", &["harm-root-D", "harm-acc-#", "harm-qual-dim"]),
-        ("Fism7", &["harm-root-F", "harm-acc-#", "harm-qual-min", "harm-ext-7"]),
-        ("Gis7", &["harm-root-G", "harm-acc-#", "harm-qual-dom", "harm-ext-7"]),
+        (
+            "Fism7",
+            &["harm-root-F", "harm-acc-#", "harm-qual-min", "harm-ext-7"],
+        ),
+        (
+            "Gis7",
+            &["harm-root-G", "harm-acc-#", "harm-qual-dom", "harm-ext-7"],
+        ),
         ("Ais", &["harm-root-A", "harm-acc-#", "harm-qual-maj"]),
-        ("Es7", &["harm-root-E", "harm-acc-b", "harm-qual-dom", "harm-ext-7"]),
-        ("Asmaj7", &["harm-root-A", "harm-acc-b", "harm-qual-maj", "harm-ext-7"]),
-        ("Des/F", &["harm-root-D", "harm-acc-b", "harm-qual-maj", "harm-slash", "harm-root-F"]),
-        ("Ges7", &["harm-root-G", "harm-acc-b", "harm-qual-dom", "harm-ext-7"]),
-        ("C/H", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-B"]),
-        ("C/Fis", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-F", "harm-acc-#"]),
-        ("C/Es", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-E", "harm-acc-b"]),
+        (
+            "Es7",
+            &["harm-root-E", "harm-acc-b", "harm-qual-dom", "harm-ext-7"],
+        ),
+        (
+            "Asmaj7",
+            &["harm-root-A", "harm-acc-b", "harm-qual-maj", "harm-ext-7"],
+        ),
+        (
+            "Des/F",
+            &[
+                "harm-root-D",
+                "harm-acc-b",
+                "harm-qual-maj",
+                "harm-slash",
+                "harm-root-F",
+            ],
+        ),
+        (
+            "Ges7",
+            &["harm-root-G", "harm-acc-b", "harm-qual-dom", "harm-ext-7"],
+        ),
+        (
+            "C/H",
+            &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-B"],
+        ),
+        (
+            "C/Fis",
+            &[
+                "harm-root-C",
+                "harm-qual-maj",
+                "harm-slash",
+                "harm-root-F",
+                "harm-acc-#",
+            ],
+        ),
+        (
+            "C/Es",
+            &[
+                "harm-root-C",
+                "harm-qual-maj",
+                "harm-slash",
+                "harm-root-E",
+                "harm-acc-b",
+            ],
+        ),
         ("Asus4", &["harm-root-A", "harm-qual-sus4"]),
         ("Esus4", &["harm-root-E", "harm-qual-sus4"]),
         // 6. Solfège roots & basses (without breaking CMi7 or dirty leaks)
@@ -964,14 +1311,29 @@ fn v5_exhaustive_harmony_canonicalizer_and_musicxml_roundtrip() {
         ("Rem7", &["harm-root-D", "harm-qual-min", "harm-ext-7"]),
         ("Mi7", &["harm-root-E", "harm-qual-dom", "harm-ext-7"]),
         ("Mim7", &["harm-root-E", "harm-qual-min", "harm-ext-7"]),
-        ("Fa#m7", &["harm-root-F", "harm-acc-#", "harm-qual-min", "harm-ext-7"]),
+        (
+            "Fa#m7",
+            &["harm-root-F", "harm-acc-#", "harm-qual-min", "harm-ext-7"],
+        ),
         ("SolM", &["harm-root-G", "harm-qual-maj"]),
         ("Lam7", &["harm-root-A", "harm-qual-min", "harm-ext-7"]),
-        ("Sibmaj7", &["harm-root-B", "harm-acc-b", "harm-qual-maj", "harm-ext-7"]),
+        (
+            "Sibmaj7",
+            &["harm-root-B", "harm-acc-b", "harm-qual-maj", "harm-ext-7"],
+        ),
         ("Sim7", &["harm-root-B", "harm-qual-min", "harm-ext-7"]),
-        ("C/Sol", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-G"]),
-        ("C/Ré", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-D"]),
-        ("C/Mi", &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-E"]),
+        (
+            "C/Sol",
+            &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-G"],
+        ),
+        (
+            "C/Ré",
+            &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-D"],
+        ),
+        (
+            "C/Mi",
+            &["harm-root-C", "harm-qual-maj", "harm-slash", "harm-root-E"],
+        ),
         ("CMi7", &["harm-root-C", "harm-qual-min", "harm-ext-7"]),
     ];
 
@@ -1041,27 +1403,71 @@ fn v5_exhaustive_harmony_canonicalizer_and_musicxml_roundtrip() {
     let hd1 = staff_headers(xml).expect("hd1");
     let (v5_1, _) = to_bekern_v5(&ev1, &hd1).expect("v5_1");
     let v5_str = v5_1.join(" ");
-    assert!(v5_str.contains("<harm-open> harm-nc <harm-close>"), "No Chord dropped:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-B harm-qual-min harm-ext-7 <harm-close>"), "Hm7:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-B harm-acc-b harm-qual-maj <harm-close>"), "German B:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-F harm-acc-# harm-qual-min harm-ext-7 <harm-close>"), "Fism7:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-G harm-qual-maj <harm-close>"), "SolM:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-C harm-qual-min harm-ext-7 <harm-close>"), "use-symbols minor-seventh:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-D harm-qual-halfdim <harm-close>"), "use-symbols half-dim:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-G harm-qual-dom harm-ext-7 harm-alt-b9 <harm-close>"), "7-9:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-C harm-qual-aug harm-ext-7 <harm-close>"), "7+:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-A harm-qual-maj harm-omit-3 <harm-close>"), "omit3:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-E harm-qual-dim <harm-close>"), "O dim:\n{v5_str}");
-    assert!(v5_str.contains("<harm-open> harm-root-C harm-qual-min harm-ext-7 harm-add-11 <harm-close>"), "m7(11):\n{v5_str}");
+    assert!(
+        v5_str.contains("<harm-open> harm-nc <harm-close>"),
+        "No Chord dropped:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<harm-open> harm-root-B harm-qual-min harm-ext-7 <harm-close>"),
+        "Hm7:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<harm-open> harm-root-B harm-acc-b harm-qual-maj <harm-close>"),
+        "German B:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<harm-open> harm-root-F harm-acc-# harm-qual-min harm-ext-7 <harm-close>"),
+        "Fism7:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<harm-open> harm-root-G harm-qual-maj <harm-close>"),
+        "SolM:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<harm-open> harm-root-C harm-qual-min harm-ext-7 <harm-close>"),
+        "use-symbols minor-seventh:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<harm-open> harm-root-D harm-qual-halfdim <harm-close>"),
+        "use-symbols half-dim:\n{v5_str}"
+    );
+    assert!(
+        v5_str
+            .contains("<harm-open> harm-root-G harm-qual-dom harm-ext-7 harm-alt-b9 <harm-close>"),
+        "7-9:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<harm-open> harm-root-C harm-qual-aug harm-ext-7 <harm-close>"),
+        "7+:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<harm-open> harm-root-A harm-qual-maj harm-omit-3 <harm-close>"),
+        "omit3:\n{v5_str}"
+    );
+    assert!(
+        v5_str.contains("<harm-open> harm-root-E harm-qual-dim <harm-close>"),
+        "O dim:\n{v5_str}"
+    );
+    assert!(
+        v5_str
+            .contains("<harm-open> harm-root-C harm-qual-min harm-ext-7 harm-add-11 <harm-close>"),
+        "m7(11):\n{v5_str}"
+    );
 
     let dec = decode_bekern_unmerged(&v5_str).expect("decode");
     let (sc, mut l) = parse_score(&dec).expect("parse");
     let xml2 = to_musicxml(&sc, &mut l);
-    assert!(!has_errors(&validate_musicxml(&xml2)), "XML errors:\n{xml2}");
+    assert!(
+        !has_errors(&validate_musicxml(&xml2)),
+        "XML errors:\n{xml2}"
+    );
     let ev2 = bekern_events(&xml2).expect("ev2");
     let hd2 = staff_headers(&xml2).expect("hd2");
     let (v5_2, _) = to_bekern_v5(&ev2, &hd2).expect("v5_2");
-    assert_eq!(v5_1, v5_2, "exhaustive harmony roundtrip must be bit-identical");
+    assert_eq!(
+        v5_1, v5_2,
+        "exhaustive harmony roundtrip must be bit-identical"
+    );
 }
 
 fn assert_v5_harm(raw: &str, expected: &[&str]) {
@@ -1087,7 +1493,10 @@ fn v5_generalized_solfege_german_english_collision_matrix() {
         ("Fadd13", &["harm-root-F", "harm-qual-maj", "harm-add-13"]),
         ("Faug", &["harm-root-F", "harm-qual-aug"]),
         ("Faug7", &["harm-root-F", "harm-qual-aug", "harm-ext-7"]),
-        ("Falt", &["harm-root-F", "harm-qual-dom", "harm-ext-7", "harm-alt-alt"]),
+        (
+            "Falt",
+            &["harm-root-F", "harm-qual-dom", "harm-ext-7", "harm-alt-alt"],
+        ),
         ("Domit3", &["harm-root-D", "harm-qual-maj", "harm-omit-3"]),
         ("Domit5", &["harm-root-D", "harm-qual-maj", "harm-omit-5"]),
         ("domit3", &["harm-root-D", "harm-qual-maj", "harm-omit-3"]),
@@ -1098,14 +1507,23 @@ fn v5_generalized_solfege_german_english_collision_matrix() {
         ("Asus4", &["harm-root-A", "harm-qual-sus4"]),
         ("Aaug", &["harm-root-A", "harm-qual-aug"]),
         ("Aadd9", &["harm-root-A", "harm-qual-maj", "harm-add-9"]),
-        ("Aalt", &["harm-root-A", "harm-qual-dom", "harm-ext-7", "harm-alt-alt"]),
+        (
+            "Aalt",
+            &["harm-root-A", "harm-qual-dom", "harm-ext-7", "harm-alt-alt"],
+        ),
         ("Ddim", &["harm-root-D", "harm-qual-dim"]),
         ("Ddim7", &["harm-root-D", "harm-qual-dim", "harm-ext-7"]),
         // Bb5 (Bb + 5) vs B(b5) (B + b5) and 7-5 / m7-5
         ("Bb5", &["harm-root-B", "harm-acc-b", "harm-qual-pow"]),
         ("B(b5)", &["harm-root-B", "harm-qual-maj", "harm-alt-b5"]),
-        ("B7(b5)", &["harm-root-B", "harm-qual-dom", "harm-ext-7", "harm-alt-b5"]),
-        ("B7-5", &["harm-root-B", "harm-qual-dom", "harm-ext-7", "harm-alt-b5"]),
+        (
+            "B7(b5)",
+            &["harm-root-B", "harm-qual-dom", "harm-ext-7", "harm-alt-b5"],
+        ),
+        (
+            "B7-5",
+            &["harm-root-B", "harm-qual-dom", "harm-ext-7", "harm-alt-b5"],
+        ),
         ("Bm7-5", &["harm-root-B", "harm-qual-halfdim"]),
         // English minor chords starting with `mi`/`min`
         ("Cmin7", &["harm-root-C", "harm-qual-min", "harm-ext-7"]),
@@ -1118,8 +1536,19 @@ fn v5_generalized_solfege_german_english_collision_matrix() {
 
     // Non-chord prose & dirty leaks must be rejected.
     for leak in [
-        "Solo", "solo", "GSolo", "Andante", "Tacet", "Fine", "CSolM", "CRe7", "CMiM", "EFa7",
-        "DDo7", "C79", "CQuestão",
+        "Solo",
+        "solo",
+        "GSolo",
+        "Andante",
+        "Tacet",
+        "Fine",
+        "CSolM",
+        "CRe7",
+        "CMiM",
+        "EFa7",
+        "DDo7",
+        "C79",
+        "CQuestão",
     ] {
         assert!(
             canonicalize_harmony_to_v5(leak, 0.0).is_none(),
@@ -1131,29 +1560,50 @@ fn v5_generalized_solfege_german_english_collision_matrix() {
     let genuine_solfege_german: &[(&str, &[&str])] = &[
         // Solfege
         ("Do", &["harm-root-C", "harm-qual-maj"]),
-        ("Do#m7", &["harm-root-C", "harm-acc-#", "harm-qual-min", "harm-ext-7"]),
+        (
+            "Do#m7",
+            &["harm-root-C", "harm-acc-#", "harm-qual-min", "harm-ext-7"],
+        ),
         ("Ré", &["harm-root-D", "harm-qual-maj"]),
         ("Re7", &["harm-root-D", "harm-qual-dom", "harm-ext-7"]),
         ("Mi", &["harm-root-E", "harm-qual-maj"]),
         ("Mim7", &["harm-root-E", "harm-qual-min", "harm-ext-7"]),
         ("Fa", &["harm-root-F", "harm-qual-maj"]),
-        ("Fa#m7b5", &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"]),
+        (
+            "Fa#m7b5",
+            &["harm-root-F", "harm-acc-#", "harm-qual-halfdim"],
+        ),
         ("Sol", &["harm-root-G", "harm-qual-maj"]),
         ("Sol7", &["harm-root-G", "harm-qual-dom", "harm-ext-7"]),
         ("La", &["harm-root-A", "harm-qual-maj"]),
         ("Lam7", &["harm-root-A", "harm-qual-min", "harm-ext-7"]),
         ("Si", &["harm-root-B", "harm-qual-maj"]),
-        ("Sib7", &["harm-root-B", "harm-acc-b", "harm-qual-dom", "harm-ext-7"]),
+        (
+            "Sib7",
+            &["harm-root-B", "harm-acc-b", "harm-qual-dom", "harm-ext-7"],
+        ),
         // German
         ("H", &["harm-root-B", "harm-qual-maj"]),
         ("Hm7", &["harm-root-B", "harm-qual-min", "harm-ext-7"]),
         ("H7", &["harm-root-B", "harm-qual-dom", "harm-ext-7"]),
         ("Fis", &["harm-root-F", "harm-acc-#", "harm-qual-maj"]),
-        ("Fism7", &["harm-root-F", "harm-acc-#", "harm-qual-min", "harm-ext-7"]),
-        ("Cis7", &["harm-root-C", "harm-acc-#", "harm-qual-dom", "harm-ext-7"]),
+        (
+            "Fism7",
+            &["harm-root-F", "harm-acc-#", "harm-qual-min", "harm-ext-7"],
+        ),
+        (
+            "Cis7",
+            &["harm-root-C", "harm-acc-#", "harm-qual-dom", "harm-ext-7"],
+        ),
         ("Es", &["harm-root-E", "harm-acc-b", "harm-qual-maj"]),
-        ("Esmaj7", &["harm-root-E", "harm-acc-b", "harm-qual-maj", "harm-ext-7"]),
-        ("As7", &["harm-root-A", "harm-acc-b", "harm-qual-dom", "harm-ext-7"]),
+        (
+            "Esmaj7",
+            &["harm-root-E", "harm-acc-b", "harm-qual-maj", "harm-ext-7"],
+        ),
+        (
+            "As7",
+            &["harm-root-A", "harm-acc-b", "harm-qual-dom", "harm-ext-7"],
+        ),
         ("Des", &["harm-root-D", "harm-acc-b", "harm-qual-maj"]),
         ("Ges", &["harm-root-G", "harm-acc-b", "harm-qual-maj"]),
     ];
@@ -1357,9 +1807,15 @@ fn v5_full_musicxml_to_bekern_matrix_with_volta2_fadd4() {
     let dec = decode_bekern_unmerged(&v5_str).expect("decode");
     let (sc, mut l) = parse_score(&dec).expect("parse");
     let xml2 = to_musicxml(&sc, &mut l);
-    assert!(!has_errors(&validate_musicxml(&xml2)), "XML errors:\n{xml2}");
+    assert!(
+        !has_errors(&validate_musicxml(&xml2)),
+        "XML errors:\n{xml2}"
+    );
     let ev2 = bekern_events(&xml2).expect("ev2");
     let hd2 = staff_headers(&xml2).expect("hd2");
     let (v5_2, _) = to_bekern_v5(&ev2, &hd2).expect("v5_2");
-    assert_eq!(v5_1, v5_2, "volta-2 + full collision matrix roundtrip must be bit-identical");
+    assert_eq!(
+        v5_1, v5_2,
+        "volta-2 + full collision matrix roundtrip must be bit-identical"
+    );
 }

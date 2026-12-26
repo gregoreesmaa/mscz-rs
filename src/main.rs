@@ -8,9 +8,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use mscz::{
     bekern::{to_bekern, to_bekern_full, to_bekern_v2, to_bekern_v4, to_bekern_v5},
-    decode::{
-        decode_bekern, decode_bekern_unmerged, decode_bekern_with_errata,
-    },
+    decode::{decode_bekern, decode_bekern_unmerged, decode_bekern_with_errata},
     example_input, has_errors,
     instrument::{apply_part_names, resolve_score_instruments},
     is_empty_score_input,
@@ -165,10 +163,20 @@ struct BekernArgs {
     #[arg(long, default_value_t = false, conflicts_with = "v2")]
     full: bool,
     /// Emit `bekern_v4` (opt-in Phase-6..8 closed-set musical notation additions).
-    #[arg(long = "v4", alias = "full-v4", default_value_t = false, conflicts_with = "v2")]
+    #[arg(
+        long = "v4",
+        alias = "full-v4",
+        default_value_t = false,
+        conflicts_with = "v2"
+    )]
     full_v4: bool,
     /// Emit `bekern_v5` (native closed-set inline harmony and tempo/metronome).
-    #[arg(long = "v5", alias = "full-v5", default_value_t = false, conflicts_with = "v2")]
+    #[arg(
+        long = "v5",
+        alias = "full-v5",
+        default_value_t = false,
+        conflicts_with = "v2"
+    )]
     full_v5: bool,
 }
 
@@ -805,9 +813,8 @@ fn cmd_bekern_decode(a: &BekernDecodeArgs) -> Result<(), Err> {
     let text =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
     let mut score = if a.lenient {
-        let (decoded, warnings) =
-            decode_bekern_with_errata(&text, true, true, a.preserve_errata)
-                .map_err(|e| format!("{}: {e}", a.input.display()))?;
+        let (decoded, warnings) = decode_bekern_with_errata(&text, true, true, a.preserve_errata)
+            .map_err(|e| format!("{}: {e}", a.input.display()))?;
         if !warnings.is_empty() {
             eprintln!(
                 "warning: lenient decode recovered {} issue(s) (malformed_headers={}, unclosed_spans={}, orphan_closers={}, skipped_tokens={})",
@@ -1200,7 +1207,8 @@ mod cli_tests {
     #[test]
     fn bekern_cli_accepts_v4_and_full_v4_flags_and_emits_v4_tokens() {
         let cli_v4 = Cli::try_parse_from([
-            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s", "--v4",
+            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s",
+            "--v4",
         ])
         .expect("parse --v4");
         match cli_v4.cmd {
@@ -1208,7 +1216,17 @@ mod cli_tests {
             other => panic!("unexpected cmd: {other:?}"),
         }
         let cli_alias = Cli::try_parse_from([
-            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s", "--full-v4",
+            "mscz",
+            "bekern",
+            "--input",
+            "in.xml",
+            "--out",
+            "out",
+            "--page",
+            "1",
+            "--stem",
+            "s",
+            "--full-v4",
         ])
         .expect("parse --full-v4 alias");
         match cli_alias.cmd {
@@ -1253,13 +1271,17 @@ mod cli_tests {
         .expect("cmd_bekern --v4 succeeds");
         let emitted = fs::read_to_string(out_dir.join("v4test-bekern.txt")).expect("read bekern");
         assert!(emitted.contains("dyn-sp"), "missing dyn-sp: {emitted}");
-        assert!(emitted.contains("bar-rest-hidden"), "missing bar-rest-hidden: {emitted}");
+        assert!(
+            emitted.contains("bar-rest-hidden"),
+            "missing bar-rest-hidden: {emitted}"
+        );
     }
 
     #[test]
     fn bekern_cli_accepts_v5_and_full_v5_flags_and_emits_v5_tokens() {
         let cli_v5 = Cli::try_parse_from([
-            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s", "--v5",
+            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s",
+            "--v5",
         ])
         .expect("parse --v5");
         match cli_v5.cmd {
@@ -1267,7 +1289,17 @@ mod cli_tests {
             other => panic!("unexpected cmd: {other:?}"),
         }
         let cli_alias = Cli::try_parse_from([
-            "mscz", "bekern", "--input", "in.xml", "--out", "out", "--page", "1", "--stem", "s", "--full-v5",
+            "mscz",
+            "bekern",
+            "--input",
+            "in.xml",
+            "--out",
+            "out",
+            "--page",
+            "1",
+            "--stem",
+            "s",
+            "--full-v5",
         ])
         .expect("parse --full-v5 alias");
         match cli_alias.cmd {
@@ -1316,7 +1348,13 @@ mod cli_tests {
         .expect("cmd_bekern --v5 succeeds");
         let emitted = fs::read_to_string(out_dir.join("v5test-bekern.txt")).expect("read bekern");
         assert!(emitted.contains("<tempo-open> tempo-med tempo-jazz tempo-unit-quarter bpm-1 bpm-4 bpm-0 <tempo-close>"), "missing v5 tempo: {emitted}");
-        assert!(emitted.contains("<harm-open> harm-root-A harm-qual-min harm-ext-7 <harm-close>"), "missing v5 harm: {emitted}");
-        assert!(!emitted.contains("<harm>"), "v5 must not emit legacy <harm>: {emitted}");
+        assert!(
+            emitted.contains("<harm-open> harm-root-A harm-qual-min harm-ext-7 <harm-close>"),
+            "missing v5 harm: {emitted}"
+        );
+        assert!(
+            !emitted.contains("<harm>"),
+            "v5 must not emit legacy <harm>: {emitted}"
+        );
     }
 }

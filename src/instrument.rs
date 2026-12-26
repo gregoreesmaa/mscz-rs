@@ -1062,8 +1062,12 @@ fn fold_char(c: char, out: &mut String) {
     match c {
         '♭' => out.push('b'),
         '♯' => out.push('#'),
-        'ä' | 'á' | 'à' | 'â' | 'ã' | 'å' | 'Ä' | 'Á' | 'À' | 'Â' | 'Ã' | 'Å' => out.push('a'),
-        'ö' | 'ó' | 'ò' | 'ô' | 'õ' | 'ø' | 'Ö' | 'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ø' => out.push('o'),
+        'ä' | 'á' | 'à' | 'â' | 'ã' | 'å' | 'Ä' | 'Á' | 'À' | 'Â' | 'Ã' | 'Å' => {
+            out.push('a')
+        }
+        'ö' | 'ó' | 'ò' | 'ô' | 'õ' | 'ø' | 'Ö' | 'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ø' => {
+            out.push('o')
+        }
         'ü' | 'ú' | 'ù' | 'û' | 'Ü' | 'Ú' | 'Ù' | 'Û' => out.push('u'),
         'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => out.push('e'),
         'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => out.push('i'),
@@ -1515,8 +1519,8 @@ pub fn resolve_score_instruments(score: &mut ScoreInput, page_hints: &[&str]) ->
 mod tests {
     use super::*;
     use crate::{
-        mscx_import::import_mscx, musicxml_import::score_input_from_musicxml, parse_score,
-        to_mscx, to_musicxml, NoteInput, PartInput,
+        mscx_import::import_mscx, musicxml_import::score_input_from_musicxml, parse_score, to_mscx,
+        to_musicxml, NoteInput, PartInput,
     };
 
     fn dummy_part(name: &str, key_fifths: Option<i32>) -> PartInput {
@@ -1561,7 +1565,10 @@ mod tests {
         assert_eq!(match_instrument("Trompete in B").unwrap().id, "trumpet-bb");
         assert_eq!(match_instrument("Cor en Fa").unwrap().id, "horn-f");
         assert_eq!(match_instrument("Horn in F 1-2").unwrap().id, "horn-f");
-        assert_eq!(match_instrument("Klarinette in A").unwrap().id, "clarinet-a");
+        assert_eq!(
+            match_instrument("Klarinette in A").unwrap().id,
+            "clarinet-a"
+        );
         assert_eq!(match_instrument("Cor Anglais").unwrap().id, "english-horn");
         assert_eq!(match_instrument("Glockenspiel").unwrap().id, "glockenspiel");
         // OCR typo tolerance
@@ -1687,10 +1694,16 @@ mod tests {
         let summary = resolve_score_instruments(&mut score, &["Score in C"]);
         assert!(summary.concert_pitch_detected);
         // Piccolo retains +12, Contrabass retains -12; Horn & Clarinet stripped to concert.
-        assert_eq!(score.parts[0].full.as_deref().unwrap().transpose_octave, Some(1));
+        assert_eq!(
+            score.parts[0].full.as_deref().unwrap().transpose_octave,
+            Some(1)
+        );
         assert_eq!(score.parts[1].full.as_deref().unwrap().transpose, None);
         assert_eq!(score.parts[2].full.as_deref().unwrap().transpose, None);
-        assert_eq!(score.parts[3].full.as_deref().unwrap().transpose_octave, Some(-1));
+        assert_eq!(
+            score.parts[3].full.as_deref().unwrap().transpose_octave,
+            Some(-1)
+        );
     }
 
     #[test]
@@ -1707,7 +1720,10 @@ mod tests {
         };
         resolve_score_instruments(&mut score, &[]);
         // Model's explicit transpose is preserved!
-        assert_eq!(score.parts[0].full.as_deref().unwrap().transpose, Some((-5, -9)));
+        assert_eq!(
+            score.parts[0].full.as_deref().unwrap().transpose,
+            Some((-5, -9))
+        );
     }
 
     #[test]
@@ -1737,15 +1753,24 @@ mod tests {
 
         let imported_xml = score_input_from_musicxml(&xml).unwrap();
         assert_eq!(
-            imported_xml.parts[0].full.as_deref().and_then(|f| f.short_name.as_deref()),
+            imported_xml.parts[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.short_name.as_deref()),
             Some("Picc.")
         );
         assert_eq!(
-            imported_xml.parts[0].full.as_deref().and_then(|f| f.transpose_octave),
+            imported_xml.parts[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.transpose_octave),
             Some(1)
         );
         assert_eq!(
-            imported_xml.parts[1].full.as_deref().and_then(|f| f.transpose),
+            imported_xml.parts[1]
+                .full
+                .as_deref()
+                .and_then(|f| f.transpose),
             Some((-2, -3))
         );
 
@@ -1762,19 +1787,31 @@ mod tests {
 
         let imported_mscx = import_mscx(&mscx).unwrap();
         assert_eq!(
-            imported_mscx.parts[0].full.as_deref().and_then(|f| f.short_name.as_deref()),
+            imported_mscx.parts[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.short_name.as_deref()),
             Some("Picc.")
         );
         assert_eq!(
-            imported_mscx.parts[0].full.as_deref().and_then(|f| f.transpose),
+            imported_mscx.parts[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.transpose),
             Some((7, 12))
         );
         assert_eq!(
-            imported_mscx.parts[2].full.as_deref().and_then(|f| f.transpose),
+            imported_mscx.parts[2]
+                .full
+                .as_deref()
+                .and_then(|f| f.transpose),
             Some((-4, -7))
         );
         assert_eq!(
-            imported_mscx.parts[3].full.as_deref().and_then(|f| f.transpose),
+            imported_mscx.parts[3]
+                .full
+                .as_deref()
+                .and_then(|f| f.transpose),
             Some((-7, -12))
         );
     }
@@ -1800,7 +1837,9 @@ mod tests {
     fn mid_piece_inst_change_and_transpose_roundtrip() {
         assert_eq!(parse_inst_change_cue("To Flute").unwrap().id, "flute");
         assert_eq!(
-            parse_inst_change_cue("Switch to Clarinet in Bb").unwrap().id,
+            parse_inst_change_cue("Switch to Clarinet in Bb")
+                .unwrap()
+                .id,
             "clarinet-bb"
         );
         assert_eq!(
@@ -1860,7 +1899,9 @@ mod tests {
         };
         let (score, mut losses) = parse_score(&score_in).unwrap();
         let xml = to_musicxml(&score, &mut losses);
-        assert!(xml.contains("<transpose><diatonic>-4</diatonic><chromatic>-7</chromatic></transpose>"));
+        assert!(
+            xml.contains("<transpose><diatonic>-4</diatonic><chromatic>-7</chromatic></transpose>")
+        );
         let mscx = to_mscx(&score, &mut losses);
         assert!(mscx.contains("<InstrumentChange>"));
         assert!(mscx.contains("<text>To Flute</text>"));
@@ -1892,10 +1933,22 @@ mod tests {
         let xml = to_musicxml(&score, &mut losses);
 
         let headers = staff_headers(&xml).unwrap();
-        assert_eq!(headers[0].full.as_deref().and_then(|f| f.transpose), Some((7, 12)));
-        assert_eq!(headers[1].full.as_deref().and_then(|f| f.transpose), Some((-8, -14)));
-        assert_eq!(headers[2].full.as_deref().and_then(|f| f.transpose), Some((-12, -21)));
-        assert_eq!(headers[3].full.as_deref().and_then(|f| f.transpose), Some((-7, -12)));
+        assert_eq!(
+            headers[0].full.as_deref().and_then(|f| f.transpose),
+            Some((7, 12))
+        );
+        assert_eq!(
+            headers[1].full.as_deref().and_then(|f| f.transpose),
+            Some((-8, -14))
+        );
+        assert_eq!(
+            headers[2].full.as_deref().and_then(|f| f.transpose),
+            Some((-12, -21))
+        );
+        assert_eq!(
+            headers[3].full.as_deref().and_then(|f| f.transpose),
+            Some((-7, -12))
+        );
 
         let events = bekern_events(&xml).unwrap();
         let (toks, _) = to_bekern_full(&events, &headers).unwrap();
@@ -1909,10 +1962,18 @@ mod tests {
         let decoded = decode_bekern(&stream).unwrap();
         let (rt_score, mut rt_losses) = parse_score(&decoded).unwrap();
         let rt_xml = to_musicxml(&rt_score, &mut rt_losses);
-        assert!(rt_xml.contains("<diatonic>0</diatonic><chromatic>0</chromatic><octave-change>1</octave-change>"));
-        assert!(rt_xml.contains("<diatonic>-1</diatonic><chromatic>-2</chromatic><octave-change>-1</octave-change>"));
-        assert!(rt_xml.contains("<diatonic>-5</diatonic><chromatic>-9</chromatic><octave-change>-1</octave-change>"));
-        assert!(rt_xml.contains("<diatonic>0</diatonic><chromatic>0</chromatic><octave-change>-1</octave-change>"));
+        assert!(rt_xml.contains(
+            "<diatonic>0</diatonic><chromatic>0</chromatic><octave-change>1</octave-change>"
+        ));
+        assert!(rt_xml.contains(
+            "<diatonic>-1</diatonic><chromatic>-2</chromatic><octave-change>-1</octave-change>"
+        ));
+        assert!(rt_xml.contains(
+            "<diatonic>-5</diatonic><chromatic>-9</chromatic><octave-change>-1</octave-change>"
+        ));
+        assert!(rt_xml.contains(
+            "<diatonic>0</diatonic><chromatic>0</chromatic><octave-change>-1</octave-change>"
+        ));
         let rt_mscx = to_mscx(&rt_score, &mut rt_losses);
         assert!(rt_mscx.contains("<transposeDiatonic>-8</transposeDiatonic>"));
         assert!(rt_mscx.contains("<transposeChromatic>-14</transposeChromatic>"));
@@ -1955,7 +2016,10 @@ mod tests {
         };
         resolve_score_instruments(&mut band, &[]);
         let band_bass = band.parts[3].full.as_deref().unwrap();
-        assert_eq!(band_bass.instrument_sound.as_deref(), Some("pluck.bass.electric"));
+        assert_eq!(
+            band_bass.instrument_sound.as_deref(),
+            Some("pluck.bass.electric")
+        );
         assert_eq!(band_bass.transpose_octave, Some(-1));
 
         // 3. Choir + explicit "Bass Guitar" + "Contrabass": explicit names stay instrumental.
@@ -1971,16 +2035,47 @@ mod tests {
         };
         resolve_score_instruments(&mut choir_band, &[]);
         assert_eq!(
-            choir_band.parts[1].full.as_deref().unwrap().instrument_sound.as_deref(),
+            choir_band.parts[1]
+                .full
+                .as_deref()
+                .unwrap()
+                .instrument_sound
+                .as_deref(),
             Some("pluck.bass.electric")
         );
-        assert_eq!(choir_band.parts[1].full.as_deref().unwrap().transpose_octave, Some(-1));
         assert_eq!(
-            choir_band.parts[2].full.as_deref().unwrap().instrument_sound.as_deref(),
+            choir_band.parts[1]
+                .full
+                .as_deref()
+                .unwrap()
+                .transpose_octave,
+            Some(-1)
+        );
+        assert_eq!(
+            choir_band.parts[2]
+                .full
+                .as_deref()
+                .unwrap()
+                .instrument_sound
+                .as_deref(),
             Some("strings.contrabass")
         );
-        assert_eq!(choir_band.parts[2].full.as_deref().unwrap().transpose_octave, Some(-1));
-        assert_eq!(choir_band.parts[3].full.as_deref().unwrap().transpose_octave, Some(2));
+        assert_eq!(
+            choir_band.parts[2]
+                .full
+                .as_deref()
+                .unwrap()
+                .transpose_octave,
+            Some(-1)
+        );
+        assert_eq!(
+            choir_band.parts[3]
+                .full
+                .as_deref()
+                .unwrap()
+                .transpose_octave,
+            Some(2)
+        );
 
         // 4. Solo bare "Bass" (no vocal siblings): stays electric bass (-1 octave).
         let mut solo_bass = ScoreInput {
@@ -1990,9 +2085,17 @@ mod tests {
         };
         resolve_score_instruments(&mut solo_bass, &[]);
         assert_eq!(
-            solo_bass.parts[0].full.as_deref().unwrap().instrument_sound.as_deref(),
+            solo_bass.parts[0]
+                .full
+                .as_deref()
+                .unwrap()
+                .instrument_sound
+                .as_deref(),
             Some("pluck.bass.electric")
         );
-        assert_eq!(solo_bass.parts[0].full.as_deref().unwrap().transpose_octave, Some(-1));
+        assert_eq!(
+            solo_bass.parts[0].full.as_deref().unwrap().transpose_octave,
+            Some(-1)
+        );
     }
 }

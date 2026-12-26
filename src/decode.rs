@@ -107,24 +107,25 @@ fn parse_time_v4_at(
             let mut groups: Vec<(Vec<u32>, Option<u32>)> = vec![(Vec::new(), None)];
             let mut in_den = false;
             let mut cur_digits = String::new();
-            let flush_digits = |cur_digits: &mut String,
-                                in_den: bool,
-                                groups: &mut Vec<(Vec<u32>, Option<u32>)>| {
-                if !cur_digits.is_empty() {
-                    if let Ok(v) = cur_digits.parse::<u32>() {
-                        if v > 0 {
-                            if in_den {
-                                if let Some(last) = groups.last_mut() {
-                                    last.1 = Some(v);
+            let flush_digits =
+                |cur_digits: &mut String,
+                 in_den: bool,
+                 groups: &mut Vec<(Vec<u32>, Option<u32>)>| {
+                    if !cur_digits.is_empty() {
+                        if let Ok(v) = cur_digits.parse::<u32>() {
+                            if v > 0 {
+                                if in_den {
+                                    if let Some(last) = groups.last_mut() {
+                                        last.1 = Some(v);
+                                    }
+                                } else if let Some(last) = groups.last_mut() {
+                                    last.0.push(v);
                                 }
-                            } else if let Some(last) = groups.last_mut() {
-                                last.0.push(v);
                             }
                         }
+                        cur_digits.clear();
                     }
-                    cur_digits.clear();
-                }
-            };
+                };
             while let Some(&tk) = toks.get(j) {
                 j += 1;
                 if tk == "time-close" {
@@ -180,7 +181,12 @@ fn parse_time_v4_at(
                     j,
                 ));
             }
-            let default_den = groups.iter().rev().find_map(|(_, d)| *d).unwrap_or(4).max(1);
+            let default_den = groups
+                .iter()
+                .rev()
+                .find_map(|(_, d)| *d)
+                .unwrap_or(4)
+                .max(1);
             let mut lcm_den = 1u32;
             for &(_, d) in &groups {
                 lcm_den = lcm_u32(lcm_den, d.unwrap_or(default_den));
@@ -325,7 +331,11 @@ impl NoteMods {
                     }
                 }
                 for l in &b.lyrics {
-                    if !m.lyrics.iter().any(|(v, _, txt, _)| *v == l.0 && txt == &l.2) {
+                    if !m
+                        .lyrics
+                        .iter()
+                        .any(|(v, _, txt, _)| *v == l.0 && txt == &l.2)
+                    {
                         m.lyrics.push(l.clone());
                     }
                 }
@@ -993,13 +1003,16 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
         }
         let explicit_tuning = part.full.as_deref().and_then(|f| f.staff_tuning.as_deref());
         let staff_lines = part.full.as_deref().and_then(|f| f.staff_lines);
-        let is_4string_untuned = explicit_tuning.is_none()
-            && (part.clef_line == Some(4) || staff_lines == Some(4));
-        let is_5string_untuned = explicit_tuning.is_none() && !is_4string_untuned && staff_lines == Some(5);
+        let is_4string_untuned =
+            explicit_tuning.is_none() && (part.clef_line == Some(4) || staff_lines == Some(4));
+        let is_5string_untuned =
+            explicit_tuning.is_none() && !is_4string_untuned && staff_lines == Some(5);
         let mut matched_alt_4str: Option<&[i32; 4]> = None;
         let mut matched_alt_5str: Option<&[i32; 5]> = None;
         let mut matched_alt_6str: Option<&[i32; 6]> = None;
-        if explicit_tuning.is_none() && (is_4string_untuned || is_5string_untuned || staff_lines == Some(6)) {
+        if explicit_tuning.is_none()
+            && (is_4string_untuned || is_5string_untuned || staff_lines == Some(6))
+        {
             let max_str = if is_4string_untuned {
                 4u32
             } else if is_5string_untuned {
@@ -1038,11 +1051,15 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
                 if is_4string_untuned {
                     let bass4_matches = pitched_tab
                         .iter()
-                        .filter(|&&(s_idx, fret, wm)| BASS4_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm)
+                        .filter(|&&(s_idx, fret, wm)| {
+                            BASS4_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm
+                        })
                         .count();
                     let uke_matches = pitched_tab
                         .iter()
-                        .filter(|&&(s_idx, fret, wm)| UKULELE_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm)
+                        .filter(|&&(s_idx, fret, wm)| {
+                            UKULELE_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm
+                        })
                         .count();
                     if uke_matches * 5 >= total * 4 && uke_matches > bass4_matches {
                         matched_alt_4str = Some(&UKULELE_TAB_TUNING_MIDI);
@@ -1050,11 +1067,15 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
                 } else if is_5string_untuned {
                     let bass5_matches = pitched_tab
                         .iter()
-                        .filter(|&&(s_idx, fret, wm)| BASS5_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm)
+                        .filter(|&&(s_idx, fret, wm)| {
+                            BASS5_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm
+                        })
                         .count();
                     let banjo_matches = pitched_tab
                         .iter()
-                        .filter(|&&(s_idx, fret, wm)| BANJO5_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm)
+                        .filter(|&&(s_idx, fret, wm)| {
+                            BANJO5_TAB_TUNING_MIDI[s_idx] + fret as i32 == wm
+                        })
                         .count();
                     if banjo_matches * 5 >= total * 4 && banjo_matches > bass5_matches {
                         matched_alt_5str = Some(&BANJO5_TAB_TUNING_MIDI);
@@ -1083,8 +1104,11 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
                 }
             }
         }
-        let default_6str_guitar =
-            explicit_tuning.is_none() && !is_4string_untuned && !is_5string_untuned && staff_lines == Some(6) && matched_alt_6str.is_none();
+        let default_6str_guitar = explicit_tuning.is_none()
+            && !is_4string_untuned
+            && !is_5string_untuned
+            && staff_lines == Some(6)
+            && matched_alt_6str.is_none();
         let default_bass_reconcile = (is_4string_untuned && matched_alt_4str.is_none())
             || (is_5string_untuned && matched_alt_5str.is_none());
         let tuning_midi: &[i32] = match explicit_tuning {
@@ -1166,7 +1190,10 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
         if tok == "<transpose>" {
             j += 1;
             if toks.get(j).and_then(|s| s.parse::<i32>().ok()).is_some()
-                && toks.get(j + 1).and_then(|s| s.parse::<i32>().ok()).is_some()
+                && toks
+                    .get(j + 1)
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .is_some()
             {
                 j += 2;
             }
@@ -1237,9 +1264,10 @@ fn resolve_target_seg(toks: &[&str], idx_after: usize, current_seg: usize) -> us
             "rep-count" | "slash-except-voice" | "brep-except-voice" | "capo" | "tup-norm"
         ) {
             j += 1;
-            if toks.get(j).is_some_and(|s| {
-                s.parse::<u32>().is_ok() || written_dur(s).is_some()
-            }) {
+            if toks
+                .get(j)
+                .is_some_and(|s| s.parse::<u32>().is_ok() || written_dur(s).is_some())
+            {
                 j += 1;
             }
             continue;
@@ -1592,6 +1620,7 @@ fn assign_segments_to_staves(
 ///
 /// When `m_st >= k` or the cutaway run has neither pitched notes nor explicit
 /// clefs, falls back to positional identity `0..m_st.min(k)`.
+#[allow(clippy::too_many_arguments)]
 fn align_cutaway_staves(
     local_clefs: &[Option<(char, u32, Option<i32>)>],
     local_mean_midi: &[Option<f64>],
@@ -1658,8 +1687,8 @@ fn align_cutaway_staves(
     let mut dp = vec![vec![inf; k]; m_st];
     let mut prev = vec![vec![0usize; k]; m_st];
 
-    for t in 0..=(k - m_st) {
-        dp[0][t] = slot_cost(0, t);
+    for (t, slot) in dp[0].iter_mut().enumerate().take(k - m_st + 1) {
+        *slot = slot_cost(0, t);
     }
     for s in 1..m_st {
         let t_min = s;
@@ -1683,9 +1712,9 @@ fn align_cutaway_staves(
 
     let mut best_t = m_st - 1;
     let mut best_val = inf;
-    for t in (m_st - 1)..k {
-        if dp[m_st - 1][t] < best_val {
-            best_val = dp[m_st - 1][t];
+    for (t, &val) in dp[m_st - 1].iter().enumerate().take(k).skip(m_st - 1) {
+        if val < best_val {
+            best_val = val;
             best_t = t;
         }
     }
@@ -1734,11 +1763,7 @@ fn align_cutaway_staves(
                     }
                 }
                 for j in nt..k {
-                    let gap_pen = if nt > 0 {
-                        0.5 * ((j - nt) as f64)
-                    } else {
-                        0.0
-                    };
+                    let gap_pen = if nt > 0 { 0.5 * ((j - nt) as f64) } else { 0.0 };
                     let cand = base + slot_cost(s, j) + gap_pen;
                     if cand < sdp[s + 1][j + 1] {
                         sdp[s + 1][j + 1] = cand;
@@ -1749,9 +1774,9 @@ fn align_cutaway_staves(
         }
         let mut best_nt = 0usize;
         let mut best_sval = inf;
-        for nt in 1..=k {
-            if sdp[m_st][nt] < best_sval {
-                best_sval = sdp[m_st][nt];
+        for (nt, &val) in sdp[m_st].iter().enumerate().take(k + 1).skip(1) {
+            if val < best_sval {
+                best_sval = val;
                 best_nt = nt;
             }
         }
@@ -1764,16 +1789,14 @@ fn align_cutaway_staves(
                 cur_nt = prev_nt;
             }
             let bad_pitched_alt = (0..m_st)
-                .filter(|&s| {
-                    local_has_pitched[s]
-                        && assigned[s].is_none_or(|t| !active_in_full[t])
-                })
+                .filter(|&s| local_has_pitched[s] && assigned[s].is_none_or(|t| !active_in_full[t]))
                 .count();
             let is_perc_clef = |c: char| matches!(c, 'p' | 'P' | 'X');
             let orig_perc_mismatch = (0..m_st)
                 .filter(|&s| {
-                    local_clefs[s]
-                        .is_some_and(|(ls, _, _)| is_perc_clef(ls) != is_perc_clef(score_clefs[out[s]].0))
+                    local_clefs[s].is_some_and(|(ls, _, _)| {
+                        is_perc_clef(ls) != is_perc_clef(score_clefs[out[s]].0)
+                    })
                 })
                 .count();
             let alt_perc_mismatch = (0..m_st)
@@ -2074,10 +2097,7 @@ fn align_named_cutaway_blocks(
                 let s_active = active_before.get(s).copied().unwrap_or(false);
 
                 if name_matches {
-                    if b_is_vocal_or_unnamed
-                        && c_is_choir
-                        && !s_active
-                        && has_active_vocal_for_clef
+                    if b_is_vocal_or_unnamed && c_is_choir && !s_active && has_active_vocal_for_clef
                     {
                         // Tacet all-bar-rest choir slot overridden when an active vocal slot
                         // (e.g. Solo) matches the clef.
@@ -2159,9 +2179,9 @@ fn align_named_cutaway_blocks(
         let mut prev = vec![vec![0usize; n_canon]; n_blocks];
         let w0 = vis_blocks[0].1 - vis_blocks[0].0;
         let max_s0 = n_canon.saturating_sub(suffix_w[0]);
-        for s in 0..=max_s0 {
+        for (s, slot) in dp[0].iter_mut().enumerate().take(max_s0 + 1) {
             if s + w0 <= n_canon {
-                dp[0][s] = block_cost(0, s);
+                *slot = block_cost(0, s);
             }
         }
         for b in 1..n_blocks {
@@ -2184,13 +2204,17 @@ fn align_named_cutaway_blocks(
                 }
                 let prev_unnamed = parsed_groups[vis_blocks[b - 1].0].part_name.is_none();
                 let cur_unnamed = parsed_groups[vis_blocks[b].0].part_name.is_none();
-                let gap_weight = if prev_unnamed && cur_unnamed { 5.0 } else { 0.0 };
+                let gap_weight = if prev_unnamed && cur_unnamed {
+                    5.0
+                } else {
+                    0.0
+                };
                 let mut best_prev = ps_min;
                 let mut best_prev_val = inf;
-                for ps in ps_min..=ps_max {
-                    if dp[b - 1][ps].is_finite() {
+                for (ps, &prev_cost) in dp[b - 1].iter().enumerate().take(ps_max + 1).skip(ps_min) {
+                    if prev_cost.is_finite() {
                         let gap = (s - (ps + prev_w)) as f64;
-                        let cand = dp[b - 1][ps] + gap_weight * gap;
+                        let cand = prev_cost + gap_weight * gap;
                         if cand < best_prev_val {
                             best_prev_val = cand;
                             best_prev = ps;
@@ -2207,9 +2231,14 @@ fn align_named_cutaway_blocks(
         let last_max = n_canon.saturating_sub(suffix_w[n_blocks - 1]);
         let mut best_last = last_min;
         let mut best_val = inf;
-        for s in last_min..=last_max {
-            if dp[n_blocks - 1][s] < best_val {
-                best_val = dp[n_blocks - 1][s];
+        for (s, &val) in dp[n_blocks - 1]
+            .iter()
+            .enumerate()
+            .take(last_max + 1)
+            .skip(last_min)
+        {
+            if val < best_val {
+                best_val = val;
                 best_last = s;
             }
         }
@@ -2412,9 +2441,10 @@ fn parse_sys_header_groups<'a>(
             if toks.get(g) == Some(&"<staff-ossia>") {
                 g += 1;
             }
-            if let Some(&ls) = toks.get(g).filter(|s| {
-                s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok()
-            }) {
+            if let Some(&ls) = toks
+                .get(g)
+                .filter(|s| s.starts_with("lines-") && s["lines-".len()..].parse::<u32>().is_ok())
+            {
                 staff_lines = ls["lines-".len()..].parse::<u32>().ok().filter(|&n| n >= 1);
                 g += 1;
             }
@@ -2501,10 +2531,9 @@ fn parse_sys_header_groups<'a>(
             } else {
                 None
             };
-            time_tok2 = if let (Some(tt1), Some(&tt2)) = (
-                time_tok,
-                toks.get(g).filter(|s| s.starts_with("time-")),
-            ) {
+            time_tok2 = if let (Some(tt1), Some(&tt2)) =
+                (time_tok, toks.get(g).filter(|s| s.starts_with("time-")))
+            {
                 if tt2 != tt1 {
                     g += 1;
                     Some(tt2)
@@ -2588,22 +2617,14 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
         .map(|b| b.len())
         .min()
         .unwrap_or(0);
-    let max_parts = blocks_per_sys
-        .iter()
-        .map(|b| b.len())
-        .max()
-        .unwrap_or(0);
+    let max_parts = blocks_per_sys.iter().map(|b| b.len()).max().unwrap_or(0);
     let min_staves = systems
         .iter()
         .filter(|s| !s.is_empty())
         .map(|s| s.len())
         .min()
         .unwrap_or(0);
-    let max_staves = systems
-        .iter()
-        .map(|s| s.len())
-        .max()
-        .unwrap_or(0);
+    let max_staves = systems.iter().map(|s| s.len()).max().unwrap_or(0);
 
     // Non-cutaway invariant: when all systems share identical `n_parts` and `n_staves`
     // (including all 1-part scores), noisy OCR `<part_name>` differences across systems
@@ -2644,33 +2665,34 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
         false
     };
 
-    let block_matches = |a: &CanonPartBlock, b: &CanonPartBlock, same_shape_sys: bool, same_slot: bool| -> bool {
-        if a.staves.len() != b.staves.len() {
-            return false;
-        }
-        match (a.part_name.as_deref(), b.part_name.as_deref()) {
-            (Some(an), Some(bn)) => {
-                if part_names_match(an, bn) {
-                    return true;
-                }
-                if a.staves.len() == 1
-                    && is_vocal_part_name(an)
-                    && is_vocal_part_name(bn)
-                    && a.staves[0].clef.0 == b.staves[0].clef.0
-                {
-                    return true;
-                }
-                same_shape_sys
-                    && same_slot
-                    && a.staves[0].clef.0 == b.staves[0].clef.0
-                    && part_names_similar(an, bn)
+    let block_matches =
+        |a: &CanonPartBlock, b: &CanonPartBlock, same_shape_sys: bool, same_slot: bool| -> bool {
+            if a.staves.len() != b.staves.len() {
+                return false;
             }
-            _ => a.staves.iter().zip(&b.staves).all(|(sa, sb)| {
-                let is_perc = |c: char| matches!(c, 'p' | 'P' | 'X');
-                is_perc(sa.clef.0) == is_perc(sb.clef.0) && sa.clef.0 == sb.clef.0
-            }),
-        }
-    };
+            match (a.part_name.as_deref(), b.part_name.as_deref()) {
+                (Some(an), Some(bn)) => {
+                    if part_names_match(an, bn) {
+                        return true;
+                    }
+                    if a.staves.len() == 1
+                        && is_vocal_part_name(an)
+                        && is_vocal_part_name(bn)
+                        && a.staves[0].clef.0 == b.staves[0].clef.0
+                    {
+                        return true;
+                    }
+                    same_shape_sys
+                        && same_slot
+                        && a.staves[0].clef.0 == b.staves[0].clef.0
+                        && part_names_similar(an, bn)
+                }
+                _ => a.staves.iter().zip(&b.staves).all(|(sa, sb)| {
+                    let is_perc = |c: char| matches!(c, 'p' | 'P' | 'X');
+                    is_perc(sa.clef.0) == is_perc(sb.clef.0) && sa.clef.0 == sb.clef.0
+                }),
+            }
+        };
 
     // Only consider cross-system part insertion on genuine multi-part cutaways
     // (`min_parts < max_parts && max_parts >= 2`), and never on a system that
@@ -2683,8 +2705,7 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                 continue;
             }
             let s_staves: usize = s_blocks.iter().map(|b| b.staves.len()).sum();
-            let same_shape_sys =
-                s_blocks.len() == canon_blocks.len() && s_staves == anchor_staves;
+            let same_shape_sys = s_blocks.len() == canon_blocks.len() && s_staves == anchor_staves;
             if same_shape_sys {
                 continue;
             }
@@ -2695,9 +2716,9 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                 let Some(bn) = blk.part_name.as_deref() else {
                     continue;
                 };
-                if let Some(ci) = (min_c..canon_blocks.len()).find(|&c| {
-                    block_matches(blk, &canon_blocks[c], same_shape_sys, c == bi)
-                }) {
+                if let Some(ci) = (min_c..canon_blocks.len())
+                    .find(|&c| block_matches(blk, &canon_blocks[c], same_shape_sys, c == bi))
+                {
                     if canon_blocks[ci].part_name.is_none() && blk.part_name.is_some() {
                         canon_blocks[ci].part_name = blk.part_name.clone();
                         for (cs, bs) in canon_blocks[ci].staves.iter_mut().zip(&blk.staves) {
@@ -2713,15 +2734,12 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                 // Check anywhere in `canon_blocks` (in case `bn` is a cover-all vocal alias).
                 if let Some(ci) = (0..canon_blocks.len()).find(|&c| {
                     canon_blocks[c].staves.len() == blk.staves.len()
-                        && canon_blocks[c]
-                            .part_name
-                            .as_deref()
-                            .is_some_and(|cn| {
-                                part_names_match(bn, cn)
-                                    || (blk.staves.len() == 1
-                                        && is_vocal_part_name(bn)
-                                        && is_vocal_part_name(cn))
-                            })
+                        && canon_blocks[c].part_name.as_deref().is_some_and(|cn| {
+                            part_names_match(bn, cn)
+                                || (blk.staves.len() == 1
+                                    && is_vocal_part_name(bn)
+                                    && is_vocal_part_name(cn))
+                        })
                 }) {
                     matched_canon_idx[bi] = Some(ci);
                     continue;
@@ -2769,17 +2787,15 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                     .unwrap_or(canon_blocks.len());
                 if let Some(gap_c) = (lo..hi).find(|&c| {
                     canon_blocks[c].staves.len() == blk.staves.len()
-                        && !matched_canon_idx.iter().any(|&m| m == Some(c))
+                        && !matched_canon_idx.contains(&Some(c))
                 }) {
                     matched_canon_idx[bi] = Some(gap_c);
                     continue;
                 }
                 canon_blocks.insert(hi, blk.clone());
-                for slot in &mut matched_canon_idx[bi + 1..] {
-                    if let Some(ci) = slot {
-                        if *ci >= hi {
-                            *ci += 1;
-                        }
+                for ci in matched_canon_idx[bi + 1..].iter_mut().flatten() {
+                    if *ci >= hi {
+                        *ci += 1;
                     }
                 }
                 matched_canon_idx[bi] = Some(hi);
@@ -2787,10 +2803,7 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
         }
     }
 
-    let any_part_idx = systems
-        .iter()
-        .flatten()
-        .any(|s| s.part_idx.is_some());
+    let any_part_idx = systems.iter().flatten().any(|s| s.part_idx.is_some());
     let mut out = Vec::new();
     for (bidx, blk) in canon_blocks.iter().enumerate() {
         for st in &blk.staves {
@@ -2801,19 +2814,24 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
             out.push(spec);
         }
     }
-    let expanded = out.len() > sys0_staves
-        || (out.len() == sys0_staves && canon_blocks.len() > sys0_blocks);
+    let expanded =
+        out.len() > sys0_staves || (out.len() == sys0_staves && canon_blocks.len() > sys0_blocks);
     (out, expanded)
 }
 
 /// Rank and select the continuo / bass staff index for unscoped figured-bass
 /// (`<fb>`) spans in multi-staff scores (`k >= 2`), preventing flat `@k` offsets
 /// from teleporting figures onto upper melody/violin staves.
+type SegClefEntry = (u32, Option<usize>, usize, char, u32, Option<i32>);
+type SegTransposeEntry = (u32, Option<usize>, usize, (i32, i32));
+type OpenNumHairpinEntry = (u32, Option<usize>, usize, f64);
+type UnstackOriginGrid = Option<Vec<Vec<(usize, usize, usize)>>>;
+
 fn select_continuo_bass_staff(
     clefs: &[(char, u32, Option<i32>)],
     part_names: &[Option<String>],
     part_ext: &[Option<Box<FullPartExt>>],
-    seg_clefs: &[(u32, Option<usize>, usize, char, u32, Option<i32>)],
+    seg_clefs: &[SegClefEntry],
 ) -> Option<usize> {
     let k = clefs.len();
     if k <= 1 {
@@ -2848,20 +2866,18 @@ fn select_continuo_bass_staff(
             || low.contains("organ")
             || low.contains("theorbo")
             || low.contains("chitarrone")
-            || low.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+            || low
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
                 .any(|w| matches!(w, "b.c." | "b.c" | "bc" | "basso"))
         {
             return 3;
         }
-        if low
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| {
-                matches!(
-                    w,
-                    "bass" | "violoncello" | "cello" | "violone" | "contrabass" | "bassoon" | "fagotto"
-                )
-            })
-        {
+        if low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+            matches!(
+                w,
+                "bass" | "violoncello" | "cello" | "violone" | "contrabass" | "bassoon" | "fagotto"
+            )
+        }) {
             return 2;
         }
         0
@@ -2934,7 +2950,9 @@ fn promote_bar0_solo_rest_to_full_bar(
         }
         n.onset = 0.0;
         n.dur = barlen;
-        let full = n.full.get_or_insert_with(|| Box::new(FullNoteExt::default()));
+        let full = n
+            .full
+            .get_or_insert_with(|| Box::new(FullNoteExt::default()));
         if !full.measure_rest {
             full.measure_rest = true;
             *bar_rest_count += 1;
@@ -2985,7 +3003,10 @@ fn detect_isolated_overflow_modal_staves(
                 return Some(leading_clefs_len);
             }
             if raw_max_staves >= 8 && raw_max_staves >= leading_clefs_len.saturating_mul(2) {
-                let over_bars = pop_counts.iter().filter(|&&c| c > leading_clefs_len).count();
+                let over_bars = pop_counts
+                    .iter()
+                    .filter(|&&c| c > leading_clefs_len)
+                    .count();
                 if over_bars == 1 {
                     return Some(leading_clefs_len);
                 }
@@ -3037,7 +3058,10 @@ fn detect_isolated_overflow_modal_staves(
         && max_header_staves <= leading_clefs_len
         && raw_max_staves > leading_clefs_len
     {
-        let within_hdr = pop_counts.iter().filter(|&&c| c <= leading_clefs_len).count();
+        let within_hdr = pop_counts
+            .iter()
+            .filter(|&&c| c <= leading_clefs_len)
+            .count();
         if within_hdr * 100 >= n_pop * 65 {
             let mut has_overflow = false;
             for (idx, &c) in pop_counts.iter().enumerate() {
@@ -3084,8 +3108,7 @@ fn detect_contiguous_runaway_overflow_staves(
     if leading_clefs_len < 2 {
         return None;
     }
-    let is_runaway =
-        raw_max_staves >= leading_clefs_len.saturating_mul(2) || raw_max_staves >= 15;
+    let is_runaway = raw_max_staves >= leading_clefs_len.saturating_mul(2) || raw_max_staves >= 15;
     if !is_runaway {
         return None;
     }
@@ -3095,7 +3118,10 @@ fn detect_contiguous_runaway_overflow_staves(
         .filter_map(|(&cnt, &is_pop)| is_pop.then_some(cnt))
         .collect();
     let n_pop = pop_counts.len();
-    let within_hdr = pop_counts.iter().filter(|&&c| c <= leading_clefs_len).count();
+    let within_hdr = pop_counts
+        .iter()
+        .filter(|&&c| c <= leading_clefs_len)
+        .count();
     let n_overflow_staves = raw_max_staves - leading_clefs_len;
     let overflow_staff_bars = n_overflow_staves.saturating_mul(n_pop);
     if overflow_staff_bars == 0 {
@@ -3161,7 +3187,10 @@ fn unstack_merged_double_systems<'a>(
     }
 
     // Separate optional trailing `<eos>` and beyond so we only inspect active body tokens.
-    let eos_pos = body.iter().position(|&t| t == "<eos>").unwrap_or(body.len());
+    let eos_pos = body
+        .iter()
+        .position(|&t| t == "<eos>")
+        .unwrap_or(body.len());
     let active = &body[..eos_pos];
     let tail = &body[eos_pos..];
 
@@ -3179,7 +3208,15 @@ fn unstack_merged_double_systems<'a>(
         }
         if matches!(
             t,
-            "<txt>" | "<lyr>" | "<sys_lyr>" | "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+            "<txt>"
+                | "<lyr>"
+                | "<sys_lyr>"
+                | "<harm>"
+                | "<tempo>"
+                | "<dir>"
+                | "<reh>"
+                | "<fb>"
+                | "<part_name>"
         ) {
             in_txt = true;
             continue;
@@ -3207,7 +3244,15 @@ fn unstack_merged_double_systems<'a>(
             }
             if matches!(
                 t,
-                "<txt>" | "<lyr>" | "<sys_lyr>" | "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<part_name>"
+                "<txt>"
+                    | "<lyr>"
+                    | "<sys_lyr>"
+                    | "<harm>"
+                    | "<tempo>"
+                    | "<dir>"
+                    | "<reh>"
+                    | "<fb>"
+                    | "<part_name>"
             ) {
                 txt = true;
                 cur_staves.last_mut().unwrap().push(t);
@@ -3218,7 +3263,10 @@ fn unstack_merged_double_systems<'a>(
             } else if t == "bar" || barline_right_of(t).is_some() {
                 let has_any = cur_staves.iter().any(|s| !s.is_empty());
                 if has_any || cur_staves.len() > 1 {
-                    bars.push((std::mem::replace(&mut cur_staves, vec![Vec::new()]), Some(t)));
+                    bars.push((
+                        std::mem::replace(&mut cur_staves, vec![Vec::new()]),
+                        Some(t),
+                    ));
                 } else {
                     // Empty barline only
                     bars.push((vec![Vec::new()], Some(t)));
@@ -3274,7 +3322,10 @@ fn unstack_merged_double_systems<'a>(
 
     for &(is_page, sys) in &systems[1..] {
         let bars = split_bars(sys);
-        if sys.iter().any(|&t| matches!(t, "<part>" | "<staff-def>" | "<part_name>")) {
+        if sys
+            .iter()
+            .any(|&t| matches!(t, "<part>" | "<staff-def>" | "<part_name>"))
+        {
             parsed_systems.push((is_page, bars, 1));
             continue;
         }
@@ -3284,10 +3335,7 @@ fn unstack_merged_double_systems<'a>(
             .iter()
             .filter(|(st, _)| st.len() > 2 * hdr_staves)
             .count();
-        let layers = if n_over_2k >= 2
-            && max_st >= 2 * hdr_staves + 2
-            && max_st <= 3 * hdr_staves
-        {
+        let layers = if n_over_2k >= 2 && max_st >= 2 * hdr_staves + 2 && max_st <= 3 * hdr_staves {
             3
         } else if n_over_1k >= 2 && max_st >= hdr_staves + 2 && max_st <= 2 * hdr_staves {
             2
@@ -3309,7 +3357,8 @@ fn unstack_merged_double_systems<'a>(
     let is_hdr_or_meta = |tok: &str| -> bool {
         tok.starts_with("clef-")
             || tok.starts_with("time-")
-            || tok.strip_prefix("key")
+            || tok
+                .strip_prefix("key")
                 .is_some_and(|r| !r.is_empty() && r.parse::<i32>().is_ok())
             || matches!(
                 tok,
@@ -3335,11 +3384,8 @@ fn unstack_merged_double_systems<'a>(
         let mut orig_bar = 1usize;
         let mut had_bar = false;
         for (staves, bl) in bars {
-            let has_non_hdr = bl.is_some()
-                || staves
-                    .iter()
-                    .flatten()
-                    .any(|&tk| !is_hdr_or_meta(tk));
+            let has_non_hdr =
+                bl.is_some() || staves.iter().flatten().any(|&tk| !is_hdr_or_meta(tk));
             if has_non_hdr {
                 origins.push((orig_sys, orig_bar, orig_bekern));
                 orig_bar += 1;
@@ -4218,7 +4264,13 @@ fn decode_inner(
                                 p2.next(),
                             ) {
                                 if b2 > 0 && bt2 > 0 && (b2 != beats || bt2 != beat_type) {
-                                    alt_time_pair = Some((time, TimeSig { beats: b2, beat_type: bt2 }));
+                                    alt_time_pair = Some((
+                                        time,
+                                        TimeSig {
+                                            beats: b2,
+                                            beat_type: bt2,
+                                        },
+                                    ));
                                     alt_meter_parity = 0;
                                     i += 1;
                                 }
@@ -4353,10 +4405,10 @@ fn decode_inner(
     // union of parts/staves BEFORE decoding System 0, so expanding cutaways
     // (e.g. `Sys 0 = [Piano (2st)]` -> `Sys 1 = [Solo (1st), Piano (2st)]`)
     // and shrinking cutaways (`7 -> 3`) both map cleanly from measure 0.
-    let mut sys0_groups_owned: Vec<SysHeaderGroup<'static>> = Vec::with_capacity(leading_clefs.len());
+    let mut sys0_groups_owned: Vec<SysHeaderGroup<'static>> =
+        Vec::with_capacity(leading_clefs.len());
     let mut sys0_specs: Vec<CanonStaffSpec> = Vec::with_capacity(leading_clefs.len());
-    for s in 0..leading_clefs.len() {
-        let c = leading_clefs[s];
+    for (s, &c) in leading_clefs.iter().enumerate() {
         let pext = leading_part_ext.get(s).and_then(|e| e.as_deref());
         let pname = leading_part_names.get(s).cloned().flatten();
         let tr = pext.and_then(|e| e.transpose);
@@ -4511,7 +4563,7 @@ fn decode_inner(
     let mut cadenza_active = false;
     let mut grace_after_pending = false;
     let mut grace_after_run = false;
-    let mut seg_clefs: Vec<(u32, Option<usize>, usize, char, u32, Option<i32>)> = Vec::new();
+    let mut seg_clefs: Vec<SegClefEntry> = Vec::new();
     let mut seg_keys: Vec<(u32, Option<usize>, usize, i32)> = Vec::new();
     let mut seg_dyns: Vec<(u32, Option<usize>, usize, f64, String)> = Vec::new();
     let mut seg_hairpins: Vec<(u32, Option<usize>, usize, f64, String)> = Vec::new();
@@ -4520,7 +4572,7 @@ fn decode_inner(
     let mut seg_mrep: Vec<(u32, Option<usize>, usize, u32)> = Vec::new();
     let mut seg_staff_hidden: Vec<(u32, Option<usize>, usize)> = Vec::new();
     let mut seg_slash_style: Vec<(u32, Option<usize>, usize, bool, bool)> = Vec::new();
-    let mut seg_transposes: Vec<(u32, Option<usize>, usize, (i32, i32))> = Vec::new();
+    let mut seg_transposes: Vec<SegTransposeEntry> = Vec::new();
     let mut active_transposes: Vec<Option<(i32, i32)>> = leading_part_ext
         .iter()
         .map(|e| e.as_deref().and_then(|ext| ext.transpose))
@@ -4538,7 +4590,8 @@ fn decode_inner(
     let mut measure_staff_counts: Vec<usize> = vec![1];
     let mut sys_break_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut page_break_measures: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut tacet_fill_measures: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut tacet_fill_measures: std::collections::BTreeSet<u32> =
+        std::collections::BTreeSet::new();
     if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
         if let Some((sign, line, oct)) = leading_clef_oct {
             let a = attr_for(&mut measure_attrs, 1);
@@ -4599,10 +4652,8 @@ fn decode_inner(
         std::collections::BTreeMap::new();
     let mut open_hairpins: std::collections::BTreeMap<usize, (u32, Option<usize>, usize, f64)> =
         std::collections::BTreeMap::new();
-    let mut open_num_hairpins: std::collections::BTreeMap<
-        (usize, u8),
-        (u32, Option<usize>, usize, f64),
-    > = std::collections::BTreeMap::new();
+    let mut open_num_hairpins: std::collections::BTreeMap<(usize, u8), OpenNumHairpinEntry> =
+        std::collections::BTreeMap::new();
     let mut in_txt = false;
     // Tracks an underfilled bar ending on `bar`, `bar-repeat-right`, `bar-repeat-both`, or
     // `bar-double` `(measure_1based, actual_beats, expected_barlen)` so a complementary
@@ -4652,7 +4703,10 @@ fn decode_inner(
             num = num.saturating_mul(a as u64);
             den = den.saturating_mul(n as u64);
         }
-        Some((num.min(u32::MAX as u64) as u32, den.min(u32::MAX as u64) as u32))
+        Some((
+            num.min(u32::MAX as u64) as u32,
+            den.min(u32::MAX as u64) as u32,
+        ))
     };
     let push_rest = |notes: &mut Vec<(u32, usize, usize, NoteInput)>,
                      m: u32,
@@ -4702,7 +4756,7 @@ fn decode_inner(
     let mut unstack_sys_idx: usize = 0;
     let mut unstack_bar_idx: usize = 0;
     let mut raw_decoded_bars: Vec<RawDecodedBar> = Vec::new();
-    let resolve_bar_origin = |unstack_origins: &Option<Vec<Vec<(usize, usize, usize)>>>,
+    let resolve_bar_origin = |unstack_origins: &UnstackOriginGrid,
                               u_sys: usize,
                               u_bar: usize,
                               cur_sys: usize,
@@ -4767,7 +4821,9 @@ fn decode_inner(
                     grace_pending = false;
                     warnings.skipped_tokens += 1;
                 } else {
-                    return Err(format!("dangling grace marker before {t} in measure {measure}"));
+                    return Err(format!(
+                        "dangling grace marker before {t} in measure {measure}"
+                    ));
                 }
             }
             grace_slash_pending = false;
@@ -4788,9 +4844,7 @@ fn decode_inner(
                     open_slurs.iter().sum::<usize>() + open_num_slurs.values().sum::<usize>();
                 if unclosed_slurs > 0 {
                     warnings.unclosed_spans += unclosed_slurs;
-                    for s in &mut open_slurs {
-                        *s = 0;
-                    }
+                    open_slurs.fill(0);
                     open_num_slurs.clear();
                 }
                 if !open_hairpins.is_empty() {
@@ -5077,7 +5131,8 @@ fn decode_inner(
                             if let Some((ts0, ts1)) = alt_time_pair {
                                 alt_meter_parity ^= 1;
                                 let next_ts = if alt_meter_parity == 0 { ts0 } else { ts1 };
-                                barlen = next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
+                                barlen =
+                                    next_ts.beats as f64 * 4.0 / next_ts.beat_type.max(1) as f64;
                                 attr_for(&mut measure_attrs, m_cur + 2).time = Some(next_ts);
                                 active_time = Some(next_ts);
                             }
@@ -5437,7 +5492,7 @@ fn decode_inner(
             continue;
         }
         if t == "<bar-mid>" {
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -5475,7 +5530,9 @@ fn decode_inner(
                     grace_pending = false;
                     warnings.skipped_tokens += 1;
                 } else {
-                    return Err(format!("dangling grace marker before <staff> in measure {measure}"));
+                    return Err(format!(
+                        "dangling grace marker before <staff> in measure {measure}"
+                    ));
                 }
             }
             grace_slash_pending = false;
@@ -5836,7 +5893,7 @@ fn decode_inner(
         }
         if t == "mrep-stop" {
             cur_measure_has_mrep = true;
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let eff_st = sys_staff_map
                 .as_ref()
                 .and_then(|m| m.get(cur_staff_idx).copied())
@@ -5859,7 +5916,7 @@ fn decode_inner(
             .filter(|&n| n >= 1)
         {
             cur_measure_has_mrep = true;
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let eff_st = sys_staff_map
                 .as_ref()
                 .and_then(|m| m.get(cur_staff_idx).copied())
@@ -5877,7 +5934,7 @@ fn decode_inner(
             continue;
         }
         if t == "<staff-hidden>" {
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let eff_st = sys_staff_map
                 .as_ref()
                 .and_then(|m| m.get(cur_staff_idx).copied())
@@ -5897,7 +5954,7 @@ fn decode_inner(
         if matches!(t, "<slash-start>" | "<slash-rhythm-start>" | "<slash-stop>") {
             let is_start = t != "<slash-stop>";
             let use_stems = t == "<slash-rhythm-start>";
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let eff_st = sys_staff_map
                 .as_ref()
                 .and_then(|m| m.get(cur_staff_idx).copied())
@@ -5918,7 +5975,7 @@ fn decode_inner(
             continue;
         }
         if t == "<inst-change>" {
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -5954,7 +6011,7 @@ fn decode_inner(
                 toks.get(i + 1).and_then(|s| s.parse::<i32>().ok()),
                 toks.get(i + 2).and_then(|s| s.parse::<i32>().ok()),
             ) {
-                let target_seg = resolve_target_seg(&toks, i + 3, seg);
+                let target_seg = resolve_target_seg(toks, i + 3, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
                 let eff_st = sys_staff_map
                     .as_ref()
@@ -6160,7 +6217,7 @@ fn decode_inner(
                 }
                 words.clear();
             };
-            let has_closer = span_has_closer_before_boundary(&toks, i);
+            let has_closer = span_has_closer_before_boundary(toks, i);
             let mut closed = false;
             while i < toks.len() {
                 let tk = toks[i];
@@ -6241,7 +6298,7 @@ fn decode_inner(
         }
         if t == "<part_name>" {
             i += 1;
-            let has_closer = span_has_closer_before_boundary(&toks, i);
+            let has_closer = span_has_closer_before_boundary(toks, i);
             let mut words: Vec<&str> = Vec::new();
             let mut closed = false;
             while i < toks.len() {
@@ -6328,7 +6385,7 @@ fn decode_inner(
             let inline_onset = voices[seg];
             let inline_in_measure = cur_measure_has_any_event || inline_onset > 1e-6;
             i += 1;
-            let has_closer = span_has_closer_before_boundary(&toks, i);
+            let has_closer = span_has_closer_before_boundary(toks, i);
             let mut cur_anchor: Option<SpanAnchor> = None;
             let mut cur_words: Vec<&str> = Vec::new();
             let mut pending_spans: Vec<(Option<SpanAnchor>, String)> = Vec::new();
@@ -6413,11 +6470,17 @@ fn decode_inner(
                         || nt.starts_with("<sys_lyr:")
                         || matches!(
                             nt,
-                            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<numeral>" | "<part_name>"
+                            "<harm>"
+                                | "<tempo>"
+                                | "<dir>"
+                                | "<reh>"
+                                | "<fb>"
+                                | "<numeral>"
+                                | "<part_name>"
                         )
                     {
                         j += 1;
-                        let nt_has_closer = span_has_closer_before_boundary(&toks, j);
+                        let nt_has_closer = span_has_closer_before_boundary(toks, j);
                         while j < toks.len()
                             && toks[j] != "</text_span>"
                             && !matches!(toks[j], "<sys>" | "<page>" | "<eos>")
@@ -6466,24 +6529,23 @@ fn decode_inner(
                         idx: aidx,
                         beat_offset,
                     }) => {
-                        let resolved_tn = if let Some(Some(tn)) =
-                            emitted_note_indices.get(aidx).copied()
-                        {
-                            Some(tn)
-                        } else {
-                            let cap = aidx.min(emitted_note_indices.len());
-                            emitted_note_indices[..cap]
-                                .iter()
-                                .rev()
-                                .copied()
-                                .flatten()
-                                .next()
-                                .or_else(|| {
-                                    emitted_note_indices
-                                        .get(cap..)
-                                        .and_then(|tail| tail.iter().copied().flatten().next())
-                                })
-                        };
+                        let resolved_tn =
+                            if let Some(Some(tn)) = emitted_note_indices.get(aidx).copied() {
+                                Some(tn)
+                            } else {
+                                let cap = aidx.min(emitted_note_indices.len());
+                                emitted_note_indices[..cap]
+                                    .iter()
+                                    .rev()
+                                    .copied()
+                                    .flatten()
+                                    .next()
+                                    .or_else(|| {
+                                        emitted_note_indices
+                                            .get(cap..)
+                                            .and_then(|tail| tail.iter().copied().flatten().next())
+                                    })
+                            };
                         resolved_tn
                             .and_then(|tn_idx| tagged_notes.get(tn_idx))
                             .map(|(m, st, s, n)| {
@@ -6528,9 +6590,10 @@ fn decode_inner(
                 // at the start of the system).
                 if matches!(kind, "tempo" | "reh") {
                     if matches!(anchor, Some(SpanAnchor::Note { idx: 0, .. })) && st_idx > 0 {
-                        let staff0_rested_at_sys_start = tagged_notes.iter().any(|(tm, tst, _, tn)| {
-                            *tm == sys_start_measure && *tst == 0 && tn.rest
-                        });
+                        let staff0_rested_at_sys_start =
+                            tagged_notes.iter().any(|(tm, tst, _, tn)| {
+                                *tm == sys_start_measure && *tst == 0 && tn.rest
+                            });
                         if staff0_rested_at_sys_start {
                             m = sys_start_measure;
                             onset_in_meas = 0.0;
@@ -6600,10 +6663,10 @@ fn decode_inner(
             && voices.iter().all(|&v| v <= 1e-6)
         {
             let (parsed_groups, scan, hdr_malformed, _) =
-                parse_sys_header_groups(&toks, i, &leading_clefs, lenient);
+                parse_sys_header_groups(toks, i, &leading_clefs, lenient);
             warnings.malformed_headers += hdr_malformed;
             let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
-            if parsed_groups.len() >= 1
+            if !parsed_groups.is_empty()
                 && (seen_part_tok || parsed_groups.len() >= 2)
                 && (parsed_groups.len() <= n_staves || stream_has_explicit_staff)
             {
@@ -6612,9 +6675,9 @@ fn decode_inner(
                 // when explicit `<part_name>`s are present; for unnamed multi-staff cutaway
                 // headers, preserve raw slot order so the downstream rest-skippable DP
                 // (`align_cutaway_staves`) aligns both headers and notes cleanly.
-                let parsed_groups_has_multistaff_part = parsed_groups.windows(2).any(|w| {
-                    w[0].part_idx.is_some() && w[0].part_idx == w[1].part_idx
-                });
+                let parsed_groups_has_multistaff_part = parsed_groups
+                    .windows(2)
+                    .any(|w| w[0].part_idx.is_some() && w[0].part_idx == w[1].part_idx);
                 let has_named_cutaway = parsed_groups.len() < n_staves
                     && parsed_groups.len() < leading_clefs.len()
                     && !leading_clefs.is_empty()
@@ -6634,9 +6697,9 @@ fn decode_inner(
                     .filter_map(|g| g.part_idx)
                     .collect::<std::collections::BTreeSet<u32>>()
                     .len();
-                let m0_established_extra_clefs = seg_clefs.iter().any(|&(m, est, ..)| {
-                    m == 0 && est.is_some_and(|s| s >= leading_clefs.len())
-                });
+                let m0_established_extra_clefs = seg_clefs
+                    .iter()
+                    .any(|&(m, est, ..)| m == 0 && est.is_some_and(|s| s >= leading_clefs.len()));
                 let expands_beyond_leading = !leading_clefs.is_empty()
                     && parsed_groups.len() > leading_clefs.len()
                     && (new_part_count > old_part_count
@@ -6706,14 +6769,14 @@ fn decode_inner(
                         let mut used = vec![false; new_len];
                         let mut mapped = Vec::with_capacity(old_n);
                         let mut min_slot = 0usize;
-                        for old_s in 0..old_n {
+                        for (old_s, &old_psc) in
+                            old_part_staff_counts.iter().enumerate().take(old_n)
+                        {
                             let old_clef = leading_clefs.get(old_s).copied();
                             let old_key = leading_keys.get(old_s).copied().flatten();
                             let old_tr = active_transposes.get(old_s).copied().flatten();
-                            let old_pname = leading_part_names
-                                .get(old_s)
-                                .and_then(|x| x.as_deref());
-                            let old_psc = old_part_staff_counts[old_s];
+                            let old_pname =
+                                leading_part_names.get(old_s).and_then(|x| x.as_deref());
                             let remaining = old_n.saturating_sub(old_s + 1);
                             let max_slot = new_len.saturating_sub(remaining + 1);
                             let search_lo = min_slot.min(max_slot);
@@ -6741,16 +6804,21 @@ fn decode_inner(
                                     })
                                 })
                                 .or_else(|| {
-                                    (old_psc >= 2).then(|| {
-                                        (search_lo..=max_slot).find(|&t| {
-                                            !used[t]
-                                                && new_part_staff_counts[t] == old_psc
-                                                && (old_clef.is_none() || old_clef == new_clefs[t])
-                                                && !old_pname
-                                                    .zip(parsed_groups[t].part_name.as_deref())
-                                                    .is_some_and(|(op, np)| !part_names_match(np, op))
+                                    (old_psc >= 2)
+                                        .then(|| {
+                                            (search_lo..=max_slot).find(|&t| {
+                                                !used[t]
+                                                    && new_part_staff_counts[t] == old_psc
+                                                    && (old_clef.is_none()
+                                                        || old_clef == new_clefs[t])
+                                                    && !old_pname
+                                                        .zip(parsed_groups[t].part_name.as_deref())
+                                                        .is_some_and(|(op, np)| {
+                                                            !part_names_match(np, op)
+                                                        })
+                                            })
                                         })
-                                    }).flatten()
+                                        .flatten()
                                 })
                                 .or_else(|| {
                                     (search_lo..=max_slot).find(|&t| {
@@ -6793,9 +6861,8 @@ fn decode_inner(
                         }
                         mapped
                     } else {
-                        let old_clefs_opt: Vec<Option<(char, u32, Option<i32>)>> = (0..old_n)
-                            .map(|s| leading_clefs.get(s).copied())
-                            .collect();
+                        let old_clefs_opt: Vec<Option<(char, u32, Option<i32>)>> =
+                            (0..old_n).map(|s| leading_clefs.get(s).copied()).collect();
                         let mut old_midi_acc = vec![(0.0f64, 0usize); old_n];
                         let mut old_has_p = vec![false; old_n];
                         for (m, st_idx, _, n) in &tagged_notes {
@@ -6816,7 +6883,13 @@ fn decode_inner(
                         }
                         let old_mean_midi: Vec<Option<f64>> = old_midi_acc
                             .iter()
-                            .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                            .map(|&(sum, cnt)| {
+                                if cnt > 0 {
+                                    Some(sum / cnt as f64)
+                                } else {
+                                    None
+                                }
+                            })
                             .collect();
                         let score_clefs: Vec<(char, u32, Option<i32>)> = new_clefs
                             .iter()
@@ -6923,8 +6996,8 @@ fn decode_inner(
                                     .unwrap_or(initial_barlen)
                             })
                             .max(1e-6);
-                        for st in 0..new_len {
-                            if !present[st] && !old_to_new.contains(&st) {
+                        for (st, &is_present) in present.iter().enumerate().take(new_len) {
+                            if !is_present && !old_to_new.contains(&st) {
                                 tagged_notes.push((
                                     m,
                                     st,
@@ -7108,7 +7181,9 @@ fn decode_inner(
                                 let b = parts.next().and_then(|s| s.parse::<u32>().ok());
                                 let bt = parts.next().and_then(|s| s.parse::<u32>().ok());
                                 match (b, bt) {
-                                    (Some(beats), Some(beat_type)) if beats > 0 && beat_type > 0 => {
+                                    (Some(beats), Some(beat_type))
+                                        if beats > 0 && beat_type > 0 =>
+                                    {
                                         run_time = Some(TimeSig { beats, beat_type });
                                     }
                                     _ if lenient => {
@@ -7138,7 +7213,12 @@ fn decode_inner(
                             active_transposes.resize(staff_slot + 1, None);
                         }
                         if active_transposes[staff_slot] != Some((dia, chr)) {
-                            seg_transposes.push((measure, Some(staff_slot), staff_slot, (dia, chr)));
+                            seg_transposes.push((
+                                measure,
+                                Some(staff_slot),
+                                staff_slot,
+                                (dia, chr),
+                            ));
                             active_transposes[staff_slot] = Some((dia, chr));
                         }
                     }
@@ -7242,7 +7322,7 @@ fn decode_inner(
             continue;
         }
         if matches!(t, "clef-cue" | "clef-after-barline") {
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7270,7 +7350,7 @@ fn decode_inner(
             continue;
         }
         if t == "<caut>" {
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7296,7 +7376,9 @@ fn decode_inner(
                             break;
                         }
                     }
-                } else if nt.starts_with("clef-") || nt.starts_with("key") || nt.starts_with("time-")
+                } else if nt.starts_with("clef-")
+                    || nt.starts_with("key")
+                    || nt.starts_with("time-")
                 {
                     caut_toks.push(nt);
                     i += 1;
@@ -7346,7 +7428,7 @@ fn decode_inner(
             }
             match crate::v5_canon::parse_harm_v5_tokens(&inner, lenient) {
                 Ok(parsed) => {
-                    let target_seg = resolve_target_seg(&toks, i, seg);
+                    let target_seg = resolve_target_seg(toks, i, seg);
                     let base_onset = voices.get(target_seg).copied().unwrap_or(0.0);
                     let onset_beats = base_onset + parsed.offset_beats.unwrap_or(0.0);
                     let eff_st = sys_staff_map
@@ -7373,7 +7455,9 @@ fn decode_inner(
                     let _ = e;
                 }
                 Err(e) => {
-                    return Err(format!("invalid <harm-open> span in measure {measure}: {e}"));
+                    return Err(format!(
+                        "invalid <harm-open> span in measure {measure}: {e}"
+                    ));
                 }
             }
             continue;
@@ -7408,7 +7492,7 @@ fn decode_inner(
             }
             match crate::v5_canon::parse_tempo_v5_tokens(&inner, lenient) {
                 Ok(parsed) => {
-                    let target_seg = resolve_target_seg(&toks, i, seg);
+                    let target_seg = resolve_target_seg(toks, i, seg);
                     let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
                     let val = parsed.canonical_tokens().join(" ");
                     let te = TimedEvent {
@@ -7429,7 +7513,9 @@ fn decode_inner(
                     let _ = e;
                 }
                 Err(e) => {
-                    return Err(format!("invalid <tempo-open> span in measure {measure}: {e}"));
+                    return Err(format!(
+                        "invalid <tempo-open> span in measure {measure}: {e}"
+                    ));
                 }
             }
             continue;
@@ -7445,7 +7531,7 @@ fn decode_inner(
             } else {
                 "tempo-eq"
             };
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7500,7 +7586,7 @@ fn decode_inner(
             return Err(format!("orphan {t} in measure {measure}"));
         }
         if t == "<harp-pedal>" {
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7541,7 +7627,7 @@ fn decode_inner(
             continue;
         }
         if t == "key-custom-open" {
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7599,7 +7685,7 @@ fn decode_inner(
             continue;
         }
         if matches!(t, "key-cancel" | "key-atonal" | "key-hidden") {
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7752,7 +7838,7 @@ fn decode_inner(
             } else {
                 val.to_string()
             };
-            let target_seg = resolve_target_seg(&toks, i, seg);
+            let target_seg = resolve_target_seg(toks, i, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7789,7 +7875,7 @@ fn decode_inner(
                 i += 1;
                 t["tup-norm-".len()..].to_string()
             };
-            let target_seg = resolve_target_seg(&toks, i, seg);
+            let target_seg = resolve_target_seg(toks, i, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7824,7 +7910,7 @@ fn decode_inner(
                 }
                 Err(e) => return Err(e),
             };
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7905,7 +7991,7 @@ fn decode_inner(
                 }
                 Err(_) => return Err(format!("bad key token {t:?}")),
             };
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -7965,8 +8051,8 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if let Some((ts_v4, sym_v4, expr_v4, next_i)) = parse_time_v4_at(&toks, i) {
-            let target_seg = resolve_target_seg(&toks, next_i, seg);
+        if let Some((ts_v4, sym_v4, expr_v4, next_i)) = parse_time_v4_at(toks, i) {
+            let target_seg = resolve_target_seg(toks, next_i, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             if !seen_event && measure == 0 {
                 time = ts_v4;
@@ -8030,7 +8116,7 @@ fn decode_inner(
                 }
                 _ => return Err(format!("bad time token {t:?}")),
             };
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             if !seen_event && measure == 0 {
                 time = TimeSig { beats, beat_type };
@@ -8057,7 +8143,13 @@ fn decode_inner(
                         p2.next(),
                     ) {
                         if b2 > 0 && bt2 > 0 && (b2 != beats || bt2 != beat_type) {
-                            alt_time_pair = Some((ts1, TimeSig { beats: b2, beat_type: bt2 }));
+                            alt_time_pair = Some((
+                                ts1,
+                                TimeSig {
+                                    beats: b2,
+                                    beat_type: bt2,
+                                },
+                            ));
                             alt_meter_parity = 0;
                             i += 1;
                         } else {
@@ -8085,9 +8177,9 @@ fn decode_inner(
             match short {
                 "pppppp" | "ppppp" | "pppp" | "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff"
                 | "fff" | "ffff" | "fffff" | "ffffff" | "fp" | "ffp" | "sf" | "sp" | "spp"
-                | "sff" | "sfp" | "sfpp" | "sfz" | "sfzp" | "fz" | "rf" | "rfz" | "sffz"
-                | "pf" | "n" => {
-                    let target_seg = resolve_target_seg(&toks, i + 1, seg);
+                | "sff" | "sfp" | "sfpp" | "sfz" | "sfzp" | "fz" | "rf" | "rfz" | "sffz" | "pf"
+                | "n" => {
+                    let target_seg = resolve_target_seg(toks, i + 1, seg);
                     let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
                     let eff_st = sys_staff_map
                         .as_ref()
@@ -8103,7 +8195,13 @@ fn decode_inner(
                             value: short.to_string(),
                         });
                     } else {
-                        seg_dyns.push((measure, explicit_st, target_seg, onset_beats, short.to_string()));
+                        seg_dyns.push((
+                            measure,
+                            explicit_st,
+                            target_seg,
+                            onset_beats,
+                            short.to_string(),
+                        ));
                     }
                 }
                 _ if lenient => {
@@ -8114,10 +8212,7 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if matches!(
-            t,
-            "hairpin-niente" | "hairpin-dashed" | "hairpin-dotted"
-        ) {
+        if matches!(t, "hairpin-niente" | "hairpin-dashed" | "hairpin-dotted") {
             let suffix = match t {
                 "hairpin-niente" => "-niente",
                 "hairpin-dashed" => "-dashed",
@@ -8179,7 +8274,7 @@ fn decode_inner(
                 Some((n, k))
             });
             if let Some((num, kind)) = numbered {
-                let target_seg = resolve_target_seg(&toks, i + 1, seg);
+                let target_seg = resolve_target_seg(toks, i + 1, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
                 let eff_st = sys_staff_map
                     .as_ref()
@@ -8195,8 +8290,8 @@ fn decode_inner(
                             continue;
                         }
                     } else {
-                        if let Some((open_m, open_est, open_seg, open_barlen)) =
-                            open_num_hairpins.insert(key, (measure, explicit_st, target_seg, barlen))
+                        if let Some((open_m, open_est, open_seg, open_barlen)) = open_num_hairpins
+                            .insert(key, (measure, explicit_st, target_seg, barlen))
                         {
                             warnings.unclosed_spans += 1;
                             let close_onset = if open_m == measure {
@@ -8243,7 +8338,7 @@ fn decode_inner(
                 i += 1;
                 continue;
             }
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -8253,8 +8348,8 @@ fn decode_inner(
             let hp = match short {
                 "cresc-start" | "dim-start" | "in" | "out" | "cresc-line" | "dim-line" => {
                     if lenient {
-                        if let Some((open_m, open_est, open_seg, open_barlen)) = open_hairpins
-                            .insert(eff_st, (measure, explicit_st, target_seg, barlen))
+                        if let Some((open_m, open_est, open_seg, open_barlen)) =
+                            open_hairpins.insert(eff_st, (measure, explicit_st, target_seg, barlen))
                         {
                             warnings.unclosed_spans += 1;
                             let close_onset = if open_m == measure {
@@ -8291,12 +8386,10 @@ fn decode_inner(
                     }
                 }
                 "stop" => {
-                    if lenient {
-                        if open_hairpins.remove(&eff_st).is_none() {
-                            warnings.orphan_closers += 1;
-                            i += 1;
-                            continue;
-                        }
+                    if lenient && open_hairpins.remove(&eff_st).is_none() {
+                        warnings.orphan_closers += 1;
+                        i += 1;
+                        continue;
                     }
                     "stop"
                 }
@@ -8342,7 +8435,7 @@ fn decode_inner(
                 }
                 _ => return Err(format!("unexpected token {t:?} in measure {measure}")),
             };
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -8374,7 +8467,7 @@ fn decode_inner(
                 "15mb-open" => "15mb",
                 _ => "stop",
             };
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -8396,14 +8489,17 @@ fn decode_inner(
             i += 1;
             continue;
         }
-        if matches!(t, "dashes-open" | "dashes-close" | "perc-damp" | "perc-damp-all") {
+        if matches!(
+            t,
+            "dashes-open" | "dashes-close" | "perc-damp" | "perc-damp-all"
+        ) {
             let (kind, val) = match t {
                 "dashes-open" => ("dashes", "start"),
                 "dashes-close" => ("dashes", "stop"),
                 "perc-damp" => ("damp", "damp"),
                 _ => ("damp-all", "damp-all"),
             };
-            let target_seg = resolve_target_seg(&toks, i + 1, seg);
+            let target_seg = resolve_target_seg(toks, i + 1, seg);
             let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
             let eff_st = sys_staff_map
                 .as_ref()
@@ -8444,7 +8540,7 @@ fn decode_inner(
                     | "line-half"
                     | "bounce"
             ) {
-                let target_seg = resolve_target_seg(&toks, i + 1, seg);
+                let target_seg = resolve_target_seg(toks, i + 1, seg);
                 let onset_beats = voices.get(target_seg).copied().unwrap_or(0.0);
                 let eff_st = sys_staff_map
                     .as_ref()
@@ -8914,14 +9010,8 @@ fn decode_inner(
         let mut tie_start = false;
         let mut tie_stop = false;
         if pitched {
-            take_tail(&toks, &mut i, &mut mods, &mut tie_start, &mut tie_stop);
-            if compact_chord
-                && mods
-                    .full
-                    .as_deref()
-                    .and_then(|f| f.stem.as_ref())
-                    .is_none()
-            {
+            take_tail(toks, &mut i, &mut mods, &mut tie_start, &mut tie_stop);
+            if compact_chord && mods.full.as_deref().and_then(|f| f.stem.as_ref()).is_none() {
                 if let Some(st) = inherited_stem {
                     mods.full_mut().stem = Some(st);
                 }
@@ -8932,7 +9022,10 @@ fn decode_inner(
             if toks
                 .get(i)
                 .is_some_and(|s| matches!(*s, "A" | "B" | "C" | "D" | "E" | "F" | "G"))
-                && toks.get(i + 1).and_then(|o| o.parse::<i32>().ok()).is_some()
+                && toks
+                    .get(i + 1)
+                    .and_then(|o| o.parse::<i32>().ok())
+                    .is_some()
                 && toks.get(i + 2).is_some_and(|d| written_dur(d).is_some())
             {
                 let dstep = toks[i].chars().next().unwrap();
@@ -8964,7 +9057,10 @@ fn decode_inner(
             if toks
                 .get(i)
                 .is_some_and(|s| matches!(*s, "A" | "B" | "C" | "D" | "E" | "F" | "G"))
-                && toks.get(i + 1).and_then(|o| o.parse::<i32>().ok()).is_some()
+                && toks
+                    .get(i + 1)
+                    .and_then(|o| o.parse::<i32>().ok())
+                    .is_some()
             {
                 let dstep = toks[i].chars().next().unwrap();
                 let doct = toks[i + 1].parse::<i32>().unwrap();
@@ -8973,7 +9069,7 @@ fn decode_inner(
             }
             // Rests take no ties (a tie mark here ends the tail and
             // errors as an unexpected bound token, like the encoder).
-            take_tail_rest(&toks, &mut i, &mut mods);
+            take_tail_rest(toks, &mut i, &mut mods);
         }
         if lenient {
             while open_slurs.len() <= seg {
@@ -9037,12 +9133,7 @@ fn decode_inner(
         }
         let mut note_performed = performed;
         let mut note_tuplet = cur_tuplet;
-        if !is_grace
-            && lenient
-            && !preserve_errata
-            && !partial_bar_measure
-            && barlen > 1e-6
-        {
+        if !is_grace && lenient && !preserve_errata && !partial_bar_measure && barlen > 1e-6 {
             if !chord && (voices[seg] >= barlen - 1e-6 || voices[seg] + performed > barlen + 1e-6) {
                 if voices[seg] > 1e-6 {
                     // Lenient overflow wrap: when a voice cursor reaches or would exceed
@@ -9237,7 +9328,11 @@ fn decode_inner(
                     eff_st,
                     seg,
                     onset,
-                    if is_grace { dur_written } else { note_performed },
+                    if is_grace {
+                        dur_written
+                    } else {
+                        note_performed
+                    },
                     eff_voice,
                     &mods,
                     is_grace,
@@ -9272,8 +9367,7 @@ fn decode_inner(
         if in_txt {
             warnings.unclosed_spans += 1;
         }
-        let unclosed_tups: usize =
-            spans.iter().map(Vec::len).sum::<usize>() + pending_spans.len();
+        let unclosed_tups: usize = spans.iter().map(Vec::len).sum::<usize>() + pending_spans.len();
         if unclosed_tups > 0 {
             warnings.unclosed_spans += unclosed_tups;
         }
@@ -9996,7 +10090,7 @@ fn decode_inner(
                     })
                 })
                 .map(|&(_, _, _, s, l, o)| (s, l, o));
-            clefs.push(seeded.unwrap_or_else(|| {
+            clefs.push(seeded.unwrap_or({
                 if k == 2 && st == 1 {
                     ('F', 4, None)
                 } else {
@@ -10006,16 +10100,12 @@ fn decode_inner(
         }
         let mut part_initial_keys: Vec<Option<i32>> = Vec::with_capacity(k);
         for st in 0..k {
-            let seeded_key = leading_keys
-                .get(st)
-                .copied()
-                .flatten()
-                .or_else(|| {
-                    seg_keys
-                        .iter()
-                        .find(|&&(m, est, _, _)| m == 0 && est == Some(st))
-                        .map(|&(_, _, _, f)| f)
-                });
+            let seeded_key = leading_keys.get(st).copied().flatten().or_else(|| {
+                seg_keys
+                    .iter()
+                    .find(|&&(m, est, _, _)| m == 0 && est == Some(st))
+                    .map(|&(_, _, _, f)| f)
+            });
             part_initial_keys.push(seeded_key);
         }
         // Repair 2: track active per-staff clefs across measures and `<sys>` breaks
@@ -10024,10 +10114,9 @@ fn decode_inner(
         let mut active_clefs_by_measure: Vec<Vec<(char, u32, Option<i32>)>> =
             Vec::with_capacity(num_measures);
         let mut running_clefs = clefs.clone();
-        let mut seg_clefs_by_m: std::collections::BTreeMap<
-            usize,
-            Vec<(usize, (char, u32, Option<i32>))>,
-        > = std::collections::BTreeMap::new();
+        type ClefSpec = (char, u32, Option<i32>);
+        let mut seg_clefs_by_m: std::collections::BTreeMap<usize, Vec<(usize, ClefSpec)>> =
+            std::collections::BTreeMap::new();
         for &(m, est, _, s, l, o) in &seg_clefs {
             if let Some(st) = est {
                 if st < k
@@ -10035,7 +10124,10 @@ fn decode_inner(
                         .get(m as usize)
                         .is_some_and(|&cnt| cnt >= k)
                 {
-                    seg_clefs_by_m.entry(m as usize).or_default().push((st, (s, l, o)));
+                    seg_clefs_by_m
+                        .entry(m as usize)
+                        .or_default()
+                        .push((st, (s, l, o)));
                 }
             }
         }
@@ -10055,10 +10147,9 @@ fn decode_inner(
         // collapsed measures' `(st_idx, orig_seg)` slots across staves `0..k` via
         // `assign_segments_to_staves` instead of dumping all voices onto one staff
         // (or letting cutaway alignment map the collapsed mean pitch onto a middle clef).
-        let mut implicit_split_maps: std::collections::BTreeMap<
-            u32,
-            std::collections::BTreeMap<(usize, usize), (usize, u32)>,
-        > = std::collections::BTreeMap::new();
+        type ImplicitSplitSlotMap = std::collections::BTreeMap<(usize, usize), (usize, u32)>;
+        let mut implicit_split_maps: std::collections::BTreeMap<u32, ImplicitSplitSlotMap> =
+            std::collections::BTreeMap::new();
         if k >= 2 {
             let clef_gap = if k == 2 {
                 (clef_center_midi(clefs[0].0, clefs[0].1, clefs[0].2)
@@ -10095,10 +10186,9 @@ fn decode_inner(
                     running_midi[st] = Some(full_acc[st].0 / full_acc[st].1 as f64);
                 }
             }
-            let mut reduced_by_meas: std::collections::BTreeMap<
-                u32,
-                std::collections::BTreeMap<(usize, usize), (f64, usize)>,
-            > = std::collections::BTreeMap::new();
+            type ReducedMeasSlotStats = std::collections::BTreeMap<(usize, usize), (f64, usize)>;
+            let mut reduced_by_meas: std::collections::BTreeMap<u32, ReducedMeasSlotStats> =
+                std::collections::BTreeMap::new();
             for (m, st_idx, orig_seg, n) in &tagged_notes {
                 let m_st = measure_staff_counts.get(*m as usize).copied().unwrap_or(k);
                 if m_st > 0 && m_st < k && !sys_mapped_measures.contains(m) {
@@ -10246,7 +10336,13 @@ fn decode_inner(
                 active_in_full.iter().any(|&a| a) && active_in_full.iter().any(|&a| !a);
             let running_staff_midi: Vec<Option<f64>> = full_midi_acc
                 .iter()
-                .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                .map(|&(sum, cnt)| {
+                    if cnt > 0 {
+                        Some(sum / cnt as f64)
+                    } else {
+                        None
+                    }
+                })
                 .collect();
 
             // Pre-index notes and explicit clefs per measure for O(N) pooling across runs.
@@ -10281,7 +10377,7 @@ fn decode_inner(
                     }
                 }
             }
-            let mut meas_clefs: Vec<Vec<Option<(char, u32, Option<i32>)>>> = (0..num_measures)
+            let mut meas_clefs: Vec<Vec<Option<ClefSpec>>> = (0..num_measures)
                 .map(|m| vec![None; measure_staff_counts[m].min(k)])
                 .collect();
             for &(m, explicit_st, _s_idx, sign, line, oct) in &seg_clefs {
@@ -10349,12 +10445,18 @@ fn decode_inner(
                     .get(m)
                     .map(Vec::as_slice)
                     .unwrap_or(&clefs);
-                let explicit_clef_mismatch = (0..m_st)
-                    .any(|s| local_clefs[s].is_some_and(|lc| lc != active_clefs_at_m[s]));
+                let explicit_clef_mismatch =
+                    (0..m_st).any(|s| local_clefs[s].is_some_and(|lc| lc != active_clefs_at_m[s]));
                 if has_active_contrast || explicit_clef_mismatch {
                     let local_mean_midi: Vec<Option<f64>> = local_midi_acc
                         .iter()
-                        .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                        .map(|&(sum, cnt)| {
+                            if cnt > 0 {
+                                Some(sum / cnt as f64)
+                            } else {
+                                None
+                            }
+                        })
                         .collect();
                     let aligned = align_cutaway_staves(
                         &local_clefs,
@@ -10370,8 +10472,8 @@ fn decode_inner(
                         *slot = aligned.clone();
                     }
                 } else {
-                    for rm in m..end {
-                        if populated[rm] {
+                    for (rm, &is_pop) in populated.iter().enumerate().take(end).skip(m) {
+                        if is_pop {
                             desync_pad_measures.push((rm, m_st));
                         }
                     }
@@ -10437,10 +10539,8 @@ fn decode_inner(
         let mut header_clef_maps: std::collections::BTreeMap<u32, Vec<usize>> =
             std::collections::BTreeMap::new();
         if k >= 2 {
-            let mut hdr_clefs_by_m: std::collections::BTreeMap<
-                u32,
-                Vec<Option<(char, u32, Option<i32>)>>,
-            > = std::collections::BTreeMap::new();
+            let mut hdr_clefs_by_m: std::collections::BTreeMap<u32, Vec<Option<ClefSpec>>> =
+                std::collections::BTreeMap::new();
             for &(m, explicit_st, _, sign, line, oct) in &seg_clefs {
                 if let Some(st) = explicit_st {
                     let row = hdr_clefs_by_m.entry(m).or_default();
@@ -10487,12 +10587,8 @@ fn decode_inner(
             }
             map_staff_seg(m, explicit_st, s_idx)
         };
-        let fb_bass_staff = select_continuo_bass_staff(
-            &clefs,
-            &leading_part_names,
-            &leading_part_ext,
-            &seg_clefs,
-        );
+        let fb_bass_staff =
+            select_continuo_bass_staff(&clefs, &leading_part_names, &leading_part_ext, &seg_clefs);
         let mut part_measure_attrs: Vec<Vec<MeasureAttr>> = vec![Vec::new(); k];
         for (m, explicit_st, s_idx, sign, line, oct) in seg_clefs {
             let st = map_header_seg(m, explicit_st, s_idx);
@@ -10694,7 +10790,13 @@ fn decode_inner(
         for (m, stats) in by_measure {
             let means: Vec<Option<f64>> = stats
                 .iter()
-                .map(|&(sum, cnt)| if cnt > 0 { Some(sum / cnt as f64) } else { None })
+                .map(|&(sum, cnt)| {
+                    if cnt > 0 {
+                        Some(sum / cnt as f64)
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             let map = assign_segments_to_staves(&means, &leading_clefs, &running_staff_midi);
             // Update per-staff running mean MIDI for cross-measure continuity.
@@ -10953,7 +11055,7 @@ fn decode_inner(
         for n in &part.notes {
             if let Some((actual, _normal)) = n.tuplet {
                 let a = actual as u64;
-                if a > 1 && divisions % a != 0 {
+                if a > 1 && !divisions.is_multiple_of(a) {
                     let next = (divisions / gcd_u64(divisions, a)).saturating_mul(a);
                     if next <= MAX_AUTO_DIVISIONS {
                         divisions = next;
@@ -12222,7 +12324,10 @@ mod tests {
 
     #[test]
     fn multiple_dynamics_and_hairpins_in_same_measure_do_not_overwrite() {
-        use super::super::{has_errors, pack_mscz, parse_score, to_mscx, to_musicxml, validate_mscz, validate_musicxml};
+        use super::super::{
+            has_errors, pack_mscz, parse_score, to_mscx, to_musicxml, validate_mscz,
+            validate_musicxml,
+        };
         use super::decode_bekern_unmerged;
 
         let stream = concat!(
@@ -12319,7 +12424,8 @@ mod tests {
         let qxml = to_musicxml(&qscore, &mut LossTable::default());
         assert!(!has_errors(&validate_musicxml(&qxml)));
         assert_eq!(
-            qxml.matches("<clef><sign>C</sign><line>4</line></clef>").count(),
+            qxml.matches("<clef><sign>C</sign><line>4</line></clef>")
+                .count(),
             1,
             "mid-piece tenor clef must emit exactly once on Cello (P4), not broadcast to all parts"
         );
@@ -12340,7 +12446,9 @@ mod tests {
         );
         let dec = decode_bekern_unmerged(quartet).unwrap();
         assert!(
-            dec.measure_attrs.iter().all(|a| a.all_dynamics().is_empty() && a.all_hairpins().is_empty()),
+            dec.measure_attrs
+                .iter()
+                .all(|a| a.all_dynamics().is_empty() && a.all_hairpins().is_empty()),
             "multi-staff dynamics/hairpins must live on owning parts, not score-wide measure_attrs"
         );
         assert_eq!(dec.parts[0].measure_attrs[0].all_dynamics(), vec!["f"]);
@@ -12422,7 +12530,11 @@ mod tests {
         let (p_score, _) = parse_score(&p_dec).unwrap();
         let p_xml = to_musicxml(&p_score, &mut LossTable::default());
         assert!(!has_errors(&validate_musicxml(&p_xml)));
-        assert_eq!(p_xml.matches("<part id=").count(), 1, "piano must emit 1 <part>");
+        assert_eq!(
+            p_xml.matches("<part id=").count(),
+            1,
+            "piano must emit 1 <part>"
+        );
         assert!(p_xml.contains("<staves>2</staves>"));
         assert!(p_xml.contains("<clef number=\"1\"><sign>G</sign><line>2</line></clef>"));
         assert!(p_xml.contains("<clef number=\"2\"><sign>F</sign><line>4</line></clef>"));
@@ -12439,7 +12551,11 @@ mod tests {
         let (vp_score, _) = parse_score(&vp_dec).unwrap();
         let vp_xml = to_musicxml(&vp_score, &mut LossTable::default());
         assert!(!has_errors(&validate_musicxml(&vp_xml)));
-        assert_eq!(vp_xml.matches("<part id=").count(), 2, "voice+piano must emit 2 <part>s");
+        assert_eq!(
+            vp_xml.matches("<part id=").count(),
+            2,
+            "voice+piano must emit 2 <part>s"
+        );
         assert_eq!(vp_xml.matches("<staves>2</staves>").count(), 1);
 
         // 3) String quartet (G2, G2, C3, F4) -> 4 separate 1-staff <part>s, NO <staves>2</staves>
@@ -12452,7 +12568,11 @@ mod tests {
         let (sq_score, _) = parse_score(&sq_dec).unwrap();
         let sq_xml = to_musicxml(&sq_score, &mut LossTable::default());
         assert!(!has_errors(&validate_musicxml(&sq_xml)));
-        assert_eq!(sq_xml.matches("<part id=").count(), 4, "string quartet must keep 4 separate <part>s");
+        assert_eq!(
+            sq_xml.matches("<part id=").count(),
+            4,
+            "string quartet must keep 4 separate <part>s"
+        );
         assert!(!sq_xml.contains("<staves>2</staves>"));
     }
 
@@ -12474,28 +12594,28 @@ mod tests {
         assert_eq!(m1.all_dynamics(), vec!["p", "sf"]);
         assert_eq!(m1.all_hairpins(), vec!["cresc", "stop"]);
         assert!(
-            m1.timed_events
-                .iter()
-                .any(|e| e.kind == "dynamic" && e.value == "sf" && (e.onset_beats - 2.0).abs() < 1e-6),
+            m1.timed_events.iter().any(|e| e.kind == "dynamic"
+                && e.value == "sf"
+                && (e.onset_beats - 2.0).abs() < 1e-6),
             "dyn-sf must anchor at beat 2.0, got: {:?}",
             m1.timed_events
         );
         assert!(
-            m1.timed_events
-                .iter()
-                .any(|e| e.kind == "clef" && e.value == "F-4" && (e.onset_beats - 2.0).abs() < 1e-6),
+            m1.timed_events.iter().any(|e| e.kind == "clef"
+                && e.value == "F-4"
+                && (e.onset_beats - 2.0).abs() < 1e-6),
             "mid-bar clef-F-4 must anchor at beat 2.0"
         );
         assert!(
-            m1.timed_events
-                .iter()
-                .any(|e| e.kind == "ottava" && e.value == "8va" && (e.onset_beats - 2.0).abs() < 1e-6),
+            m1.timed_events.iter().any(|e| e.kind == "ottava"
+                && e.value == "8va"
+                && (e.onset_beats - 2.0).abs() < 1e-6),
             "ottava-8va must anchor at beat 2.0"
         );
         assert!(
-            m1.timed_events
-                .iter()
-                .any(|e| e.kind == "ottava" && e.value == "stop" && (e.onset_beats - 3.0).abs() < 1e-6),
+            m1.timed_events.iter().any(|e| e.kind == "ottava"
+                && e.value == "stop"
+                && (e.onset_beats - 3.0).abs() < 1e-6),
             "ottava-stop must anchor at beat 3.0"
         );
 
@@ -12507,13 +12627,25 @@ mod tests {
         let pos_d4 = xml.find("<step>D</step>").unwrap();
         let pos_sf = xml.find("<dynamics><sf/></dynamics>").unwrap();
         let pos_e4 = xml.find("<step>E</step>").unwrap();
-        let pos_fclef = xml.find("<clef><sign>F</sign><line>4</line></clef>").unwrap();
-        let pos_8va = xml.find("<octave-shift type=\"down\" size=\"8\"/>").unwrap();
-        let pos_8va_stop = xml.find("<octave-shift type=\"stop\" size=\"8\"/>").unwrap();
+        let pos_fclef = xml
+            .find("<clef><sign>F</sign><line>4</line></clef>")
+            .unwrap();
+        let pos_8va = xml
+            .find("<octave-shift type=\"down\" size=\"8\"/>")
+            .unwrap();
+        let pos_8va_stop = xml
+            .find("<octave-shift type=\"stop\" size=\"8\"/>")
+            .unwrap();
         let pos_f4 = xml.find("<step>F</step>").unwrap();
         assert!(pos_p < pos_d4);
-        assert!(pos_d4 < pos_sf && pos_sf < pos_e4, "dyn-sf must emit mid-bar between D4 and E4");
-        assert!(pos_d4 < pos_fclef && pos_fclef < pos_e4, "mid-bar clef-F-4 must emit between D4 and E4");
+        assert!(
+            pos_d4 < pos_sf && pos_sf < pos_e4,
+            "dyn-sf must emit mid-bar between D4 and E4"
+        );
+        assert!(
+            pos_d4 < pos_fclef && pos_fclef < pos_e4,
+            "mid-bar clef-F-4 must emit between D4 and E4"
+        );
         assert!(pos_d4 < pos_8va && pos_8va < pos_e4);
         assert!(pos_e4 < pos_8va_stop && pos_8va_stop < pos_f4);
     }
@@ -12564,7 +12696,10 @@ mod tests {
             "<cue/>",
             "<actual-notes>6</actual-notes><normal-notes>4</normal-notes>",
         ] {
-            assert!(xml.contains(needle), "missing {needle} in rendered MusicXML");
+            assert!(
+                xml.contains(needle),
+                "missing {needle} in rendered MusicXML"
+            );
         }
 
         // 2) Full MusicXML -> bekern_events -> to_bekern_v2 -> decode_bekern_unmerged -> to_musicxml round-trip
@@ -12907,16 +13042,27 @@ mod tests {
 
     #[test]
     fn export_128th_note_preserves_type_without_quantization_loss() {
-        use crate::{has_errors, parse_score, quantize_duration, to_musicxml, validate_musicxml, LossTable};
+        use crate::{
+            has_errors, parse_score, quantize_duration, to_musicxml, validate_musicxml, LossTable,
+        };
         assert_eq!(quantize_duration(15, 480), ("128th", 0, 15));
         let tok = "clef-G-2 key+0 time-4-4 voice-1 128th C 5 128th D 5 rest 16th rest eighth rest quarter rest half bar";
         let dec = super::decode_bekern_unmerged(tok).unwrap();
         let (score, parse_losses) = parse_score(&dec).unwrap();
-        assert!(parse_losses.is_lossless(), "unexpected parse losses: {parse_losses:?}");
+        assert!(
+            parse_losses.is_lossless(),
+            "unexpected parse losses: {parse_losses:?}"
+        );
         let mut render_losses = LossTable::default();
         let xml = to_musicxml(&score, &mut render_losses);
-        assert!(render_losses.is_lossless(), "unexpected render losses: {render_losses:?}");
-        assert!(xml.contains("<type>128th</type>"), "expected <type>128th</type> in:\n{xml}");
+        assert!(
+            render_losses.is_lossless(),
+            "unexpected render losses: {render_losses:?}"
+        );
+        assert!(
+            xml.contains("<type>128th</type>"),
+            "expected <type>128th</type> in:\n{xml}"
+        );
         assert!(!has_errors(&validate_musicxml(&xml)));
     }
 
@@ -12969,7 +13115,11 @@ mod tests {
         let xml = to_musicxml(&score, &mut LossTable::default());
         assert!(!has_errors(&validate_musicxml(&xml)));
         // Exactly 1 `<chord/>` (for the grace chord D5+F5), never 4!
-        assert_eq!(xml.matches("<chord/>").count(), 1, "unexpected chords in:\n{xml}");
+        assert_eq!(
+            xml.matches("<chord/>").count(),
+            1,
+            "unexpected chords in:\n{xml}"
+        );
         // Verify melodic order of the first 4 grace notes in the output XML.
         let p_g = xml.find("<step>G</step>").unwrap();
         let p_f1 = xml[p_g + 1..].find("<step>F</step>").unwrap() + p_g + 1;
@@ -12981,7 +13131,9 @@ mod tests {
     #[test]
     fn non_triplet_tuplet_13_8_uses_lcm_divisions_without_overlap_clamping() {
         use crate::{has_errors, parse_score, to_musicxml, validate_musicxml, LossTable};
-        let mut toks = vec!["clef-G-2", "key+0", "time-4-4", "voice-1", "tup-open", "13", "8"];
+        let mut toks = vec![
+            "clef-G-2", "key+0", "time-4-4", "voice-1", "tup-open", "13", "8",
+        ];
         for _ in 0..13 {
             toks.extend(["16th", "C", "5"]);
         }
@@ -12995,7 +13147,10 @@ mod tests {
         );
         let mut render_losses = LossTable::default();
         let xml = to_musicxml(&score, &mut render_losses);
-        assert!(render_losses.is_lossless(), "unexpected render losses: {render_losses:?}");
+        assert!(
+            render_losses.is_lossless(),
+            "unexpected render losses: {render_losses:?}"
+        );
         assert!(xml.contains("<divisions>6240</divisions>"));
         // Each 13:8 16th note is exactly 0.25 * 8/13 * 6240 = 960 ticks.
         assert_eq!(xml.matches("<duration>960</duration>").count(), 13);
@@ -13004,14 +13159,23 @@ mod tests {
 
     #[test]
     fn lenient_decode_recovers_malformed_headers_spans_orphans_and_truncation() {
-        use super::{decode_bekern_lenient, decode_bekern_unmerged_lenient, decode_bekern_with_options};
+        use super::{
+            decode_bekern_lenient, decode_bekern_unmerged_lenient, decode_bekern_with_options,
+        };
 
         // 1. Malformed leading headers fall back to valid defaults instead of Err.
         let bad_hdr = "clef-Z-bad keyXYZ time-0-0 voice-1 quarter C 4 bar";
         assert!(decode_bekern(bad_hdr).is_err());
-        let (score, w) = decode_bekern_lenient(bad_hdr).expect("lenient never fails on bad headers");
+        let (score, w) =
+            decode_bekern_lenient(bad_hdr).expect("lenient never fails on bad headers");
         assert_eq!(w.malformed_headers, 3);
-        assert_eq!(score.time, Some(crate::TimeSig { beats: 4, beat_type: 4 }));
+        assert_eq!(
+            score.time,
+            Some(crate::TimeSig {
+                beats: 4,
+                beat_type: 4
+            })
+        );
         assert_eq!(score.key_fifths, 0);
         assert_eq!(score.parts[0].notes.len(), 1);
         assert_eq!(score.parts[0].notes[0].pitch.as_deref(), Some("C4"));
@@ -13038,13 +13202,19 @@ mod tests {
         let messy = "clef-G-2 key+0 time-4-4 </txt> tup-close hairpin-stop \
             voice-1 BOGUS_TOK quarter G 4 slur-stop quarter A";
         assert!(decode_bekern(messy).is_err());
-        let (score3, w3) =
-            decode_bekern_with_options(messy, true, true).expect("lenient drops orphans & truncation");
+        let (score3, w3) = decode_bekern_with_options(messy, true, true)
+            .expect("lenient drops orphans & truncation");
         assert_eq!(w3.orphan_closers, 4, "warnings: {w3:?}");
-        assert!(w3.skipped_tokens >= 2, "expected skipped BOGUS_TOK + truncated A: {w3:?}");
+        assert!(
+            w3.skipped_tokens >= 2,
+            "expected skipped BOGUS_TOK + truncated A: {w3:?}"
+        );
         assert_eq!(score3.parts[0].notes.len(), 1);
         assert_eq!(score3.parts[0].notes[0].pitch.as_deref(), Some("G4"));
-        assert!(!score3.parts[0].notes[0].slur_stop, "orphan slur-stop cleared");
+        assert!(
+            !score3.parts[0].notes[0].slur_stop,
+            "orphan slur-stop cleared"
+        );
     }
 
     #[test]
@@ -13053,7 +13223,10 @@ mod tests {
             quarter C 4 slur-start quarter D 4 slur-stop hairpin-stop \
             tup-open 3 2 eighth E 4 eighth F 4 eighth G 4 tup-close bar";
         let (score, w) = super::decode_bekern_lenient(valid).expect("valid stream decodes");
-        assert!(w.is_empty(), "expected 0 warnings on clean stream, got {w:?}");
+        assert!(
+            w.is_empty(),
+            "expected 0 warnings on clean stream, got {w:?}"
+        );
         assert_eq!(score.parts[0].notes.len(), 5);
     }
 
@@ -13157,8 +13330,14 @@ mod tests {
             .iter()
             .find(|a| a.measure == 2)
             .expect("v1 staff 1 bar 2 clef");
-        assert_eq!((v1_p0_m2.clef_sign, v1_p0_m2.clef_line), (Some('G'), Some(2)));
-        assert_eq!((v1_p1_m2.clef_sign, v1_p1_m2.clef_line), (Some('F'), Some(4)));
+        assert_eq!(
+            (v1_p0_m2.clef_sign, v1_p0_m2.clef_line),
+            (Some('G'), Some(2))
+        );
+        assert_eq!(
+            (v1_p1_m2.clef_sign, v1_p1_m2.clef_line),
+            (Some('F'), Some(4))
+        );
     }
 
     #[test]
@@ -13223,7 +13402,8 @@ mod tests {
         assert_eq!(dec2.parts[6].notes.iter().filter(|n| !n.rest).count(), 2);
 
         // Verify normal `k == N` multi-staff scores remain 100% positional and unchanged.
-        let full_normal = "clef-G-2 key+0 time-4-4 clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 \
+        let full_normal =
+            "clef-G-2 key+0 time-4-4 clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 \
             voice-1 whole C 5 <staff> whole E 4 <staff> whole C 3 bar \
             voice-1 whole D 5 <staff> whole F 4 <staff> whole G 2 bar";
         let dec_norm = decode_bekern_unmerged(full_normal).expect("normal 3-staff decodes");
@@ -13385,7 +13565,11 @@ mod tests {
         let v1_notes: Vec<_> = bar1_staff6.iter().filter(|n| n.voice == 1).collect();
         let v2_notes: Vec<_> = bar1_staff6.iter().filter(|n| n.voice == 2).collect();
         assert_eq!(v1_notes.len(), 4, "original 4 quarters remain in voice 1");
-        assert_eq!(v2_notes.len(), 4, "overflow staff 4 quarters fold into voice 2");
+        assert_eq!(
+            v2_notes.len(),
+            4,
+            "overflow staff 4 quarters fold into voice 2"
+        );
         assert!(v1_notes.iter().all(|n| n.pitch.as_deref() == Some("G4")));
         assert!(v2_notes.iter().all(|n| n.pitch.as_deref() == Some("Eb4")));
 
@@ -13679,7 +13863,11 @@ mod tests {
             voice-1 whole B 4 <staff> whole G 2 bar";
         let (dec2, _) = decode_bekern_unmerged_lenient(multi).expect("multi pickup decodes");
         let (sc2, _) = parse_score(&dec2).expect("parse multi pickup");
-        assert_eq!(sc2.measure_windows()[0], (0, 480), "m0 must be exact 1-beat window");
+        assert_eq!(
+            sc2.measure_windows()[0],
+            (0, 480),
+            "m0 must be exact 1-beat window"
+        );
         let mut losses2 = Default::default();
         let xml2 = to_musicxml(&sc2, &mut losses2);
         assert!(xml2.contains("<measure number=\"0\" implicit=\"yes\">"));
@@ -13787,8 +13975,13 @@ mod tests {
         let no_clefs = "key-2 time-4-4 \
             voice-1 whole D 5 <staff> whole B 4 a-1 <staff> whole F 4 <staff> whole B 2 a-1 bar \
             voice-1 whole C 5 <staff> whole A 4 <staff> whole E 4 a-1 <staff> whole F 2 bar";
-        let (dec1, _w1) = decode_bekern_unmerged_lenient(no_clefs).expect("omitted-clef quartet decodes");
-        assert_eq!(dec1.parts.len(), 4, "0-clef 4-staff quartet must not collapse to k=1");
+        let (dec1, _w1) =
+            decode_bekern_unmerged_lenient(no_clefs).expect("omitted-clef quartet decodes");
+        assert_eq!(
+            dec1.parts.len(),
+            4,
+            "0-clef 4-staff quartet must not collapse to k=1"
+        );
         assert_eq!(dec1.key_fifths, -2);
         let pitches1: Vec<Vec<&str>> = dec1
             .parts
@@ -13857,7 +14050,8 @@ mod tests {
             voice-1 whole C 5 voice-2 whole G 4 voice-3 whole E 4 voice-4 whole C 3 bar \
             voice-1 whole D 5 <staff> whole A 4 <staff> whole F 4 <staff> whole G 2 bar \
             voice-1 whole E 5 <staff> whole B 4 <staff> whole G 4 <staff> whole C 3 bar";
-        let (dec3, _w3) = decode_bekern_unmerged_lenient(m0_collapsed).expect("collapsed m0 decodes");
+        let (dec3, _w3) =
+            decode_bekern_unmerged_lenient(m0_collapsed).expect("collapsed m0 decodes");
         assert_eq!(dec3.parts.len(), 4);
         assert_eq!(dec3.parts[0].notes.iter().filter(|n| !n.rest).count(), 3);
         assert_eq!(dec3.parts[3].notes.iter().filter(|n| !n.rest).count(), 3);
@@ -13876,7 +14070,8 @@ mod tests {
             voice-1 whole F 5 <staff> whole C 5 <staff> whole A 4 a-1 <staff> clef-C-4 whole A 3 a-1 bar \
             <sys> \
             voice-1 whole G 5 <staff> whole E 5 a-1 <staff> whole B 4 a-1 <staff> whole B 3 a-1 bar";
-        let (dec, _w) = decode_bekern_unmerged_lenient(sys_omit).expect("cross-sys quartet decodes");
+        let (dec, _w) =
+            decode_bekern_unmerged_lenient(sys_omit).expect("cross-sys quartet decodes");
         assert_eq!(dec.parts.len(), 4);
         assert_eq!(dec.key_fifths, -3);
         assert_eq!(
@@ -13925,8 +14120,12 @@ mod tests {
             <sys> \
             clef-G-2 key+0 clef-G-2 key+2 clef-C-3 key+0 clef-F-4 key+0 \
             voice-1 whole D 5 <staff> whole E 5 <staff> whole A 4 <staff> whole G 2 bar";
-        let (dec2, w2) = decode_bekern_unmerged_lenient(sys_interleaved).expect("interleaved sys decodes");
-        assert!(w2.is_empty(), "interleaved <sys> headers should emit 0 warnings: {w2:?}");
+        let (dec2, w2) =
+            decode_bekern_unmerged_lenient(sys_interleaved).expect("interleaved sys decodes");
+        assert!(
+            w2.is_empty(),
+            "interleaved <sys> headers should emit 0 warnings: {w2:?}"
+        );
         assert_eq!(dec2.parts.len(), 4);
         let p0_m2 = dec2.parts[0]
             .measure_attrs
@@ -13943,19 +14142,28 @@ mod tests {
             .iter()
             .find(|a| a.measure == 2)
             .expect("P2 m2 courtesy clef");
-        assert_eq!((p1_m2.clef_sign, p1_m2.clef_line, p1_m2.key_fifths), (Some('G'), Some(2), Some(2)));
+        assert_eq!(
+            (p1_m2.clef_sign, p1_m2.clef_line, p1_m2.key_fifths),
+            (Some('G'), Some(2), Some(2))
+        );
         let p2_m2 = dec2.parts[2]
             .measure_attrs
             .iter()
             .find(|a| a.measure == 2)
             .expect("P3 m2 courtesy clef");
-        assert_eq!((p2_m2.clef_sign, p2_m2.clef_line, p2_m2.key_fifths), (Some('C'), Some(3), Some(0)));
+        assert_eq!(
+            (p2_m2.clef_sign, p2_m2.clef_line, p2_m2.key_fifths),
+            (Some('C'), Some(3), Some(0))
+        );
         let p3_m2 = dec2.parts[3]
             .measure_attrs
             .iter()
             .find(|a| a.measure == 2)
             .expect("P4 m2 courtesy clef");
-        assert_eq!((p3_m2.clef_sign, p3_m2.clef_line, p3_m2.key_fifths), (Some('F'), Some(4), Some(0)));
+        assert_eq!(
+            (p3_m2.clef_sign, p3_m2.clef_line, p3_m2.key_fifths),
+            (Some('F'), Some(4), Some(0))
+        );
         let (sc2, _) = parse_score(&dec2).expect("parse interleaved");
         let xml2 = to_musicxml(&sc2, &mut Default::default());
         assert!(validate_musicxml(&xml2).is_empty());
@@ -13974,23 +14182,42 @@ mod tests {
             voice-1 half D 5 dot <staff> half A 4 dot <staff> half F 4 dot <staff> half G 2 dot bar \
             voice-1 half E 5 dot <staff> half B 4 dot <staff> half G 4 dot bar \
             voice-1 half F 5 dot <staff> half C 5 dot <staff> half A 4 dot <staff> half C 3 dot bar";
-        let (dec_u, _wu) = decode_bekern_unmerged_lenient(under).expect("understaffed quartet decodes");
+        let (dec_u, _wu) =
+            decode_bekern_unmerged_lenient(under).expect("understaffed quartet decodes");
         assert_eq!(dec_u.parts.len(), 4);
         let pitched_u: Vec<Vec<&str>> = dec_u
             .parts
             .iter()
-            .map(|p| p.notes.iter().filter(|n| !n.rest).filter_map(|n| n.pitch.as_deref()).collect())
+            .map(|p| {
+                p.notes
+                    .iter()
+                    .filter(|n| !n.rest)
+                    .filter_map(|n| n.pitch.as_deref())
+                    .collect()
+            })
             .collect();
         assert_eq!(pitched_u[0], vec!["C5", "D5", "E5", "F5"]);
         assert_eq!(pitched_u[1], vec!["G4", "A4", "B4", "C5"]);
         assert_eq!(pitched_u[2], vec!["E4", "F4", "G4", "A4"]);
         assert_eq!(pitched_u[3], vec!["C3", "G2", "C3"]);
         // Verify P4 has the padded whole-measure rest in m2 (onset 6.0, dur 3.0) in chronological order.
-        assert_eq!(dec_u.parts[3].notes.len(), 4, "P4 must have 4 measure entries (3 notes + 1 padded rest)");
+        assert_eq!(
+            dec_u.parts[3].notes.len(),
+            4,
+            "P4 must have 4 measure entries (3 notes + 1 padded rest)"
+        );
         let padded = &dec_u.parts[3].notes[2];
         assert!(padded.rest, "m2 entry on P4 must be a rest");
-        assert!(approx(padded.onset, 6.0), "m2 rest onset must be 6.0, got {}", padded.onset);
-        assert!(approx(padded.dur, 3.0), "m2 rest dur must be 3.0 (3/4 barlen), got {}", padded.dur);
+        assert!(
+            approx(padded.onset, 6.0),
+            "m2 rest onset must be 6.0, got {}",
+            padded.onset
+        );
+        assert!(
+            approx(padded.dur, 3.0),
+            "m2 rest dur must be 3.0 (3/4 barlen), got {}",
+            padded.dur
+        );
         let (sc_u, _) = parse_score(&dec_u).expect("parse understaffed");
         let xml_u = to_musicxml(&sc_u, &mut Default::default());
         assert!(validate_musicxml(&xml_u).is_empty());
@@ -14001,7 +14228,8 @@ mod tests {
             voice-1 whole C 5 <staff> whole G 4 <staff> whole E 4 <staff> whole C 3 <staff> bar \
             voice-1 whole D 5 <staff> <staff> whole A 4 <staff> whole F 4 <staff> whole G 2 bar \
             <staff> voice-1 whole E 5 <staff> whole B 4 <staff> whole G 4 <staff> whole C 3 bar";
-        let (dec_o, _wo) = decode_bekern_unmerged_lenient(over_empty).expect("spurious empty staff decodes");
+        let (dec_o, _wo) =
+            decode_bekern_unmerged_lenient(over_empty).expect("spurious empty staff decodes");
         assert_eq!(
             dec_o.parts.len(),
             4,
@@ -14010,7 +14238,13 @@ mod tests {
         let pitched_o: Vec<Vec<&str>> = dec_o
             .parts
             .iter()
-            .map(|p| p.notes.iter().filter(|n| !n.rest).filter_map(|n| n.pitch.as_deref()).collect())
+            .map(|p| {
+                p.notes
+                    .iter()
+                    .filter(|n| !n.rest)
+                    .filter_map(|n| n.pitch.as_deref())
+                    .collect()
+            })
             .collect();
         assert_eq!(pitched_o[0], vec!["C5", "D5", "E5"]);
         assert_eq!(pitched_o[1], vec!["G4", "A4", "B4"]);
@@ -14079,9 +14313,18 @@ mod tests {
         let (toks, skipped) = to_bekern_full(&events, &headers).unwrap();
         assert_eq!(skipped, 0);
         let s = toks.join(" ");
-        assert!(s.contains("<part> <part_name> Flute </text_span> <staff-def>"), "got: {s}");
-        assert!(s.contains("<part> <part_name> Clarinet in Bb </text_span> <staff-def>"), "got: {s}");
-        assert!(s.contains("<part> <part_name> Piano </text_span> <staff-def>"), "got: {s}");
+        assert!(
+            s.contains("<part> <part_name> Flute </text_span> <staff-def>"),
+            "got: {s}"
+        );
+        assert!(
+            s.contains("<part> <part_name> Clarinet in Bb </text_span> <staff-def>"),
+            "got: {s}"
+        );
+        assert!(
+            s.contains("<part> <part_name> Piano </text_span> <staff-def>"),
+            "got: {s}"
+        );
         // Piano has 2 staves under 1 part: `<part_name>` should only appear once for Piano.
         assert_eq!(s.matches("<part_name> Piano </text_span>").count(), 1);
 
@@ -14094,9 +14337,18 @@ mod tests {
 
         let (score, mut losses) = parse_score(&dec).expect("parse multipart score");
         let out_xml = to_musicxml(&score, &mut losses);
-        assert!(out_xml.contains("<part-name>Flute</part-name>"), "xml: {out_xml}");
-        assert!(out_xml.contains("<part-name>Clarinet in Bb</part-name>"), "xml: {out_xml}");
-        assert!(out_xml.contains("<part-name>Piano</part-name>"), "xml: {out_xml}");
+        assert!(
+            out_xml.contains("<part-name>Flute</part-name>"),
+            "xml: {out_xml}"
+        );
+        assert!(
+            out_xml.contains("<part-name>Clarinet in Bb</part-name>"),
+            "xml: {out_xml}"
+        );
+        assert!(
+            out_xml.contains("<part-name>Piano</part-name>"),
+            "xml: {out_xml}"
+        );
         assert!(!has_errors(&validate_musicxml(&out_xml)));
 
         // Backward compatibility: legacy stream without `<part_name>` keeps default name.
@@ -14162,25 +14414,47 @@ mod tests {
 
         let dec1 = decode_bekern_unmerged(&s1).expect("decode Flute<->Piccolo");
         assert_eq!(dec1.parts[0].name, "Flute");
-        let m1_attr = dec1.measure_attrs.iter().find(|a| a.measure == 1).expect("m1 timed events");
+        let m1_attr = dec1
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 1)
+            .expect("m1 timed events");
         assert!(
-            m1_attr.timed_events.iter().any(|te| te.kind == "inst-change" && approx(te.onset_beats, 2.0)),
+            m1_attr
+                .timed_events
+                .iter()
+                .any(|te| te.kind == "inst-change" && approx(te.onset_beats, 2.0)),
             "m1 timed_events missing mid-bar inst-change: {:?}",
             m1_attr.timed_events
         );
         assert!(
-            m1_attr.timed_events.iter().any(|te| te.kind == "transpose" && te.value == "7:12" && approx(te.onset_beats, 2.0)),
+            m1_attr.timed_events.iter().any(|te| te.kind == "transpose"
+                && te.value == "7:12"
+                && approx(te.onset_beats, 2.0)),
             "m1 timed_events missing mid-bar transpose 7:12: {:?}",
             m1_attr.timed_events
         );
-        let m2_attr = dec1.measure_attrs.iter().find(|a| a.measure == 2).expect("m2 attrs");
-        assert_eq!(m2_attr.full.as_deref().and_then(|f| f.transpose), Some((0, 0)));
+        let m2_attr = dec1
+            .measure_attrs
+            .iter()
+            .find(|a| a.measure == 2)
+            .expect("m2 attrs");
+        assert_eq!(
+            m2_attr.full.as_deref().and_then(|f| f.transpose),
+            Some((0, 0))
+        );
         assert!(m2_attr.full.as_deref().is_some_and(|f| f.inst_change));
 
         let (sc1, mut l1) = parse_score(&dec1).expect("parse Flute<->Piccolo");
         let xml1 = to_musicxml(&sc1, &mut l1);
-        assert!(xml1.contains("<octave-change>1</octave-change>"), "xml1: {xml1}");
-        assert!(xml1.contains("<transpose><diatonic>0</diatonic><chromatic>0</chromatic></transpose>"), "xml1: {xml1}");
+        assert!(
+            xml1.contains("<octave-change>1</octave-change>"),
+            "xml1: {xml1}"
+        );
+        assert!(
+            xml1.contains("<transpose><diatonic>0</diatonic><chromatic>0</chromatic></transpose>"),
+            "xml1: {xml1}"
+        );
         assert!(!has_errors(&validate_musicxml(&xml1)));
 
         // 2. Multi-staff Clarinet in Bb (-1,-2) -> Bass Clarinet (-8,-14) & Alto Sax (-5,-9) -> Tenor Sax (-8,-14).
@@ -14230,23 +14504,37 @@ mod tests {
         let s2 = t2.join(" ");
         assert!(s2.contains("<transpose> -1 -2"), "got: {s2}");
         assert!(s2.contains("<transpose> -5 -9"), "got: {s2}");
-        assert_eq!(s2.matches("<inst-change> <transpose> -8 -14").count(), 2, "got: {s2}");
+        assert_eq!(
+            s2.matches("<inst-change> <transpose> -8 -14").count(),
+            2,
+            "got: {s2}"
+        );
 
         let dec2 = decode_bekern_unmerged(&s2).expect("decode doubling 2-part");
         assert_eq!(dec2.parts.len(), 2);
         assert_eq!(dec2.parts[0].name, "Clarinet in Bb");
         assert_eq!(dec2.parts[1].name, "Alto Saxophone");
         for (idx, p) in dec2.parts.iter().enumerate() {
-            let m1 = p.measure_attrs.iter().find(|a| a.measure == 1).expect("part m1 attrs");
+            let m1 = p
+                .measure_attrs
+                .iter()
+                .find(|a| a.measure == 1)
+                .expect("part m1 attrs");
             assert!(
-                m1.timed_events.iter().any(|te| te.kind == "transpose" && te.value == "-8:-14" && approx(te.onset_beats, 2.0)),
+                m1.timed_events.iter().any(|te| te.kind == "transpose"
+                    && te.value == "-8:-14"
+                    && approx(te.onset_beats, 2.0)),
                 "part {idx} missing mid-bar transpose -8:-14: {:?}",
                 m1.timed_events
             );
         }
         let (sc2, mut l2) = parse_score(&dec2).expect("parse doubling 2-part");
         let xml2 = to_musicxml(&sc2, &mut l2);
-        assert_eq!(xml2.matches("<octave-change>-1</octave-change>").count(), 2, "xml2: {xml2}");
+        assert_eq!(
+            xml2.matches("<octave-change>-1</octave-change>").count(),
+            2,
+            "xml2: {xml2}"
+        );
         assert!(!has_errors(&validate_musicxml(&xml2)));
     }
 
@@ -14321,7 +14609,10 @@ mod tests {
             p1_m1.timed_events
         );
         assert!(
-            !p1_m1.timed_events.iter().any(|te| te.kind == "dir" && te.value == "dolce"),
+            !p1_m1
+                .timed_events
+                .iter()
+                .any(|te| te.kind == "dir" && te.value == "dolce"),
             "P2's dolce direction must not be hijacked onto resting P1: {:?}",
             p1_m1.timed_events
         );
@@ -14382,10 +14673,22 @@ mod tests {
         let p2_start = xml.find("<part id=\"P2\">").expect("P2 in xml");
         let p1_xml = &xml[p1_start..p2_start];
         let p2_xml = &xml[p2_start..];
-        assert!(p1_xml.contains("Adagio ma non troppo"), "P1 xml missing Adagio: {p1_xml}");
-        assert!(p1_xml.contains("Allegro"), "P1 xml missing Allegro: {p1_xml}");
-        assert!(!p2_xml.contains("Adagio ma non troppo"), "P2 xml must not contain Adagio: {p2_xml}");
-        assert!(!p2_xml.contains("Allegro"), "P2 xml must not contain Allegro: {p2_xml}");
+        assert!(
+            p1_xml.contains("Adagio ma non troppo"),
+            "P1 xml missing Adagio: {p1_xml}"
+        );
+        assert!(
+            p1_xml.contains("Allegro"),
+            "P1 xml missing Allegro: {p1_xml}"
+        );
+        assert!(
+            !p2_xml.contains("Adagio ma non troppo"),
+            "P2 xml must not contain Adagio: {p2_xml}"
+        );
+        assert!(
+            !p2_xml.contains("Allegro"),
+            "P2 xml must not contain Allegro: {p2_xml}"
+        );
         assert!(p2_xml.contains("dolce"), "P2 xml missing dolce: {p2_xml}");
         assert!(!crate::has_errors(&crate::validate_musicxml(&xml)));
     }
@@ -14436,16 +14739,25 @@ mod tests {
         let tok = "clef-G-2 key+0 time-4-4 whole C 4 bar <sys> whole D 4 bar whole E 4";
         let decoded = super::decode_bekern_unmerged(tok).expect("decode single-staff sys");
         assert!(
-            !decoded.measure_attrs.iter().any(|a| a.measure == 1 && a.new_system),
+            !decoded
+                .measure_attrs
+                .iter()
+                .any(|a| a.measure == 1 && a.new_system),
             "measure 1 must never have new_system=true"
         );
         assert!(
-            decoded.measure_attrs.iter().any(|a| a.measure == 2 && a.new_system),
+            decoded
+                .measure_attrs
+                .iter()
+                .any(|a| a.measure == 2 && a.new_system),
             "measure 2 must have new_system=true: {:?}",
             decoded.measure_attrs
         );
         assert!(
-            !decoded.measure_attrs.iter().any(|a| a.measure == 3 && a.new_system),
+            !decoded
+                .measure_attrs
+                .iter()
+                .any(|a| a.measure == 3 && a.new_system),
             "measure 3 must not have new_system=true"
         );
         let (sc, mut losses) = crate::parse_score(&decoded).expect("parse single-staff sys");
@@ -14491,7 +14803,12 @@ mod tests {
             .map(|a| a.measure)
             .collect();
         // 1-based positional keys: m=4 -> 5, m=8 -> 9 (never consecutive!).
-        assert_eq!(ns_measures, vec![5, 9], "unexpected new_system keys: {:?}", decoded.measure_attrs);
+        assert_eq!(
+            ns_measures,
+            vec![5, 9],
+            "unexpected new_system keys: {:?}",
+            decoded.measure_attrs
+        );
 
         let (sc, mut losses) = crate::parse_score(&decoded).expect("parse pickup multi-system");
         let xml = crate::to_musicxml(&sc, &mut losses);
@@ -14500,7 +14817,10 @@ mod tests {
             2,
             "expected exactly one <print new-system=\"yes\"/> per <sys>:\n{xml}"
         );
-        assert!(xml.contains("<measure number=\"0\" implicit=\"yes\">"), "missing pickup:\n{xml}");
+        assert!(
+            xml.contains("<measure number=\"0\" implicit=\"yes\">"),
+            "missing pickup:\n{xml}"
+        );
         assert!(
             xml.contains("<measure number=\"4\">\n      <print new-system=\"yes\"/>"),
             "first break must land on display measure 4 (pos 4):\n{xml}"
@@ -14533,8 +14853,14 @@ mod tests {
         ] {
             let m = super::decode_bekern(sample).expect("decode_bekern <empty>");
             let u = super::decode_bekern_unmerged(sample).expect("decode_bekern_unmerged <empty>");
-            assert!(crate::is_empty_score_input(&m), "expected empty for {sample}");
-            assert!(crate::is_empty_score_input(&u), "expected empty unmerged for {sample}");
+            assert!(
+                crate::is_empty_score_input(&m),
+                "expected empty for {sample}"
+            );
+            assert!(
+                crate::is_empty_score_input(&u),
+                "expected empty unmerged for {sample}"
+            );
             assert!(m.notes.is_empty() && m.parts.is_empty());
             assert!(u.notes.is_empty() && u.parts.is_empty());
         }
@@ -14554,8 +14880,14 @@ mod tests {
         let (score, _) = crate::parse_score(&input).expect("parse_score");
         let xml = crate::to_musicxml(&score, &mut crate::LossTable::default());
         assert!(!xml.contains('\u{26A0}'), "U+26A0 leaked into XML: {xml}");
-        assert!(xml.contains("<words>dolce</words>"), "valid text lost: {xml}");
-        assert!(!xml.contains("<words></words>"), "empty words emitted: {xml}");
+        assert!(
+            xml.contains("<words>dolce</words>"),
+            "valid text lost: {xml}"
+        );
+        assert!(
+            !xml.contains("<words></words>"),
+            "empty words emitted: {xml}"
+        );
     }
 
     #[test]
@@ -14564,9 +14896,18 @@ mod tests {
         let input = super::decode_bekern(stream).expect("decode damper pedal");
         let (score, _) = crate::parse_score(&input).expect("parse_score");
         let xml = crate::to_musicxml(&score, &mut crate::LossTable::default());
-        assert!(xml.contains("<pedal type=\"start\" sign=\"yes\"/>"), "missing pedal start: {xml}");
-        assert!(xml.contains("<pedal type=\"change\" sign=\"yes\"/>"), "missing pedal change: {xml}");
-        assert!(xml.contains("<pedal type=\"stop\" sign=\"yes\"/>"), "missing pedal stop: {xml}");
+        assert!(
+            xml.contains("<pedal type=\"start\" sign=\"yes\"/>"),
+            "missing pedal start: {xml}"
+        );
+        assert!(
+            xml.contains("<pedal type=\"change\" sign=\"yes\"/>"),
+            "missing pedal change: {xml}"
+        );
+        assert!(
+            xml.contains("<pedal type=\"stop\" sign=\"yes\"/>"),
+            "missing pedal stop: {xml}"
+        );
     }
 
     #[test]
@@ -14581,10 +14922,22 @@ mod tests {
         let (input, _w) = super::decode_bekern_lenient(&stream).expect("lenient decode");
         let (score, _) = crate::parse_score(&input).expect("parse_score");
         let xml = crate::to_musicxml(&score, &mut crate::LossTable::default());
-        assert_eq!(score.parts.len(), 4, "expected 4 parts after unstacking, got {}", score.parts.len());
-        assert!(!xml.contains("id=\"P5\""), "phantom P5 should not exist after unstacking");
+        assert_eq!(
+            score.parts.len(),
+            4,
+            "expected 4 parts after unstacking, got {}",
+            score.parts.len()
+        );
+        assert!(
+            !xml.contains("id=\"P5\""),
+            "phantom P5 should not exist after unstacking"
+        );
         // 4 parts x 6 measures = 24 total <measure> elements in MusicXML.
-        assert_eq!(xml.matches("<measure ").count(), 24, "expected 4x6=24 measures after unstacking");
+        assert_eq!(
+            xml.matches("<measure ").count(),
+            24,
+            "expected 4x6=24 measures after unstacking"
+        );
 
         // Strict mode must NOT alter or silently unstack.
         let strict_input = super::decode_bekern(&stream).expect("strict decode");
@@ -14735,7 +15088,11 @@ mod tests {
         let (inp4, _) = super::decode_bekern_unmerged_lenient(s4).expect("decode s4");
         let (sc4, _) = crate::parse_score(&inp4).expect("parse s4");
         let xml4 = crate::to_musicxml(&sc4, &mut crate::LossTable::default());
-        assert_eq!(sc4.parts.len(), 2, "multi-staff schema:full must keep 2 parts");
+        assert_eq!(
+            sc4.parts.len(),
+            2,
+            "multi-staff schema:full must keep 2 parts"
+        );
         let p1_xml4 = xml4.split("<part id=\"P2\"").next().unwrap_or(&xml4);
         assert_eq!(
             p1_xml4.matches("<measure ").count(),
@@ -14764,26 +15121,32 @@ mod tests {
         let f0 = n0.full.as_ref().expect("note 0 full ext");
         let f1 = n1.full.as_ref().expect("note 1 full ext");
         assert!(
-            f0.lyrics
-                .iter()
-                .any(|(v, syl, txt, ext)| *v == 2 && syl.as_deref() == Some("end") && txt == "love" && *ext),
+            f0.lyrics.iter().any(|(v, syl, txt, ext)| *v == 2
+                && syl.as_deref() == Some("end")
+                && txt == "love"
+                && *ext),
             "v2 lyr-end lyr-ext must preserve syllabic=end and extend=true: {:?}",
             f0.lyrics
         );
         assert!(
-            f0.lyrics.iter().any(|(v, _, txt, _)| *v == 3 && txt == "third"),
+            f0.lyrics
+                .iter()
+                .any(|(v, _, txt, _)| *v == 3 && txt == "third"),
             "<sys_lyr:v3> must parse verse 3: {:?}",
             f0.lyrics
         );
         assert!(
-            f0.lyrics.iter().any(|(v, _, txt, _)| *v == 4 && txt == "fourth"),
+            f0.lyrics
+                .iter()
+                .any(|(v, _, txt, _)| *v == 4 && txt == "fourth"),
             "<sys_lyr:v=4> must parse verse 4: {:?}",
             f0.lyrics
         );
         assert!(
-            f1.lyrics
-                .iter()
-                .any(|(v, syl, txt, ext)| *v == 2 && syl.as_deref() == Some("single") && txt == "ah" && *ext),
+            f1.lyrics.iter().any(|(v, syl, txt, ext)| *v == 2
+                && syl.as_deref() == Some("single")
+                && txt == "ah"
+                && *ext),
             "standalone lyr-ext must set syllabic=single and extend=true: {:?}",
             f1.lyrics
         );
@@ -14796,7 +15159,11 @@ mod tests {
         );
         let (inp_alt, _) = super::decode_bekern_lenient(bekern_alt).expect("decode alt multirest");
         let notes = &inp_alt.parts[0].notes;
-        assert_eq!(notes.len(), 4, "expected 2 multirest bars + 2 notes, got {notes:?}");
+        assert_eq!(
+            notes.len(),
+            4,
+            "expected 2 multirest bars + 2 notes, got {notes:?}"
+        );
         assert!((notes[0].onset - 0.0).abs() < 1e-6 && (notes[0].dur - 3.0).abs() < 1e-6);
         assert!((notes[1].onset - 3.0).abs() < 1e-6 && (notes[1].dur - 4.0).abs() < 1e-6);
         assert!((notes[2].onset - 7.0).abs() < 1e-6);
@@ -14834,8 +15201,9 @@ mod tests {
         };
 
         // Case 1: System 2 names Voice + Piano(2 staves) -> maps monotonically to [4, 5, 6].
-        let (dec_v, _) = super::decode_bekern_unmerged_lenient(&mk_stream("Song and Chorus", "Voice"))
-            .expect("decode Voice+Piano cutaway");
+        let (dec_v, _) =
+            super::decode_bekern_unmerged_lenient(&mk_stream("Song and Chorus", "Voice"))
+                .expect("decode Voice+Piano cutaway");
         assert_eq!(dec_v.parts.len(), 7);
         // Bass (staff 3) must remain rest-only (Piano LH must NOT be routed to Bass).
         assert_eq!(
@@ -14858,7 +15226,10 @@ mod tests {
             .collect();
         assert_eq!(prh_pitches, vec!["G4", "D4"]);
         assert!(
-            dec_v.parts[5].measure_attrs.iter().any(|a| a.all_dynamics().contains(&"mf")),
+            dec_v.parts[5]
+                .measure_attrs
+                .iter()
+                .any(|a| a.all_dynamics().contains(&"mf")),
             "dyn-mf on Piano RH in cutaway system must attach to staff 5 (Piano RH)"
         );
         // Piano LH (staff 6) gets G2 (m1) + C2 (m2).
@@ -14873,12 +15244,24 @@ mod tests {
         // must still map monotonically to [0, 5, 6] with zero collision on Piano RH and zero Bass leak.
         let (dec_s, _) = super::decode_bekern_unmerged_lenient(&mk_stream("Soprano", "Soprano"))
             .expect("decode Soprano+Piano cutaway");
-        let (dec_sc, _) = super::decode_bekern_unmerged_lenient(&mk_stream("Song and Chorus", "Soprano"))
-            .expect("decode Song and Chorus+Piano cutaway");
+        let (dec_sc, _) =
+            super::decode_bekern_unmerged_lenient(&mk_stream("Song and Chorus", "Soprano"))
+                .expect("decode Song and Chorus+Piano cutaway");
         for s in 0..7 {
-            let p_s: Vec<_> = dec_s.parts[s].notes.iter().map(|n| (&n.pitch, n.onset, n.voice)).collect();
-            let p_sc: Vec<_> = dec_sc.parts[s].notes.iter().map(|n| (&n.pitch, n.onset, n.voice)).collect();
-            assert_eq!(p_s, p_sc, "staff {s} notes must be invariant to P1 part_name text");
+            let p_s: Vec<_> = dec_s.parts[s]
+                .notes
+                .iter()
+                .map(|n| (&n.pitch, n.onset, n.voice))
+                .collect();
+            let p_sc: Vec<_> = dec_sc.parts[s]
+                .notes
+                .iter()
+                .map(|n| (&n.pitch, n.onset, n.voice))
+                .collect();
+            assert_eq!(
+                p_s, p_sc,
+                "staff {s} notes must be invariant to P1 part_name text"
+            );
         }
         assert_eq!(dec_sc.parts[3].notes.iter().filter(|n| !n.rest).count(), 0);
         assert_eq!(dec_sc.parts[6].notes.iter().filter(|n| !n.rest).count(), 2);
@@ -14890,7 +15273,8 @@ mod tests {
         // reconcile to G2 (even if model wrote F 2), str-1 fret-0 must reconcile to E4
         // (even if model wrote D 4), and valid enharmonic spelling (Gb2 on str-6 fret-2)
         // is preserved.
-        let stream = "<schema:full> <part> <staff-def> lines-6 tuning-guitar-std clef-T-5 key+0 time-4-4 \
+        let stream =
+            "<schema:full> <part> <staff-def> lines-6 tuning-guitar-std clef-T-5 key+0 time-4-4 \
             voice-1 quarter F 2 str-6 fret-3 quarter D 4 str-1 fret-0 \
             quarter G 2 a-1 str-6 fret-2 quarter C 3 str-5 fret-5 bar";
         let dec = super::decode_bekern_unmerged(stream).expect("decode TAB stream");
@@ -14940,7 +15324,8 @@ mod tests {
             voice-1 quarter F 3 fret-2 str-4 <chord> quarter D 4 fret-3 str-2 \
             <chord> quarter F 4 fret-3 str-1 <chord> quarter C 3 fret-1 str-5 \
             <chord> quarter G 3 fret-3 str-3 bar";
-        let dec = super::decode_bekern_unmerged(guitar_corrupted).expect("decode untuned guitar TAB");
+        let dec =
+            super::decode_bekern_unmerged(guitar_corrupted).expect("decode untuned guitar TAB");
         let pitches: Vec<Option<&str>> = dec.parts[0]
             .notes
             .iter()
@@ -14958,7 +15343,10 @@ mod tests {
             "untuned 6-string guitar TAB must reconcile to standard guitar with C-major chromatic spelling (Bb, not A#):\n{pitches:?}"
         );
         assert_eq!(
-            dec.parts[0].full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+            dec.parts[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.staff_tuning.as_deref()),
             Some("tuning-guitar-std")
         );
         let (score, mut losses) = crate::parse_score(&dec).expect("parse untuned guitar TAB");
@@ -14974,7 +15362,8 @@ mod tests {
         let lute_no_header = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+0 time-4-4 \
             voice-1 quarter G 3 fret-2 str-4 <chord> quarter F 4 fret-3 str-2 \
             <chord> quarter B 4 a-1 fret-3 str-1 bar";
-        let dec_lute = super::decode_bekern_unmerged(lute_no_header).expect("decode untuned lute TAB");
+        let dec_lute =
+            super::decode_bekern_unmerged(lute_no_header).expect("decode untuned lute TAB");
         let pitches_lute: Vec<Option<&str>> = dec_lute.parts[0]
             .notes
             .iter()
@@ -14986,7 +15375,10 @@ mod tests {
             "TAB matching >= 80% alternative tuning (Renaissance lute) must preserve emitted pitches"
         );
         assert_eq!(
-            dec_lute.parts[0].full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+            dec_lute.parts[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.staff_tuning.as_deref()),
             None,
             "alternative tuning must not be overwritten with tuning-guitar-std"
         );
@@ -14998,10 +15390,12 @@ mod tests {
         );
 
         // With explicit `tuning-guitar-std`, the same tokens reconcile to standard guitar (E3, D4, G4).
-        let explicit_guitar = "<schema:full> <part> <staff-def> lines-6 tuning-guitar-std clef-T-5 key+0 time-4-4 \
+        let explicit_guitar =
+            "<schema:full> <part> <staff-def> lines-6 tuning-guitar-std clef-T-5 key+0 time-4-4 \
             voice-1 quarter F 3 fret-2 str-4 <chord> quarter D 4 fret-3 str-2 \
             <chord> quarter F 4 fret-3 str-1 bar";
-        let dec_gt = super::decode_bekern_unmerged(explicit_guitar).expect("decode explicit guitar TAB");
+        let dec_gt =
+            super::decode_bekern_unmerged(explicit_guitar).expect("decode explicit guitar TAB");
         let pitches_gt: Vec<Option<&str>> = dec_gt.parts[0]
             .notes
             .iter()
@@ -15045,11 +15439,17 @@ mod tests {
             voice-1 quarter C 4 xstaff-24 quarter D 4 xstaff-64 bar";
         let dec = super::decode_bekern_unmerged(stream).expect("decode xstaff-24 and xstaff-64");
         assert_eq!(
-            dec.parts[0].notes[0].full.as_deref().and_then(|f| f.xstaff_abs),
+            dec.parts[0].notes[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.xstaff_abs),
             Some(24)
         );
         assert_eq!(
-            dec.parts[0].notes[1].full.as_deref().and_then(|f| f.xstaff_abs),
+            dec.parts[0].notes[1]
+                .full
+                .as_deref()
+                .and_then(|f| f.xstaff_abs),
             Some(64)
         );
 
@@ -15093,7 +15493,10 @@ mod tests {
                 p.notes.len()
             );
         }
-        assert!(warn.skipped_tokens >= 2, "stray voice-1 and bar should be counted as skipped");
+        assert!(
+            warn.skipped_tokens >= 2,
+            "stray voice-1 and bar should be counted as skipped"
+        );
     }
 
     #[test]
@@ -15120,7 +15523,11 @@ mod tests {
 
         let (dec, _) =
             super::decode_bekern_unmerged_lenient(named_stream).expect("decode expanding cutaway");
-        assert_eq!(dec.parts.len(), 3, "expanded score must have 3 staves (Solo + Piano RH/LH)");
+        assert_eq!(
+            dec.parts.len(),
+            3,
+            "expanded score must have 3 staves (Solo + Piano RH/LH)"
+        );
         assert_eq!(dec.parts[0].name, "Solo");
         assert_eq!(dec.parts[1].name, "Piano");
         assert_eq!(dec.parts[2].name, "Piano");
@@ -15142,7 +15549,12 @@ mod tests {
             .filter(|n| n.rest)
             .map(|n| n.dur)
             .collect();
-        assert_eq!(solo_rest_durs.len(), 2, "Solo must have 2 tacet rests in Sys0: {:?}", dec.parts[0].notes);
+        assert_eq!(
+            solo_rest_durs.len(),
+            2,
+            "Solo must have 2 tacet rests in Sys0: {:?}",
+            dec.parts[0].notes
+        );
         assert!((solo_rest_durs[0] - 1.0).abs() < 1e-6);
         assert!((solo_rest_durs[1] - 4.0).abs() < 1e-6);
         assert!(
@@ -15171,7 +15583,11 @@ mod tests {
 
         let (score, _) = parse_score(&dec).expect("parse expanded cutaway");
         let xml = to_musicxml(&score, &mut Default::default());
-        assert_eq!(xml.matches("<part id=").count(), 2, "Solo + Piano(2st) must emit 2 <part>s");
+        assert_eq!(
+            xml.matches("<part id=").count(),
+            2,
+            "Solo + Piano(2st) must emit 2 <part>s"
+        );
         assert!(xml.contains("<staves>2</staves>"));
         assert!(xml.contains("<staff-details print-object=\"no\"/>"));
         let issues = validate_musicxml(&xml);
@@ -15228,11 +15644,13 @@ mod tests {
             .find(|a| a.measure == 3)
             .and_then(|a| a.full.as_deref());
         assert!(
-            m2_full.is_some_and(|f| f.pickup && (f.pickup_beats.unwrap_or(0.0) - 0.125).abs() < 1e-6),
+            m2_full
+                .is_some_and(|f| f.pickup && (f.pickup_beats.unwrap_or(0.0) - 0.125).abs() < 1e-6),
             "m2 (1/32) must be marked pickup=true with pickup_beats=0.125: {m2_full:?}"
         );
         assert!(
-            m3_full.is_some_and(|f| f.pickup && (f.pickup_beats.unwrap_or(0.0) - 3.875).abs() < 1e-6),
+            m3_full
+                .is_some_and(|f| f.pickup && (f.pickup_beats.unwrap_or(0.0) - 3.875).abs() < 1e-6),
             "m3 (31/32) must be marked pickup=true with pickup_beats=3.875: {m3_full:?}"
         );
 
@@ -15243,7 +15661,11 @@ mod tests {
         let dur_m3 = wins[2].1 - wins[2].0;
         assert_eq!(dur_m2, 60, "1/32 bar must be 60 ticks");
         assert_eq!(dur_m3, 1860, "31/32 bar must be 1860 ticks");
-        assert_eq!(dur_m2 + dur_m3, 1920, "split pair must sum to exact 4/4 (1920 ticks)");
+        assert_eq!(
+            dur_m2 + dur_m3,
+            1920,
+            "split pair must sum to exact 4/4 (1920 ticks)"
+        );
 
         let xml = to_musicxml(&score, &mut Default::default());
         assert!(
@@ -15253,7 +15675,10 @@ mod tests {
         let measures: Vec<&str> = xml.split("<measure ").skip(1).collect();
         assert_eq!(measures.len(), 4);
         assert!(measures[1].starts_with("number=\"1a\" implicit=\"yes\""));
-        assert!(measures[2].starts_with("number=\"1a\" implicit=\"yes\"") || measures[2].starts_with("number=\"1b\" implicit=\"yes\""));
+        assert!(
+            measures[2].starts_with("number=\"1a\" implicit=\"yes\"")
+                || measures[2].starts_with("number=\"1b\" implicit=\"yes\"")
+        );
         assert!(measures[3].contains("<step>C</step>"));
         assert!(!has_errors(&validate_musicxml(&xml)));
 
@@ -15291,7 +15716,11 @@ mod tests {
         let p = &dec.parts[0];
         // M0: 4 notes, M1 (copy M0): 4 notes, M2 (chained copy M1): 4 notes,
         // M3: 2 notes, M4 (copy M4-2=M2): 4 notes => total 18 notes.
-        assert_eq!(p.notes.len(), 18, "all repeated bars must materialize notes");
+        assert_eq!(
+            p.notes.len(),
+            18,
+            "all repeated bars must materialize notes"
+        );
         // Verify M1 copied M0 pitches, durations, and voices at offset +4.0.
         let m1: Vec<_> = p
             .notes
@@ -15316,7 +15745,8 @@ mod tests {
         assert_eq!(m4[3].pitch.as_deref(), Some("F4"));
 
         // 2. Multi-staff per-part `mrep-1` and `mrep-4` while sibling staff plays fresh notes.
-        let tok_multi = "<schema:full> <part> clef-G-2 key+0 time-4-4 <part> clef-F-4 key+0 time-4-4 \
+        let tok_multi =
+            "<schema:full> <part> clef-G-2 key+0 time-4-4 <part> clef-F-4 key+0 time-4-4 \
             voice-1 half C 5 half D 5 <staff> voice-1 whole C 3 bar \
             voice-1 mrep-1 <staff> voice-1 quarter G 3 quarter F 3 quarter E 3 quarter D 3 bar \
             voice-1 quarter E 5 quarter F 5 half G 5 <staff> voice-1 mrep-1 bar \
@@ -15375,7 +15805,11 @@ mod tests {
             whole G 5 <staff> <brest> 3 bar \
             <brest> 4 bar-light-heavy";
         let (dec, warns) = super::decode_bekern_unmerged_lenient(tok).expect("decode <brest>");
-        assert_eq!(warns.total(), 0, "clean <brest> should have zero warnings: {warns:?}");
+        assert_eq!(
+            warns.total(),
+            0,
+            "clean <brest> should have zero warnings: {warns:?}"
+        );
         assert_eq!(dec.parts.len(), 4);
         // Check each measure on each part:
         // M0: parts 0,1,2 rest; part 3 = whole C5
@@ -15383,7 +15817,11 @@ mod tests {
         // M2: part 0 = whole G5; parts 1,2,3 rest
         // M3: parts 0,1,2,3 rest
         for (st, p) in dec.parts.iter().enumerate() {
-            assert_eq!(p.notes.len(), 4, "staff {st} should have exactly 4 bar events");
+            assert_eq!(
+                p.notes.len(),
+                4,
+                "staff {st} should have exactly 4 bar events"
+            );
         }
         assert!(dec.parts[0].notes[0].rest && !dec.parts[0].notes[2].rest);
         assert_eq!(dec.parts[0].notes[2].pitch.as_deref(), Some("G5"));
@@ -15432,8 +15870,13 @@ mod tests {
             voice-2 whole A 3 stem-down <chord> C 4 \
             bar \
             voice-1 quarter C 5 <chord> quarter E 5 dot stem-up bar-light-heavy";
-        let (dec, warns) = super::decode_bekern_unmerged_lenient(tok).expect("decode compact chord");
-        assert_eq!(warns.total(), 0, "compact <chord> must have zero warnings: {warns:?}");
+        let (dec, warns) =
+            super::decode_bekern_unmerged_lenient(tok).expect("decode compact chord");
+        assert_eq!(
+            warns.total(),
+            0,
+            "compact <chord> must have zero warnings: {warns:?}"
+        );
         let notes = &dec.parts[0].notes;
         // 4 notes beat 0 (v1), 2 notes beat 1.5 (v1), 2 notes beat 0 (v2), 2 notes M1 (v1) = 10 notes.
         assert_eq!(notes.len(), 10);
@@ -15441,22 +15884,34 @@ mod tests {
         // Root C5: quarter. (1.5 beats), stem=up
         assert_eq!(notes[0].pitch.as_deref(), Some("C5"));
         assert!(approx(notes[0].onset, 0.0) && approx(notes[0].dur, 1.5));
-        assert_eq!(notes[0].full.as_deref().and_then(|f| f.stem.as_deref()), Some("up"));
+        assert_eq!(
+            notes[0].full.as_deref().and_then(|f| f.stem.as_deref()),
+            Some("up")
+        );
 
         // Compact `<chord> E 5`: inherits 1.5 beats + stem=up
         assert_eq!(notes[1].pitch.as_deref(), Some("E5"));
         assert!(approx(notes[1].onset, 0.0) && approx(notes[1].dur, 1.5));
-        assert_eq!(notes[1].full.as_deref().and_then(|f| f.stem.as_deref()), Some("up"));
+        assert_eq!(
+            notes[1].full.as_deref().and_then(|f| f.stem.as_deref()),
+            Some("up")
+        );
 
         // Compact `<chord> G 5 dot`: still inherits written dur & stem=up
         assert_eq!(notes[2].pitch.as_deref(), Some("G5"));
         assert!(approx(notes[2].onset, 0.0) && approx(notes[2].dur, 1.5));
-        assert_eq!(notes[2].full.as_deref().and_then(|f| f.stem.as_deref()), Some("up"));
+        assert_eq!(
+            notes[2].full.as_deref().and_then(|f| f.stem.as_deref()),
+            Some("up")
+        );
 
         // Compact `<chord> B 5 stem-down`: inherits 1.5 beats, overrides stem=down
         assert_eq!(notes[3].pitch.as_deref(), Some("B5"));
         assert!(approx(notes[3].onset, 0.0) && approx(notes[3].dur, 1.5));
-        assert_eq!(notes[3].full.as_deref().and_then(|f| f.stem.as_deref()), Some("down"));
+        assert_eq!(
+            notes[3].full.as_deref().and_then(|f| f.stem.as_deref()),
+            Some("down")
+        );
 
         // New root eighth D5 at onset 1.5 -> `<chord> F 5 a1 tie-start` inherits 0.5 beats & stem-down
         assert_eq!(notes[4].pitch.as_deref(), Some("D5"));
@@ -15464,21 +15919,30 @@ mod tests {
         assert_eq!(notes[5].pitch.as_deref(), Some("F#5"));
         assert!(approx(notes[5].onset, 1.5) && approx(notes[5].dur, 0.5));
         assert!(notes[5].tie_start);
-        assert_eq!(notes[5].full.as_deref().and_then(|f| f.stem.as_deref()), Some("down"));
+        assert_eq!(
+            notes[5].full.as_deref().and_then(|f| f.stem.as_deref()),
+            Some("down")
+        );
 
         // Voice-2 whole A3 -> `<chord> C 4` inherits 4.0 beats & stem-down on voice 2
         assert_eq!(notes[6].voice, 2);
         assert_eq!(notes[7].voice, 2);
         assert_eq!(notes[7].pitch.as_deref(), Some("C4"));
         assert!(approx(notes[7].onset, 0.0) && approx(notes[7].dur, 4.0));
-        assert_eq!(notes[7].full.as_deref().and_then(|f| f.stem.as_deref()), Some("down"));
+        assert_eq!(
+            notes[7].full.as_deref().and_then(|f| f.stem.as_deref()),
+            Some("down")
+        );
 
         // M1: backward-compatible verbose `<chord> quarter E 5 dot stem-up`
         assert_eq!(notes[8].pitch.as_deref(), Some("C5"));
         assert!(approx(notes[8].dur, 1.0));
         assert_eq!(notes[9].pitch.as_deref(), Some("E5"));
         assert!(approx(notes[9].onset, 4.0) && approx(notes[9].dur, 1.5));
-        assert_eq!(notes[9].full.as_deref().and_then(|f| f.stem.as_deref()), Some("up"));
+        assert_eq!(
+            notes[9].full.as_deref().and_then(|f| f.stem.as_deref()),
+            Some("up")
+        );
     }
 
     #[test]
@@ -15507,8 +15971,7 @@ mod tests {
             <staff-def> clef-F-4 key+1 time-4-4 \
             voice-1 whole B 4 <staff> voice-1 whole D 4 <staff> voice-1 whole C 2 bar";
 
-        let (dec, _) =
-            super::decode_bekern_unmerged_lenient(stream).expect("decode 7->3 cutaway");
+        let (dec, _) = super::decode_bekern_unmerged_lenient(stream).expect("decode 7->3 cutaway");
         assert_eq!(dec.parts.len(), 7);
         for s in 0..4 {
             assert_eq!(
@@ -15522,21 +15985,33 @@ mod tests {
             .iter()
             .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
             .collect();
-        assert_eq!(solo_pitches, vec!["A4", "B4"], "Vocal must route to active Solo (4)");
+        assert_eq!(
+            solo_pitches,
+            vec!["A4", "B4"],
+            "Vocal must route to active Solo (4)"
+        );
 
         let prh_pitches: Vec<&str> = dec.parts[5]
             .notes
             .iter()
             .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
             .collect();
-        assert_eq!(prh_pitches, vec!["G4", "D4"], "Pno. RH must route to Piano RH (5)");
+        assert_eq!(
+            prh_pitches,
+            vec!["G4", "D4"],
+            "Pno. RH must route to Piano RH (5)"
+        );
 
         let plh_pitches: Vec<&str> = dec.parts[6]
             .notes
             .iter()
             .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
             .collect();
-        assert_eq!(plh_pitches, vec!["G2", "C2"], "Pno. LH must route to Piano LH (6)");
+        assert_eq!(
+            plh_pitches,
+            vec!["G2", "C2"],
+            "Pno. LH must route to Piano LH (6)"
+        );
 
         let (score, _) = parse_score(&dec).expect("parse 7->3 cutaway");
         let xml = to_musicxml(&score, &mut Default::default());
@@ -15546,7 +16021,8 @@ mod tests {
         // Also verify mislabeled choir name (`Soprano` on Sys 1 while Soprano was tacet all-bar-rest
         // and `Solo` was active) routes to active Solo (4), and `Pno` (no dot) + `Solo Voice`
         // + string aliases (`Vln.`, `Vla.`, `Vc.`, `Sop.`) normalize cleanly.
-        let mislabeled = stream.replacen("<part_name> Vocal ", "<part_name> Soprano ", 1)
+        let mislabeled = stream
+            .replacen("<part_name> Vocal ", "<part_name> Soprano ", 1)
             .replacen("<part_name> Pno. ", "<part_name> Pno ", 1);
         let (dec_m, _) =
             super::decode_bekern_unmerged_lenient(&mislabeled).expect("decode mislabeled cutaway");
@@ -15599,7 +16075,9 @@ mod tests {
         let (dec, _) =
             super::decode_bekern_unmerged_lenient(solo_rest).expect("decode solo rest m0");
         assert!(
-            dec.measure_attrs.iter().all(|a| !a.full.as_deref().is_some_and(|f| f.pickup)),
+            dec.measure_attrs
+                .iter()
+                .all(|a| !a.full.as_deref().is_some_and(|f| f.pickup)),
             "solo-rest Bar 0 must NOT set pickup=true: {:?}",
             dec.measure_attrs
         );
@@ -15609,7 +16087,10 @@ mod tests {
             dec.parts[0].notes[0].dur
         );
         assert!(
-            dec.parts[0].notes[0].full.as_deref().is_some_and(|f| f.measure_rest),
+            dec.parts[0].notes[0]
+                .full
+                .as_deref()
+                .is_some_and(|f| f.measure_rest),
             "solo-rest Bar 0 must mark measure_rest=true"
         );
         let c4 = dec.parts[0]
@@ -15617,10 +16098,18 @@ mod tests {
             .iter()
             .find(|n| n.pitch.as_deref() == Some("C4"))
             .expect("C4 in bar 1");
-        assert!(approx(c4.onset, 4.0), "Bar 1 C4 must remain at onset 4.0, got {}", c4.onset);
+        assert!(
+            approx(c4.onset, 4.0),
+            "Bar 1 C4 must remain at onset 4.0, got {}",
+            c4.onset
+        );
 
         let (sc, _) = parse_score(&dec).expect("parse solo-rest m0");
-        assert_eq!(sc.measure_windows()[0], (0, 1920), "m0 window must be full 4/4 bar");
+        assert_eq!(
+            sc.measure_windows()[0],
+            (0, 1920),
+            "m0 window must be full 4/4 bar"
+        );
         let xml = to_musicxml(&sc, &mut Default::default());
         assert!(
             !xml.contains("implicit=\"yes\""),
@@ -15641,7 +16130,10 @@ mod tests {
         let (dec_err, _) =
             super::decode_bekern_with_errata(solo_rest, false, true, true).expect("errata mode");
         assert!(
-            dec_err.measure_attrs.iter().all(|a| !a.full.as_deref().is_some_and(|f| f.pickup || f.actual_beats.is_some())),
+            dec_err.measure_attrs.iter().all(|a| !a
+                .full
+                .as_deref()
+                .is_some_and(|f| f.pickup || f.actual_beats.is_some())),
             "errata mode must also promote solo-rest Bar 0 cleanly: {:?}",
             dec_err.measure_attrs
         );
@@ -15672,14 +16164,21 @@ mod tests {
             "stitch_pages_bekern must join pages with <page>: {stitched}"
         );
 
-        let decoded = super::decode_bekern_unmerged(&stitched).expect("decode 2-page <page> stream");
+        let decoded =
+            super::decode_bekern_unmerged(&stitched).expect("decode 2-page <page> stream");
         assert!(
-            decoded.measure_attrs.iter().any(|a| a.measure == 2 && a.new_system && !a.new_page),
+            decoded
+                .measure_attrs
+                .iter()
+                .any(|a| a.measure == 2 && a.new_system && !a.new_page),
             "measure 2 (<sys>) must have new_system=true, new_page=false: {:?}",
             decoded.measure_attrs
         );
         assert!(
-            decoded.measure_attrs.iter().any(|a| a.measure == 3 && a.new_page && a.new_system),
+            decoded
+                .measure_attrs
+                .iter()
+                .any(|a| a.measure == 3 && a.new_page && a.new_system),
             "measure 3 (<page>) must have new_page=true and new_system=true: {:?}",
             decoded.measure_attrs
         );
@@ -15687,11 +16186,15 @@ mod tests {
         let (score, mut losses) = crate::parse_score(&decoded).expect("parse 2-page score");
         let mscx = crate::to_mscx(&score, &mut losses);
         assert!(
-            mscx.contains("<LayoutBreak>\n          <subtype>line</subtype>\n          </LayoutBreak>"),
+            mscx.contains(
+                "<LayoutBreak>\n          <subtype>line</subtype>\n          </LayoutBreak>"
+            ),
             "expected <LayoutBreak><subtype>line</subtype></LayoutBreak> for <sys>:\n{mscx}"
         );
         assert!(
-            mscx.contains("<LayoutBreak>\n          <subtype>page</subtype>\n          </LayoutBreak>"),
+            mscx.contains(
+                "<LayoutBreak>\n          <subtype>page</subtype>\n          </LayoutBreak>"
+            ),
             "expected <LayoutBreak><subtype>page</subtype></LayoutBreak> for <page>:\n{mscx}"
         );
         assert_eq!(mscx.matches("<subtype>line</subtype>").count(), 1);
@@ -15788,7 +16291,8 @@ mod tests {
             voice-1 whole D 5 <staff> voice-1 whole D 3 bar";
         let (dec_multi, _w3) =
             super::decode_bekern_unmerged_lenient(multi_same).expect("decode multi_same");
-        let (sc_multi, mut losses_multi) = crate::parse_score(&dec_multi).expect("parse multi_same");
+        let (sc_multi, mut losses_multi) =
+            crate::parse_score(&dec_multi).expect("parse multi_same");
         let mscx_multi = crate::to_mscx(&sc_multi, &mut losses_multi);
         assert_eq!(
             mscx_multi.matches("<TimeSig>").count(),
@@ -15814,31 +16318,68 @@ mod tests {
             nav-to-double-coda half C 5 dot bar-light-heavy";
         let dec = decode_bekern(stream).expect("phase8 v4 decode");
         assert_eq!(
-            dec.measure_attrs[0].full.as_deref().and_then(|f| f.time_symbol.as_deref()),
+            dec.measure_attrs[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.time_symbol.as_deref()),
             Some("dotted-note")
         );
-        assert_eq!(dec.parts[0].notes[0].full.as_deref().and_then(|f| f.stem.as_deref()), Some("double"));
-        assert!(dec.parts[0].notes[0].articulations.contains(&"pstr-7".to_string()));
-        assert!(dec.parts[0].notes[1].articulations.contains(&"pstr-8".to_string()));
+        assert_eq!(
+            dec.parts[0].notes[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.stem.as_deref()),
+            Some("double")
+        );
+        assert!(dec.parts[0].notes[0]
+            .articulations
+            .contains(&"pstr-7".to_string()));
+        assert!(dec.parts[0].notes[1]
+            .articulations
+            .contains(&"pstr-8".to_string()));
 
         let (score, mut losses) = crate::parse_score(&dec).expect("parse phase8 score");
         let xml = crate::to_musicxml(&score, &mut losses);
-        assert!(xml.contains("symbol=\"dotted-note\""), "missing dotted-note symbol:\n{xml}");
+        assert!(
+            xml.contains("symbol=\"dotted-note\""),
+            "missing dotted-note symbol:\n{xml}"
+        );
         assert!(xml.contains("<ppppp/>"), "missing ppppp:\n{xml}");
         assert!(xml.contains("<fffff/>"), "missing fffff:\n{xml}");
         assert!(xml.contains("<pppppp/>"), "missing pppppp:\n{xml}");
         assert!(xml.contains("<ffffff/>"), "missing ffffff:\n{xml}");
         assert!(xml.contains("<sfzp/>"), "missing sfzp:\n{xml}");
-        assert!(xml.contains("<other-dynamics>ffp</other-dynamics>"), "missing ffp:\n{xml}");
+        assert!(
+            xml.contains("<other-dynamics>ffp</other-dynamics>"),
+            "missing ffp:\n{xml}"
+        );
         assert!(xml.contains("<string>7</string>"), "missing pstr-7:\n{xml}");
         assert!(xml.contains("<string>8</string>"), "missing pstr-8:\n{xml}");
-        assert!(xml.contains("<stem>double</stem>"), "missing stem-double:\n{xml}");
-        assert!(xml.contains("segnoSerpent2"), "missing segno-double:\n{xml}");
+        assert!(
+            xml.contains("<stem>double</stem>"),
+            "missing stem-double:\n{xml}"
+        );
+        assert!(
+            xml.contains("segnoSerpent2"),
+            "missing segno-double:\n{xml}"
+        );
         assert!(xml.contains("codaSquare"), "missing coda-double:\n{xml}");
-        assert!(xml.contains("D.S.S. al Fine"), "missing nav-dss-al-fine:\n{xml}");
-        assert!(xml.contains("D.S.S. al Coda"), "missing nav-dss-al-coda:\n{xml}");
-        assert!(xml.contains("D.S. al Double Coda"), "missing nav-ds-al-double-coda:\n{xml}");
-        assert!(xml.contains("To Double Coda"), "missing nav-to-double-coda:\n{xml}");
+        assert!(
+            xml.contains("D.S.S. al Fine"),
+            "missing nav-dss-al-fine:\n{xml}"
+        );
+        assert!(
+            xml.contains("D.S.S. al Coda"),
+            "missing nav-dss-al-coda:\n{xml}"
+        );
+        assert!(
+            xml.contains("D.S. al Double Coda"),
+            "missing nav-ds-al-double-coda:\n{xml}"
+        );
+        assert!(
+            xml.contains("To Double Coda"),
+            "missing nav-to-double-coda:\n{xml}"
+        );
     }
 
     #[test]
@@ -15865,7 +16406,8 @@ mod tests {
         // <sys_lyr> unclosed before closing barline must also break cleanly.
         let lyr_stream = "<schema:full> clef-G-2 key+0 time-4-4 voice-1 whole C 4 \
             <sys_lyr> v=1 @0 unclosed bar voice-1 whole E 4 bar-light-heavy";
-        let (dec_lyr, warn_lyr) = super::decode_bekern_lenient(lyr_stream).expect("lenient unclosed lyr");
+        let (dec_lyr, warn_lyr) =
+            super::decode_bekern_lenient(lyr_stream).expect("lenient unclosed lyr");
         assert!(warn_lyr.unclosed_spans >= 1);
         assert_eq!(dec_lyr.parts[0].notes.len(), 2);
         assert_eq!(dec_lyr.parts[0].notes[1].pitch.as_deref(), Some("E4"));
@@ -16018,7 +16560,11 @@ mod tests {
         let div = sc.divisions as i64;
         let off_2 = format!("<offset>{}</offset>", 2 * div);
         let off_1_5 = format!("<offset>{}</offset>", (1.5 * div as f64).round() as i64);
-        assert_eq!(xml.matches("<harmony>").count(), 3, "expected 3 chords:\n{xml}");
+        assert_eq!(
+            xml.matches("<harmony>").count(),
+            3,
+            "expected 3 chords:\n{xml}"
+        );
         assert!(
             xml.contains("<harmony><root><root-step>E</root-step></root><kind text=\"-7\">minor-seventh</kind></harmony>"),
             "missing E-7 at beat 0 without <offset>:\n{xml}"
@@ -16044,7 +16590,11 @@ mod tests {
         let dec_s = decode_bekern(stream_single).expect("decode multi-anchor single harm span");
         let (sc_s, mut losses_s) = parse_score(&dec_s).expect("parse single-span score");
         let xml_s = to_musicxml(&sc_s, &mut losses_s);
-        assert_eq!(xml_s.matches("<harmony>").count(), 2, "expected 2 chords:\n{xml_s}");
+        assert_eq!(
+            xml_s.matches("<harmony>").count(),
+            2,
+            "expected 2 chords:\n{xml_s}"
+        );
         assert!(
             xml_s.contains(&format!(
                 "<harmony><root><root-step>A</root-step></root><kind text=\"7\">dominant</kind>{off_2}</harmony>"
@@ -16165,7 +16715,10 @@ mod tests {
         );
         let (sc_p, mut losses_p) = crate::parse_score(&dec_perc).expect("parse perc");
         let xml_p = crate::to_musicxml(&sc_p, &mut losses_p);
-        assert!(!xml_p.contains("<harmony"), "percussion XML must not emit <harmony>:\n{xml_p}");
+        assert!(
+            !xml_p.contains("<harmony"),
+            "percussion XML must not emit <harmony>:\n{xml_p}"
+        );
 
         // 2. Multi-part: pitched Piano keeps <harm>, Snare (lines-1) suppresses <harm>.
         let stream_multi = "\
@@ -16214,7 +16767,10 @@ mod tests {
             <staff> voice-1 whole D 4 <staff> voice-1 whole F 3 <staff> voice-1 whole G 2 bar";
         let (dec, w) = super::decode_bekern_unmerged_lenient(stream)
             .expect("orphan <part> without <staff-def> recovers in lenient mode");
-        assert!(w.malformed_headers >= 1, "expected malformed_headers warning: {w:?}");
+        assert!(
+            w.malformed_headers >= 1,
+            "expected malformed_headers warning: {w:?}"
+        );
         assert_eq!(
             dec.parts.len(),
             4,
@@ -16229,9 +16785,17 @@ mod tests {
         assert_eq!(p0_pitches, vec!["C5", "F4", "G4", "A4", "B4"]);
 
         let (sc, mut losses) = crate::parse_score(&dec).expect("parse 4-part score");
-        assert_eq!(sc.parts.len(), 4, "MusicXML score must have exactly 4 parts");
+        assert_eq!(
+            sc.parts.len(),
+            4,
+            "MusicXML score must have exactly 4 parts"
+        );
         let xml = crate::to_musicxml(&sc, &mut losses);
-        assert_eq!(xml.matches("<score-part ").count(), 4, "expected 4 <score-part>s:\n{xml}");
+        assert_eq!(
+            xml.matches("<score-part ").count(),
+            4,
+            "expected 4 <score-part>s:\n{xml}"
+        );
 
         // Orphan `<part>` right after `<sys>` (before any `<staff-def>` in that header) also decodes cleanly.
         let stream_leading_orphan = "<schema:full> \
@@ -16241,7 +16805,10 @@ mod tests {
             <sys> <part> quarter F 4 quarter G 4 half A 4 <staff> voice-1 whole D 3 bar";
         let (dec2, w2) = super::decode_bekern_unmerged_lenient(stream_leading_orphan)
             .expect("leading orphan <part> decodes");
-        assert!(w2.malformed_headers >= 1, "expected malformed_headers warning: {w2:?}");
+        assert!(
+            w2.malformed_headers >= 1,
+            "expected malformed_headers warning: {w2:?}"
+        );
         assert_eq!(dec2.parts.len(), 2, "must stay 2 parts");
         let p0_p2: Vec<&str> = dec2.parts[0]
             .notes
@@ -16317,7 +16884,11 @@ mod tests {
             voice-1 whole D 5 <staff> voice-1 whole F 4 <staff> voice-1 whole D 3 bar";
         let (dec_eq, _) =
             super::decode_bekern_unmerged_lenient(equal_shape_noisy).expect("decode equal shape");
-        assert_eq!(dec_eq.parts.len(), 3, "equal-shape 2-part/3-staff score must stay 3 staves");
+        assert_eq!(
+            dec_eq.parts.len(),
+            3,
+            "equal-shape 2-part/3-staff score must stay 3 staves"
+        );
         assert_eq!(dec_eq.parts[0].name, "Chant Voice");
         assert_eq!(dec_eq.parts[1].name, "Piano");
         assert_eq!(dec_eq.parts[2].name, "Piano");
@@ -16350,7 +16921,11 @@ mod tests {
             <staff> voice-1 whole E 4 <staff> voice-1 whole D 2 bar";
         let (dec_aloha, _) =
             super::decode_bekern_unmerged_lenient(aloha_ocr_noise).expect("decode aloha ocr noise");
-        assert_eq!(dec_aloha.parts.len(), 6, "aloha-oe with OCR typos must stay 6 staves (5 parts)");
+        assert_eq!(
+            dec_aloha.parts.len(),
+            6,
+            "aloha-oe with OCR typos must stay 6 staves (5 parts)"
+        );
         assert_eq!(dec_aloha.parts[0].name, "Soprano");
         assert_eq!(dec_aloha.parts[1].name, "Alto");
         assert_eq!(dec_aloha.parts[2].name, "Tenor");
@@ -16398,7 +16973,9 @@ mod tests {
             }
             s.push_str("voice-1 whole C 5 bar");
         }
-        s.push_str(" <sys> <part> <part_name> Fm6 </text_span> <staff-def> clef-G-2 key+0 time-4-4");
+        s.push_str(
+            " <sys> <part> <part_name> Fm6 </text_span> <staff-def> clef-G-2 key+0 time-4-4",
+        );
         for _ in 0..6 {
             s.push_str(" voice-1 whole D 5 bar");
         }
@@ -16416,8 +16993,16 @@ mod tests {
         let (sc, mut losses) = parse_score(&dec).expect("parse 1-part Lead Sheet");
         assert_eq!(sc.parts.len(), 1);
         let xml = to_musicxml(&sc, &mut losses);
-        assert_eq!(xml.matches("<part id=").count(), 1, "expected 1 <part>:\n{xml}");
-        assert_eq!(xml.matches("<measure number=").count(), 12, "expected 12 measures:\n{xml}");
+        assert_eq!(
+            xml.matches("<part id=").count(),
+            1,
+            "expected 1 <part>:\n{xml}"
+        );
+        assert_eq!(
+            xml.matches("<measure number=").count(),
+            12,
+            "expected 12 measures:\n{xml}"
+        );
         assert!(!has_errors(&validate_musicxml(&xml)), "XML errors:\n{xml}");
     }
 
@@ -16493,11 +17078,18 @@ mod tests {
             .filter(|te| te.kind == "fb")
             .map(|te| te.value.as_str())
             .collect();
-        assert_eq!(p1_fbs, vec!["6", "6/5"], "Part 2 (Continuo) must receive all <fb>");
+        assert_eq!(
+            p1_fbs,
+            vec!["6", "6/5"],
+            "Part 2 (Continuo) must receive all <fb>"
+        );
 
         let (sc_duo, mut losses_duo) = parse_score(&dec_duo).expect("parse Violin+Continuo");
         let xml_duo = to_musicxml(&sc_duo, &mut losses_duo);
-        assert!(!has_errors(&validate_musicxml(&xml_duo)), "XML errors:\n{xml_duo}");
+        assert!(
+            !has_errors(&validate_musicxml(&xml_duo)),
+            "XML errors:\n{xml_duo}"
+        );
         let p1_end = xml_duo.find("<part id=\"P2\">").expect("P2 in XML");
         assert!(
             !xml_duo[..p1_end].contains("<figured-bass>"),
@@ -16551,9 +17143,21 @@ mod tests {
             <fb> @0 #6/4 </text_span>";
         let (dec_cbp, _) =
             super::decode_bekern_unmerged_lenient(cello_bc_perc).expect("decode Cello+BC+Perc");
-        assert!(dec_cbp.parts[0].measure_attrs.iter().flat_map(|a| a.timed_events.iter()).all(|te| te.kind != "fb"));
-        assert!(dec_cbp.parts[2].measure_attrs.iter().flat_map(|a| a.timed_events.iter()).all(|te| te.kind != "fb"));
-        assert!(dec_cbp.parts[1].measure_attrs.iter().flat_map(|a| a.timed_events.iter()).any(|te| te.kind == "fb" && te.value == "#6/4"));
+        assert!(dec_cbp.parts[0]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .all(|te| te.kind != "fb"));
+        assert!(dec_cbp.parts[2]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .all(|te| te.kind != "fb"));
+        assert!(dec_cbp.parts[1]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .any(|te| te.kind == "fb" && te.value == "#6/4"));
 
         // 4. Inline anchorless `<fb>` explicitly placed inside a specific staff preserves its inline staff.
         let inline_fb = "<schema:full> \
@@ -16591,10 +17195,38 @@ mod tests {
         assert_eq!(
             map,
             vec![
-                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 1, bekern_bar_index: 0, measure_list_index: 0, xml_measure_1based: 1 },
-                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 2, bekern_bar_index: 1, measure_list_index: 1, xml_measure_1based: 2 },
-                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 3, bekern_bar_index: 2, measure_list_index: 2, xml_measure_1based: 3 },
-                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 4, bekern_bar_index: 3, measure_list_index: 6, xml_measure_1based: 7 },
+                super::MeasureIndexMapEntry {
+                    staff_index: 0,
+                    sys: 1,
+                    bar: 1,
+                    bekern_bar_index: 0,
+                    measure_list_index: 0,
+                    xml_measure_1based: 1
+                },
+                super::MeasureIndexMapEntry {
+                    staff_index: 0,
+                    sys: 1,
+                    bar: 2,
+                    bekern_bar_index: 1,
+                    measure_list_index: 1,
+                    xml_measure_1based: 2
+                },
+                super::MeasureIndexMapEntry {
+                    staff_index: 0,
+                    sys: 1,
+                    bar: 3,
+                    bekern_bar_index: 2,
+                    measure_list_index: 2,
+                    xml_measure_1based: 3
+                },
+                super::MeasureIndexMapEntry {
+                    staff_index: 0,
+                    sys: 1,
+                    bar: 4,
+                    bekern_bar_index: 3,
+                    measure_list_index: 6,
+                    xml_measure_1based: 7
+                },
             ]
         );
 
@@ -16609,10 +17241,38 @@ mod tests {
         assert_eq!(
             map_sp,
             vec![
-                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 1, bekern_bar_index: 0, measure_list_index: 0, xml_measure_1based: 1 },
-                super::MeasureIndexMapEntry { staff_index: 0, sys: 1, bar: 2, bekern_bar_index: 1, measure_list_index: 1, xml_measure_1based: 2 },
-                super::MeasureIndexMapEntry { staff_index: 0, sys: 2, bar: 1, bekern_bar_index: 2, measure_list_index: 2, xml_measure_1based: 3 },
-                super::MeasureIndexMapEntry { staff_index: 0, sys: 2, bar: 2, bekern_bar_index: 3, measure_list_index: 3, xml_measure_1based: 4 },
+                super::MeasureIndexMapEntry {
+                    staff_index: 0,
+                    sys: 1,
+                    bar: 1,
+                    bekern_bar_index: 0,
+                    measure_list_index: 0,
+                    xml_measure_1based: 1
+                },
+                super::MeasureIndexMapEntry {
+                    staff_index: 0,
+                    sys: 1,
+                    bar: 2,
+                    bekern_bar_index: 1,
+                    measure_list_index: 1,
+                    xml_measure_1based: 2
+                },
+                super::MeasureIndexMapEntry {
+                    staff_index: 0,
+                    sys: 2,
+                    bar: 1,
+                    bekern_bar_index: 2,
+                    measure_list_index: 2,
+                    xml_measure_1based: 3
+                },
+                super::MeasureIndexMapEntry {
+                    staff_index: 0,
+                    sys: 2,
+                    bar: 2,
+                    bekern_bar_index: 3,
+                    measure_list_index: 3,
+                    xml_measure_1based: 4
+                },
             ]
         );
 
@@ -16647,9 +17307,15 @@ mod tests {
         assert_eq!(m0.len(), 2);
         assert_eq!(m2.len(), 2);
         assert_eq!(m3.len(), 2);
-        assert!(m0.iter().all(|e| e.sys == 1 && e.bar == 1 && e.bekern_bar_index == 0));
-        assert!(m2.iter().all(|e| e.sys == 1 && e.bar == 1 && e.bekern_bar_index == 0));
-        assert!(m3.iter().all(|e| e.sys == 1 && e.bar == 2 && e.bekern_bar_index == 1));
+        assert!(m0
+            .iter()
+            .all(|e| e.sys == 1 && e.bar == 1 && e.bekern_bar_index == 0));
+        assert!(m2
+            .iter()
+            .all(|e| e.sys == 1 && e.bar == 1 && e.bekern_bar_index == 0));
+        assert!(m3
+            .iter()
+            .all(|e| e.sys == 1 && e.bar == 2 && e.bekern_bar_index == 1));
 
         // 2. Trailing grand staff without `<part>` tokens: [Flute(G2), Piano RH(G2), Piano LH(F4)] -> [0, 1, 1].
         let legacy_gs = "clef-G-2 clef-G-2 clef-F-4 key+0 time-4-4 \
@@ -16659,7 +17325,10 @@ mod tests {
         let (sc_gs, _) = parse_score(&dec_gs).expect("parse grand staff");
         assert_eq!(sc_gs.parts.len(), 3);
         assert_eq!(staff_to_xml_part(&sc_gs.parts), vec![0, 1, 1]);
-        assert_eq!(map_gs.iter().map(|e| e.staff_index).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(
+            map_gs.iter().map(|e| e.staff_index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
 
         // 3. String quartet [G2, G2, C3, F4] -> [0, 1, 2, 3].
         let quartet = "clef-G-2 clef-G-2 clef-C-3 clef-F-4 key+0 time-4-4 \
@@ -16685,9 +17354,18 @@ mod tests {
                     "<part> <part_name> Inst{i} </text_span> <staff-def> lines-5 {clef} key-2 time-4-4"
                 ));
             }
-            parts.push("<part> <part_name> Piano </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4".to_string());
-            parts.push("<part> <part_name> Bass </text_span> <staff-def> lines-5 clef-F-4 key-2 time-4-4".to_string());
-            parts.push("<part> <part_name> Drums </text_span> <staff-def> lines-5 clef-p-2 key+0 time-4-4".to_string());
+            parts.push(
+                "<part> <part_name> Piano </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4"
+                    .to_string(),
+            );
+            parts.push(
+                "<part> <part_name> Bass </text_span> <staff-def> lines-5 clef-F-4 key-2 time-4-4"
+                    .to_string(),
+            );
+            parts.push(
+                "<part> <part_name> Drums </text_span> <staff-def> lines-5 clef-p-2 key+0 time-4-4"
+                    .to_string(),
+            );
             parts.join(" ")
         };
         let mk_unnamed_hdr13 = || -> String {
@@ -16709,10 +17387,22 @@ mod tests {
                     "<part> <part_name> Inst{i} </text_span> <staff-def> lines-5 {clef} key-2 time-4-4"
                 ));
             }
-            parts.push("<part> <part_name> Piano </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4".to_string());
-            parts.push("<part> <part_name> Vibes </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4".to_string());
-            parts.push("<part> <part_name> Bass </text_span> <staff-def> lines-5 clef-F-4 key-2 time-4-4".to_string());
-            parts.push("<part> <part_name> Drums </text_span> <staff-def> lines-5 clef-p-2 key+0 time-4-4".to_string());
+            parts.push(
+                "<part> <part_name> Piano </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4"
+                    .to_string(),
+            );
+            parts.push(
+                "<part> <part_name> Vibes </text_span> <staff-def> lines-5 clef-G-2 key-2 time-4-4"
+                    .to_string(),
+            );
+            parts.push(
+                "<part> <part_name> Bass </text_span> <staff-def> lines-5 clef-F-4 key-2 time-4-4"
+                    .to_string(),
+            );
+            parts.push(
+                "<part> <part_name> Drums </text_span> <staff-def> lines-5 clef-p-2 key+0 time-4-4"
+                    .to_string(),
+            );
             parts.join(" ")
         };
         let mk_bar13 = |drum_step: &str, drum_oct: u32, bass_step: &str| -> String {
@@ -16726,36 +17416,53 @@ mod tests {
                 }
             }
             segs.push(format!("<staff> voice-1 whole {bass_step} 2"));
-            segs.push(format!("<staff> voice-1 unpitched whole {drum_step} {drum_oct}"));
+            segs.push(format!(
+                "<staff> voice-1 unpitched whole {drum_step} {drum_oct}"
+            ));
             format!("{} bar", segs.join(" "))
         };
-        let mk_bar14 = |vibes_pitch: &str, drum_step: &str, drum_oct: u32, bass_step: &str| -> String {
-            let mut segs = Vec::new();
-            for i in 0..11 {
-                let pitch = if i < 7 { "C 5" } else { "D 3" };
-                if i == 0 {
-                    segs.push(format!("voice-1 whole {pitch}"));
-                } else {
-                    segs.push(format!("<staff> voice-1 whole {pitch}"));
+        let mk_bar14 =
+            |vibes_pitch: &str, drum_step: &str, drum_oct: u32, bass_step: &str| -> String {
+                let mut segs = Vec::new();
+                for i in 0..11 {
+                    let pitch = if i < 7 { "C 5" } else { "D 3" };
+                    if i == 0 {
+                        segs.push(format!("voice-1 whole {pitch}"));
+                    } else {
+                        segs.push(format!("<staff> voice-1 whole {pitch}"));
+                    }
                 }
-            }
-            segs.push(format!("<staff> voice-1 whole {vibes_pitch}"));
-            segs.push(format!("<staff> voice-1 whole {bass_step} 2"));
-            segs.push(format!("<staff> voice-1 unpitched whole {drum_step} {drum_oct}"));
-            format!("{} bar", segs.join(" "))
-        };
+                segs.push(format!("<staff> voice-1 whole {vibes_pitch}"));
+                segs.push(format!("<staff> voice-1 whole {bass_step} 2"));
+                segs.push(format!(
+                    "<staff> voice-1 unpitched whole {drum_step} {drum_oct}"
+                ));
+                format!("{} bar", segs.join(" "))
+            };
 
         // Case 1: Stitched multi-page Big Band (`stitch_pages_bekern` -> `decode_bekern_unmerged_lenient`)
         // Page 3 (13st named) -> Page 4 (13st unnamed + headerless <sys> 13st) -> Page 7 (14st named) -> Page 8 (13st unnamed).
-        let p3 = format!("<schema:full> {} {}", mk_named_hdr13(), mk_bar13("C", 5, "F"));
+        let p3 = format!(
+            "<schema:full> {} {}",
+            mk_named_hdr13(),
+            mk_bar13("C", 5, "F")
+        );
         let p4 = format!(
             "<schema:full> {} {} <sys> {}",
             mk_unnamed_hdr13(),
             mk_bar13("D", 5, "G"),
             mk_bar13("E", 5, "A")
         );
-        let p7 = format!("<schema:full> {} {}", mk_named_hdr14(), mk_bar14("A 4", "F", 5, "B"));
-        let p8 = format!("<schema:full> {} {}", mk_unnamed_hdr13(), mk_bar13("G", 5, "C"));
+        let p7 = format!(
+            "<schema:full> {} {}",
+            mk_named_hdr14(),
+            mk_bar14("A 4", "F", 5, "B")
+        );
+        let p8 = format!(
+            "<schema:full> {} {}",
+            mk_unnamed_hdr13(),
+            mk_bar13("G", 5, "C")
+        );
 
         let stitched = crate::bekern::stitch_pages_bekern(&[&p3, &p4, &p7, &p8]);
         let (dec, _) = super::decode_bekern_unmerged_lenient(&stitched)
@@ -16774,7 +17481,11 @@ mod tests {
                 .filter_map(|n| (!n.rest).then_some(n.pitch.as_deref()).flatten())
                 .collect()
         };
-        assert_eq!(pitches_of(11), vec!["A4"], "Vibes (slot 11) must only have Page 7 note");
+        assert_eq!(
+            pitches_of(11),
+            vec!["A4"],
+            "Vibes (slot 11) must only have Page 7 note"
+        );
         assert_eq!(
             dec.parts[11].notes.iter().filter(|n| n.rest).count(),
             4,
@@ -16801,8 +17512,11 @@ mod tests {
 
         let (sc, mut losses) = parse_score(&dec).expect("parse 14-part Big Band");
         let xml = to_musicxml(&sc, &mut losses);
-        assert!(!has_errors(&validate_musicxml(&xml)), "XML errors:
-{xml}");
+        assert!(
+            !has_errors(&validate_musicxml(&xml)),
+            "XML errors:
+{xml}"
+        );
         let p14_pos = xml.find(r#"<part id="P14">"#).expect("P14 Drums in XML");
         assert!(
             xml[p14_pos..].contains("<sign>percussion</sign>"),
@@ -16811,7 +17525,10 @@ mod tests {
             &xml[p14_pos..]
         );
         let mscx = to_mscx(&sc, &mut losses);
-        assert!(mscx.contains(r#"<Staff id="14">"#), "missing Staff 14 in MSCX");
+        assert!(
+            mscx.contains(r#"<Staff id="14">"#),
+            "missing Staff 14 in MSCX"
+        );
 
         // Case 2: Completely unnamed 13 -> 14 -> 13 stream (no <part_name> anywhere).
         let unnamed_stream = format!(

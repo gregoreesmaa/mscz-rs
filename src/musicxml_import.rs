@@ -313,10 +313,8 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
         return Err("not a score-partwise document".to_string());
     }
     // Part metadata from the part list: (name, short_name, instrument_sound, midi_program).
-    let mut part_meta: HashMap<
-        String,
-        (String, Option<String>, Option<String>, Option<u8>),
-    > = HashMap::new();
+    type PartMetaEntry = (String, Option<String>, Option<String>, Option<u8>);
+    let mut part_meta: HashMap<String, PartMetaEntry> = HashMap::new();
     for sp in elements(xml, "score-part") {
         if let Some(id) = attr_value(sp, "id") {
             let name = tag_text(sp, "part-name").unwrap_or_else(|| "Part".to_string());
@@ -362,7 +360,10 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
         };
         let words: Vec<String> = elements(cred, "credit-words")
             .into_iter()
-            .filter_map(|cw| cw.find('>').map(|gt| unescape_xml(&cw[gt + 1..]).trim().to_string()))
+            .filter_map(|cw| {
+                cw.find('>')
+                    .map(|gt| unescape_xml(&cw[gt + 1..]).trim().to_string())
+            })
             .filter(|s| !s.is_empty())
             .collect();
         if words.is_empty() {
@@ -402,10 +403,9 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
     let mut first_header = true;
     for part in elements(xml, "part") {
         let id = attr_value(part, "id").unwrap_or_default();
-        let (name, short_name, instrument_sound, midi_program) =
-            part_meta
-                .remove(&id)
-                .unwrap_or_else(|| ("Part".to_string(), None, None, None));
+        let (name, short_name, instrument_sound, midi_program) = part_meta
+            .remove(&id)
+            .unwrap_or_else(|| ("Part".to_string(), None, None, None));
         let mut dp = DocPart {
             name,
             divisions: 480,
@@ -437,8 +437,8 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
         for (mi, &meas) in part_measures.iter().enumerate() {
             let open_end = meas.find('>').unwrap_or(meas.len());
             let is_pickup = attr_value(&meas[..open_end], "implicit").as_deref() == Some("yes");
-            let cur_mnum = attr_value(&meas[..open_end], "number")
-                .and_then(|s| s.parse::<i64>().ok());
+            let cur_mnum =
+                attr_value(&meas[..open_end], "number").and_then(|s| s.parse::<i64>().ok());
             let mut items = measure_items(meas);
             let mut meas_multirest: Option<u32> = None;
             let mut meas_time_change: Option<TimeSig> = None;
@@ -532,11 +532,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                         let dur = n.duration.ok_or("note without duration")?;
                         let dur_beats = ticks_to_beats(dur, dp.divisions);
                         let voice = n.voice;
-                        let start_beats = if n.chord {
-                            last_onset_beats
-                        } else {
-                            cur_beats
-                        };
+                        let start_beats = if n.chord { last_onset_beats } else { cur_beats };
                         if !n.chord {
                             last_onset_beats = start_beats;
                             cur_beats = start_beats + dur_beats;
@@ -1097,12 +1093,14 @@ type PartHeader = (
     FullStaffHeaderExt,
 );
 
+type PartListMetaRow = (Option<String>, Option<String>, Option<String>, bool);
+
 /// Parse `<part-list>` to extract `(part_id, part_name, opening_group_symbol, group_stop)` per part.
-fn parse_part_list_meta(xml: &str) -> Vec<(Option<String>, Option<String>, Option<String>, bool)> {
+fn parse_part_list_meta(xml: &str) -> Vec<PartListMetaRow> {
     let Some(pl) = block_inclusive(xml, "part-list") else {
         return Vec::new();
     };
-    let mut out: Vec<(Option<String>, Option<String>, Option<String>, bool)> = Vec::new();
+    let mut out: Vec<PartListMetaRow> = Vec::new();
     let mut pending_group: Option<String> = None;
     let mut rest = pl;
     while let Some(p) = rest.find('<') {
@@ -1925,156 +1923,156 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                 }
                 search(None)
             };
-            let push_dir_to_pend = |d: DirEv,
-                                    pend_dyn: &mut Option<String>,
-                                    pend_v2_dyn: &mut Option<String>,
-                                    pend_extra_dyns: &mut Vec<String>,
-                                    pend_v4_dyns: &mut Vec<String>,
-                                    pend_hair: &mut Option<String>,
-                                    pend_extra_hairpins: &mut Vec<String>,
-                                    pend_ottava: &mut Option<String>,
-                                    pend_num_hairpins: &mut Vec<String>,
-                                    pend_ottava_15: &mut Vec<String>,
-                                    active_15_dir: &mut Option<&'static str>,
-                                    pend_pedals: &mut Vec<String>,
-                                    pend_v4_dirs: &mut Vec<String>,
-                                    pend_nav: &mut Vec<String>,
-                                    pend_inst_change: &mut Option<String>,
-                                    pend_text_spans: &mut Vec<(String, String)>| {
-                if let Some(tok) = d.dynamic {
-                    *pend_dyn = Some(tok);
-                }
-                if let Some(tok) = d.v2_dynamic {
-                    if let Some(prev_tok) = pend_v2_dyn.replace(tok) {
-                        pend_extra_dyns.push(prev_tok);
+            let push_dir_to_pend =
+                |d: DirEv,
+                 pend_dyn: &mut Option<String>,
+                 pend_v2_dyn: &mut Option<String>,
+                 pend_extra_dyns: &mut Vec<String>,
+                 pend_v4_dyns: &mut Vec<String>,
+                 pend_hair: &mut Option<String>,
+                 pend_extra_hairpins: &mut Vec<String>,
+                 pend_ottava: &mut Option<String>,
+                 pend_num_hairpins: &mut Vec<String>,
+                 pend_ottava_15: &mut Vec<String>,
+                 active_15_dir: &mut Option<&'static str>,
+                 pend_pedals: &mut Vec<String>,
+                 pend_v4_dirs: &mut Vec<String>,
+                 pend_nav: &mut Vec<String>,
+                 pend_inst_change: &mut Option<String>,
+                 pend_text_spans: &mut Vec<(String, String)>| {
+                    if let Some(tok) = d.dynamic {
+                        *pend_dyn = Some(tok);
                     }
-                }
-                if let Some(tok) = d.v4_dynamic {
-                    pend_v4_dyns.push(tok);
-                }
-                if let Some(tok) = d.wedge {
-                    if let Some(prev_tok) = pend_hair.replace(tok) {
-                        pend_extra_hairpins.push(prev_tok);
-                    }
-                }
-                if let Some(tok) = d.ottava {
-                    *pend_ottava = Some(tok);
-                }
-                if let Some(tok) = d.full_hairpin {
-                    pend_num_hairpins.push(tok);
-                }
-                if let Some(tok) = d.ottava_15 {
-                    match tok.as_str() {
-                        "15ma-open" => {
-                            *active_15_dir = Some("15ma");
-                            pend_ottava_15.push(tok);
+                    if let Some(tok) = d.v2_dynamic {
+                        if let Some(prev_tok) = pend_v2_dyn.replace(tok) {
+                            pend_extra_dyns.push(prev_tok);
                         }
-                        "15mb-open" => {
-                            *active_15_dir = Some("15mb");
-                            pend_ottava_15.push(tok);
-                        }
-                        "15-stop" => {
-                            let close_tok = match active_15_dir.take() {
-                                Some("15mb") => "15mb-close",
-                                _ => "15ma-close",
-                            };
-                            pend_ottava_15.push(close_tok.to_string());
-                        }
-                        _ => {}
                     }
-                }
-                if let Some(tok) = d.pedal {
-                    pend_pedals.push(tok);
-                }
-                if !d.v4_directions.is_empty() {
-                    pend_v4_dirs.extend(d.v4_directions);
-                }
-                if !d.navigation.is_empty() {
-                    pend_nav.extend(d.navigation);
-                }
-                if let Some(ic) = d.inst_change {
-                    *pend_inst_change = Some(ic);
-                }
-                if !d.text_spans.is_empty() {
-                    pend_text_spans.extend(d.text_spans);
-                }
-            };
-            let attach_dir_to_event = |d: DirEv,
-                                       ev: &mut BekernNote,
-                                       active_15_dir: &mut Option<&'static str>| {
-                if let Some(tok) = d.dynamic {
-                    if ev.dynamic.is_none() {
-                        ev.dynamic = Some(tok);
-                    } else {
-                        ev.extra_dynamics.push(tok);
-                    }
-                }
-                if let Some(tok) = d.v2_dynamic {
-                    if ev.v2_dynamic.is_none() {
-                        ev.v2_dynamic = Some(tok);
-                    } else {
-                        ev.extra_dynamics.push(tok);
-                    }
-                }
-                if let Some(tok) = d.wedge {
-                    if ev.hairpin.is_none() {
-                        ev.hairpin = Some(tok);
-                    } else {
-                        ev.extra_hairpins.push(tok);
-                    }
-                }
-                if let Some(tok) = d.ottava {
-                    ev.ottava = Some(tok);
-                }
-                if d.v4_dynamic.is_some()
-                    || d.full_hairpin.is_some()
-                    || d.ottava_15.is_some()
-                    || d.pedal.is_some()
-                    || !d.v4_directions.is_empty()
-                    || !d.navigation.is_empty()
-                    || d.inst_change.is_some()
-                    || !d.text_spans.is_empty()
-                {
-                    let f = ev
-                        .full
-                        .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()));
                     if let Some(tok) = d.v4_dynamic {
-                        f.v4_dynamics.push(tok);
+                        pend_v4_dyns.push(tok);
+                    }
+                    if let Some(tok) = d.wedge {
+                        if let Some(prev_tok) = pend_hair.replace(tok) {
+                            pend_extra_hairpins.push(prev_tok);
+                        }
+                    }
+                    if let Some(tok) = d.ottava {
+                        *pend_ottava = Some(tok);
                     }
                     if let Some(tok) = d.full_hairpin {
-                        f.numbered_hairpins.push(tok);
+                        pend_num_hairpins.push(tok);
                     }
                     if let Some(tok) = d.ottava_15 {
                         match tok.as_str() {
                             "15ma-open" => {
                                 *active_15_dir = Some("15ma");
-                                f.ottava_15.push(tok);
+                                pend_ottava_15.push(tok);
                             }
                             "15mb-open" => {
                                 *active_15_dir = Some("15mb");
-                                f.ottava_15.push(tok);
+                                pend_ottava_15.push(tok);
                             }
                             "15-stop" => {
                                 let close_tok = match active_15_dir.take() {
                                     Some("15mb") => "15mb-close",
                                     _ => "15ma-close",
                                 };
-                                f.ottava_15.push(close_tok.to_string());
+                                pend_ottava_15.push(close_tok.to_string());
                             }
                             _ => {}
                         }
                     }
                     if let Some(tok) = d.pedal {
-                        f.pedals.push(tok);
+                        pend_pedals.push(tok);
                     }
-                    f.v4_directions.extend(d.v4_directions);
-                    f.navigation.extend(d.navigation);
+                    if !d.v4_directions.is_empty() {
+                        pend_v4_dirs.extend(d.v4_directions);
+                    }
+                    if !d.navigation.is_empty() {
+                        pend_nav.extend(d.navigation);
+                    }
                     if let Some(ic) = d.inst_change {
-                        f.inst_change = Some(ic);
+                        *pend_inst_change = Some(ic);
                     }
-                    f.text_spans.extend(d.text_spans);
-                }
-            };
+                    if !d.text_spans.is_empty() {
+                        pend_text_spans.extend(d.text_spans);
+                    }
+                };
+            let attach_dir_to_event =
+                |d: DirEv, ev: &mut BekernNote, active_15_dir: &mut Option<&'static str>| {
+                    if let Some(tok) = d.dynamic {
+                        if ev.dynamic.is_none() {
+                            ev.dynamic = Some(tok);
+                        } else {
+                            ev.extra_dynamics.push(tok);
+                        }
+                    }
+                    if let Some(tok) = d.v2_dynamic {
+                        if ev.v2_dynamic.is_none() {
+                            ev.v2_dynamic = Some(tok);
+                        } else {
+                            ev.extra_dynamics.push(tok);
+                        }
+                    }
+                    if let Some(tok) = d.wedge {
+                        if ev.hairpin.is_none() {
+                            ev.hairpin = Some(tok);
+                        } else {
+                            ev.extra_hairpins.push(tok);
+                        }
+                    }
+                    if let Some(tok) = d.ottava {
+                        ev.ottava = Some(tok);
+                    }
+                    if d.v4_dynamic.is_some()
+                        || d.full_hairpin.is_some()
+                        || d.ottava_15.is_some()
+                        || d.pedal.is_some()
+                        || !d.v4_directions.is_empty()
+                        || !d.navigation.is_empty()
+                        || d.inst_change.is_some()
+                        || !d.text_spans.is_empty()
+                    {
+                        let f = ev
+                            .full
+                            .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()));
+                        if let Some(tok) = d.v4_dynamic {
+                            f.v4_dynamics.push(tok);
+                        }
+                        if let Some(tok) = d.full_hairpin {
+                            f.numbered_hairpins.push(tok);
+                        }
+                        if let Some(tok) = d.ottava_15 {
+                            match tok.as_str() {
+                                "15ma-open" => {
+                                    *active_15_dir = Some("15ma");
+                                    f.ottava_15.push(tok);
+                                }
+                                "15mb-open" => {
+                                    *active_15_dir = Some("15mb");
+                                    f.ottava_15.push(tok);
+                                }
+                                "15-stop" => {
+                                    let close_tok = match active_15_dir.take() {
+                                        Some("15mb") => "15mb-close",
+                                        _ => "15ma-close",
+                                    };
+                                    f.ottava_15.push(close_tok.to_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(tok) = d.pedal {
+                            f.pedals.push(tok);
+                        }
+                        f.v4_directions.extend(d.v4_directions);
+                        f.navigation.extend(d.navigation);
+                        if let Some(ic) = d.inst_change {
+                            f.inst_change = Some(ic);
+                        }
+                        f.text_spans.extend(d.text_spans);
+                    }
+                };
             for it in measure_items(meas) {
                 match it {
                     Item::Attributes(a) => {
@@ -2170,8 +2168,15 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         if offset < 0 {
                             let target_beats = round3((cursor + offset).max(0) as f64 / div);
                             let idx_opt = if tag == "<harm>" {
-                                find_harm_target_note_idx(&out, meas_start_len, target_beats, gstaff)
-                                    .or_else(|| find_target_note_idx(&out, meas_start_len, target_beats, gstaff))
+                                find_harm_target_note_idx(
+                                    &out,
+                                    meas_start_len,
+                                    target_beats,
+                                    gstaff,
+                                )
+                                .or_else(|| {
+                                    find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
+                                })
                             } else {
                                 find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
                             };
@@ -2237,9 +2242,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             if out.len() > meas_start_len || d.staff.is_some_and(|s| s > 1) {
                                 let has_deferred_mark = d.pedal.is_some()
                                     || !d.text_spans.is_empty()
-                                    || d.v4_directions
-                                        .iter()
-                                        .any(|v| v.starts_with("pedal-line-"));
+                                    || d.v4_directions.iter().any(|v| v.starts_with("pedal-line-"));
                                 if has_deferred_mark {
                                     let mut ped_v4 = Vec::new();
                                     d.v4_directions.retain(|v| {
@@ -2294,9 +2297,9 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             let tok = format!("rep-count:{cnt}");
                             match last_plain {
                                 Some(idx) if out.get(idx).map(|e| e.measure) == Some(measure) => {
-                                    let f = out[idx]
-                                        .full
-                                        .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()));
+                                    let f = out[idx].full.get_or_insert_with(|| {
+                                        Box::new(FullBekernNoteExt::default())
+                                    });
                                     if !f.v4_directions.iter().any(|d| d == &tok) {
                                         f.v4_directions.push(tok);
                                     }
@@ -2340,7 +2343,9 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                 Some(idx) if out.get(idx).map(|e| e.measure) == Some(measure) => {
                                     out[idx]
                                         .full
-                                        .get_or_insert_with(|| Box::new(FullBekernNoteExt::default()))
+                                        .get_or_insert_with(|| {
+                                            Box::new(FullBekernNoteExt::default())
+                                        })
                                         .v4_barline_right = Some(v4tok);
                                 }
                                 _ => {
@@ -2417,7 +2422,11 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         } else {
                             None
                         };
-                        let xstaff_abs = if local != home_staff { Some(local) } else { None };
+                        let xstaff_abs = if local != home_staff {
+                            Some(local)
+                        } else {
+                            None
+                        };
                         let emit_staff_local = if n.chord && local != home_staff {
                             home_staff
                         } else {
@@ -2446,7 +2455,8 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         if !is_tab_clef {
                             if let Some(f) = full_ext.as_deref_mut() {
                                 if f.tab_fret.is_none() {
-                                    if let Some(s) = f.tab_string.filter(|&s| (1..=8).contains(&s)) {
+                                    if let Some(s) = f.tab_string.filter(|&s| (1..=8).contains(&s))
+                                    {
                                         f.tab_string = None;
                                         let ptok = format!("pstr-{s}");
                                         if !f.v4_articulations.iter().any(|a| a == &ptok) {
@@ -2528,9 +2538,9 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                                     ev.barline_right = Some(tok);
                                 }
                             }
-                            let held_v4_tok = held_v4_bright.take().and_then(|(hm, tok)| {
-                                (hm == measure).then_some(tok)
-                            });
+                            let held_v4_tok = held_v4_bright
+                                .take()
+                                .and_then(|(hm, tok)| (hm == measure).then_some(tok));
                             let pend_hidden = pend_staff_hidden.remove(&local).unwrap_or(false);
                             let has_pend_full = pend_pickup
                                 || pend_multirest.is_some()
@@ -2636,8 +2646,9 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                 let target_beats = round3(t_ticks.max(0) as f64 / div);
                 let gstaff = st_opt.map(|s| staff_base + s.max(1) - 1);
                 let idx_opt = if tag == "<harm>" {
-                    find_harm_target_note_idx(&out, meas_start_len, target_beats, gstaff)
-                        .or_else(|| find_target_note_idx(&out, meas_start_len, target_beats, gstaff))
+                    find_harm_target_note_idx(&out, meas_start_len, target_beats, gstaff).or_else(
+                        || find_target_note_idx(&out, meas_start_len, target_beats, gstaff),
+                    )
                 } else {
                     find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
                 };
@@ -2659,8 +2670,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
             for (t_ticks, d) in deferred_dirs.drain(..) {
                 let target_beats = round3(t_ticks.max(0) as f64 / div);
                 let gstaff = d.staff.map(|s| staff_base + s.max(1) - 1);
-                if let Some(idx) =
-                    find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
+                if let Some(idx) = find_target_note_idx(&out, meas_start_len, target_beats, gstaff)
                 {
                     attach_dir_to_event(d, &mut out[idx], &mut active_15_dir);
                 } else {
@@ -2690,21 +2700,39 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
             if active_slash {
                 let n_beats = cur_time.map(|(b, _)| b.max(1) as usize).unwrap_or(4);
                 let meas_slice = &out[meas_start_len..];
-                let only_rests_or_empty = meas_slice.is_empty()
-                    || meas_slice.iter().all(|e| e.pitch.is_none());
+                let only_rests_or_empty =
+                    meas_slice.is_empty() || meas_slice.iter().all(|e| e.pitch.is_none());
                 if only_rests_or_empty {
                     let prev_events: Vec<BekernNote> = out.drain(meas_start_len..).collect();
-                    let target_staff = prev_events
-                        .first()
-                        .map(|e| e.staff)
-                        .unwrap_or(staff_base);
-                    let mut carry_clef = prev_events.iter().find_map(|e| e.clef_change).or_else(|| pend_clef.remove(&1));
-                    let mut carry_key = prev_events.iter().find_map(|e| e.key_change).or_else(|| pend_key.take());
-                    let mut carry_time = prev_events.iter().find_map(|e| e.time_change).or_else(|| pend_time.take());
-                    let mut carry_dyn = prev_events.iter().find_map(|e| e.dynamic.clone()).or_else(|| pend_dyn.take());
-                    let mut carry_bleft = prev_events.iter().find_map(|e| e.barline_left.clone()).or_else(|| pend_bleft.take());
-                    let mut carry_bright = prev_events.iter().rev().find_map(|e| e.barline_right.clone());
-                    let mut carry_volta = prev_events.iter().find_map(|e| e.volta.clone()).or_else(|| pend_volta.take());
+                    let target_staff = prev_events.first().map(|e| e.staff).unwrap_or(staff_base);
+                    let mut carry_clef = prev_events
+                        .iter()
+                        .find_map(|e| e.clef_change)
+                        .or_else(|| pend_clef.remove(&1));
+                    let mut carry_key = prev_events
+                        .iter()
+                        .find_map(|e| e.key_change)
+                        .or_else(|| pend_key.take());
+                    let mut carry_time = prev_events
+                        .iter()
+                        .find_map(|e| e.time_change)
+                        .or_else(|| pend_time.take());
+                    let mut carry_dyn = prev_events
+                        .iter()
+                        .find_map(|e| e.dynamic.clone())
+                        .or_else(|| pend_dyn.take());
+                    let mut carry_bleft = prev_events
+                        .iter()
+                        .find_map(|e| e.barline_left.clone())
+                        .or_else(|| pend_bleft.take());
+                    let mut carry_bright = prev_events
+                        .iter()
+                        .rev()
+                        .find_map(|e| e.barline_right.clone());
+                    let mut carry_volta = prev_events
+                        .iter()
+                        .find_map(|e| e.volta.clone())
+                        .or_else(|| pend_volta.take());
                     let mut carry_text_spans: Vec<(String, String, f64)> = Vec::new();
                     for pe in &prev_events {
                         if let Some(ef) = pe.full.as_deref() {
@@ -2752,7 +2780,8 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             f_ext.slash_use_stems = carry_slash_use_stems;
                         }
                         for (tag, txt, abs_beats) in &carry_text_spans {
-                            let target_b = abs_beats.floor().clamp(0.0, (n_beats - 1) as f64) as usize;
+                            let target_b =
+                                abs_beats.floor().clamp(0.0, (n_beats - 1) as f64) as usize;
                             if target_b == beat_idx {
                                 let sp_i = f_ext.text_spans.len();
                                 f_ext.text_spans.push((tag.clone(), txt.clone()));
@@ -3689,15 +3718,16 @@ fn parse_attributes(s: &str) -> AttrEv {
                     pairs.push((num_sum, den, format!("{b_canon}/{t_trim}")));
                 }
                 if ok && !pairs.is_empty() {
-                    let lcm_den = pairs
-                        .iter()
-                        .fold(1u64, |acc, &(_, d, _)| (acc / gcd_u64(acc, d)).saturating_mul(d));
+                    let lcm_den = pairs.iter().fold(1u64, |acc, &(_, d, _)| {
+                        (acc / gcd_u64(acc, d)).saturating_mul(d)
+                    });
                     let total_num: u64 = pairs
                         .iter()
                         .map(|&(n, d, _)| n.saturating_mul(lcm_den / d))
                         .sum();
                     if total_num > 0 && lcm_den > 0 {
-                        let expr_terms: Vec<String> = pairs.into_iter().map(|(_, _, s)| s).collect();
+                        let expr_terms: Vec<String> =
+                            pairs.into_iter().map(|(_, _, s)| s).collect();
                         time_beats_expr = Some(expr_terms.join("+"));
                         Some(TimeSig {
                             beats: total_num.min(u32::MAX as u64) as u32,
@@ -3727,10 +3757,7 @@ fn parse_attributes(s: &str) -> AttrEv {
                                 .map(|p| p.trim())
                                 .filter(|p| !p.is_empty())
                                 .collect();
-                            let sum: u32 = terms
-                                .iter()
-                                .filter_map(|p| p.parse::<u32>().ok())
-                                .sum();
+                            let sum: u32 = terms.iter().filter_map(|p| p.parse::<u32>().ok()).sum();
                             if let Ok(beat_type) = t.trim().parse::<u32>() {
                                 if sum > 0 && beat_type > 0 {
                                     time_beats_expr = Some(terms.join("+"));
@@ -3893,8 +3920,8 @@ fn parse_attributes(s: &str) -> AttrEv {
                         let alter = tag_text(blk, "tuning-alter")
                             .and_then(|v| v.parse::<i32>().ok())
                             .unwrap_or(0);
-                        let oct = tag_text(blk, "tuning-octave")
-                            .and_then(|v| v.parse::<i32>().ok());
+                        let oct =
+                            tag_text(blk, "tuning-octave").and_then(|v| v.parse::<i32>().ok());
                         if let (Some(st), Some(oc)) = (step, oct) {
                             tunings.push((line_num, st, alter, oc));
                         }
@@ -3902,8 +3929,10 @@ fn parse_attributes(s: &str) -> AttrEv {
                     }
                     if !tunings.is_empty() {
                         tunings.sort_by_key(|t| t.0);
-                        let seq: Vec<(char, i32, i32)> =
-                            tunings.iter().map(|&(_, st, al, oc)| (st, al, oc)).collect();
+                        let seq: Vec<(char, i32, i32)> = tunings
+                            .iter()
+                            .map(|&(_, st, al, oc)| (st, al, oc))
+                            .collect();
                         let guitar_std = [
                             ('E', 0, 2),
                             ('A', 0, 2),
@@ -3935,18 +3964,8 @@ fn parse_attributes(s: &str) -> AttrEv {
                             ('D', 0, 2),
                             ('G', 0, 2),
                         ];
-                        let bass_4 = [
-                            ('E', 0, 1),
-                            ('A', 0, 1),
-                            ('D', 0, 2),
-                            ('G', 0, 2),
-                        ];
-                        let ukulele = [
-                            ('G', 0, 4),
-                            ('C', 0, 4),
-                            ('E', 0, 4),
-                            ('A', 0, 4),
-                        ];
+                        let bass_4 = [('E', 0, 1), ('A', 0, 1), ('D', 0, 2), ('G', 0, 2)];
+                        let ukulele = [('G', 0, 4), ('C', 0, 4), ('E', 0, 4), ('A', 0, 4)];
                         let banjo_5 = [
                             ('G', 0, 4),
                             ('D', 0, 3),
@@ -4193,7 +4212,7 @@ fn strip_german_or_solfege_root<'a>(
             return Some(rem.trim_start());
         }
     }
-    if root_step == "B" && root_alter == "" {
+    if root_step == "B" && root_alter.is_empty() {
         if let Some(after_h) = txt.strip_prefix(['H', 'h']) {
             let is_half = txt.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("half"));
             let lower_ok = !txt.starts_with('h')
@@ -4281,9 +4300,7 @@ fn strip_german_or_solfege_root<'a>(
             {
                 continue;
             }
-            if sp == "Sol"
-                && txt.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("solo"))
-            {
+            if sp == "Sol" && txt.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("solo")) {
                 continue;
             }
             if let Some(after_alt) = strip_harmony_alter(rem, root_alter) {
@@ -4319,7 +4336,12 @@ fn strip_harmony_root<'a>(
         "" => {
             // Do not strip lowercase `b` when it is a flat alteration (e.g. `b5`, `b9`)
             // on a `B` root chord.
-            if first == 'b' && after_step.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+            if first == 'b'
+                && after_step
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_digit())
+            {
                 return txt;
             }
             // Do not strip lowercase root letter when it begins a chord-quality
@@ -4436,8 +4458,8 @@ fn suffix_already_encodes_degree(
                         let next = sb.get(idx + 1).copied();
                         let prev = idx.checked_sub(1).and_then(|p| sb.get(p).copied());
                         let standalone_plus = next.is_none_or(|c| !c.is_ascii_digit());
-                        let aug7_plus = next == Some(b'7')
-                            && !matches!(prev, Some(b'm' | b'n' | b'-'));
+                        let aug7_plus =
+                            next == Some(b'7') && !matches!(prev, Some(b'm' | b'n' | b'-'));
                         if standalone_plus || aug7_plus {
                             return true;
                         }
@@ -4596,9 +4618,13 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
                     "half-diminished" => format!("m7b5{st}"),
                     "major-minor" if !ext_head.is_empty() => format!("m(maj{ext_head}){ext_tail}"),
                     "major-minor" => format!("m(maj7){st}"),
-                    "suspended-second" if !ext_head.is_empty() => format!("{ext_head}sus2{ext_tail}"),
+                    "suspended-second" if !ext_head.is_empty() => {
+                        format!("{ext_head}sus2{ext_tail}")
+                    }
                     "suspended-second" => format!("sus2{st}"),
-                    "suspended-fourth" if !ext_head.is_empty() => format!("{ext_head}sus4{ext_tail}"),
+                    "suspended-fourth" if !ext_head.is_empty() => {
+                        format!("{ext_head}sus4{ext_tail}")
+                    }
                     "suspended-fourth" => format!("sus4{st}"),
                     _ if ext_head.is_empty() => {
                         format!("{}{st}", musicxml_kind_default_suffix(kind))
@@ -4626,9 +4652,9 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
     }
     if matches!(kind_trimmed, Some("diminished" | "diminished-seventh"))
         && suffix_norm.starts_with(['O', 'o'])
-        && suffix_norm
-            .get(1..)
-            .is_some_and(|r| r.is_empty() || r.as_bytes()[0].is_ascii_digit() || r.starts_with(['(', '/']))
+        && suffix_norm.get(1..).is_some_and(|r| {
+            r.is_empty() || r.as_bytes()[0].is_ascii_digit() || r.starts_with(['(', '/'])
+        })
     {
         suffix_norm = format!("dim{}", &suffix_norm[1..]);
     }
@@ -4667,7 +4693,8 @@ pub(crate) fn parse_harmony(s: &str) -> Option<String> {
                 let bass_suffix = format!("/{bstep}{balter}");
                 if let Some(slash_pos) = out.rfind('/') {
                     let printed_bass = out[slash_pos + 1..].trim();
-                    let matches_printed = printed_bass.eq_ignore_ascii_case(&format!("{bstep}{balter}"))
+                    let matches_printed = printed_bass
+                        .eq_ignore_ascii_case(&format!("{bstep}{balter}"))
                         || strip_german_or_solfege_root(printed_bass, &bstep, balter, None)
                             .is_some_and(|rem| rem.is_empty());
                     if matches_printed {
@@ -4832,7 +4859,10 @@ fn parse_note(s: &str) -> NoteEv {
             let t = &s[p..];
             let e = t.find('>').map(|q| q + 1).unwrap_or(t.len());
             let gt = &t[..e];
-            (gt.contains("slash=\"yes\""), gt.contains("steal-time-previous"))
+            (
+                gt.contains("slash=\"yes\""),
+                gt.contains("steal-time-previous"),
+            )
         }
         None => (false, false),
     };
@@ -4968,9 +4998,7 @@ fn parse_note(s: &str) -> NoteEv {
                 "three-quarters-sharp" if microtone.is_none() => {
                     microtone = Some("3q#".to_string())
                 }
-                "three-quarters-flat" if microtone.is_none() => {
-                    microtone = Some("3qb".to_string())
-                }
+                "three-quarters-flat" if microtone.is_none() => microtone = Some("3qb".to_string()),
                 "sharp-up" if microtone.is_none() => microtone = Some("a1-up".to_string()),
                 "sharp-down" if microtone.is_none() => microtone = Some("a1-dn".to_string()),
                 "flat-up" if microtone.is_none() => microtone = Some("a-1-up".to_string()),
@@ -5646,7 +5674,9 @@ fn parse_notations(
             if bb.contains("<release") {
                 push_v4("bend-release");
             }
-            if let Some(alt_f) = tag_text(bb, "bend-alter").and_then(|v| v.trim().parse::<f64>().ok()) {
+            if let Some(alt_f) =
+                tag_text(bb, "bend-alter").and_then(|v| v.trim().parse::<f64>().ok())
+            {
                 if (alt_f - 0.5).abs() < 0.1 {
                     push_v4("bend-qtr");
                 } else if (alt_f - 1.0).abs() < 0.1 {
@@ -5787,9 +5817,7 @@ fn notation_dyn_token_name(tag: &str) -> Option<String> {
     match tag {
         "pppppp" | "ppppp" | "pppp" | "ppp" | "fff" | "ffff" | "fffff" | "ffffff" | "fp"
         | "ffp" | "sf" | "sp" | "spp" | "sff" | "sfp" | "sfpp" | "sfzp" | "sffz" | "fz" | "rf"
-        | "rfz" | "pf" | "n" => {
-            Some(format!("dyn-{tag}"))
-        }
+        | "rfz" | "pf" | "n" => Some(format!("dyn-{tag}")),
         _ => None,
     }
 }
@@ -5852,7 +5880,10 @@ fn parse_direction(s: &str) -> DirEv {
                     if inner.starts_with("</dynamics>") {
                         break;
                     }
-                    if inner.starts_with("</") || inner.starts_with("<!--") || inner.starts_with("<?") {
+                    if inner.starts_with("</")
+                        || inner.starts_with("<!--")
+                        || inner.starts_with("<?")
+                    {
                         match inner.find('>') {
                             Some(q) => {
                                 inner = &inner[q + 1..];
@@ -6092,10 +6123,10 @@ fn parse_direction(s: &str) -> DirEv {
             let smufl = attr_value(&sg[..oe], "smufl")
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if smufl.contains("double") || smufl == "segnoserpent2" || smufl == "segnoserpent1" {
-                if !v4_directions.iter().any(|n| n == "segno-double") {
-                    v4_directions.push("segno-double".to_string());
-                }
+            if (smufl.contains("double") || smufl == "segnoserpent2" || smufl == "segnoserpent1")
+                && !v4_directions.iter().any(|n| n == "segno-double")
+            {
+                v4_directions.push("segno-double".to_string());
             }
             if !navigation.iter().any(|n| n == "Segno") {
                 navigation.push("Segno".to_string());
@@ -6109,10 +6140,10 @@ fn parse_direction(s: &str) -> DirEv {
             let smufl = attr_value(&cd[..oe], "smufl")
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if smufl.contains("double") || smufl.contains("square") {
-                if !v4_directions.iter().any(|n| n == "coda-double") {
-                    v4_directions.push("coda-double".to_string());
-                }
+            if (smufl.contains("double") || smufl.contains("square"))
+                && !v4_directions.iter().any(|n| n == "coda-double")
+            {
+                v4_directions.push("coda-double".to_string());
             }
             if !navigation.iter().any(|n| n == "Coda") {
                 navigation.push("Coda".to_string());
@@ -6120,7 +6151,8 @@ fn parse_direction(s: &str) -> DirEv {
         }
     }
     let has_tocoda = s.contains("tocoda=\"yes\"") || s.contains("tocoda=\"coda\"");
-    let has_double_tocoda = s.contains("tocoda=\"double-coda\"") || s.contains("tocoda=\"coda-coda\"");
+    let has_double_tocoda =
+        s.contains("tocoda=\"double-coda\"") || s.contains("tocoda=\"coda-coda\"");
     if s.contains("dacapo=\"yes\"") && s.contains("fine=\"yes\"") {
         v4_directions.push("nav-dc-al-fine".to_string());
     } else if s.contains("dacapo=\"yes\"") && (has_tocoda || has_double_tocoda) {
@@ -6142,7 +6174,10 @@ fn parse_direction(s: &str) -> DirEv {
     if s.contains("dalsegno=\"yes\"") {
         navigation.push("D.S.".to_string());
     }
-    if s.contains("fine=\"yes\"") && !s.contains("dacapo=\"yes\"") && !s.contains("dalsegno=\"yes\"") {
+    if s.contains("fine=\"yes\"")
+        && !s.contains("dacapo=\"yes\"")
+        && !s.contains("dalsegno=\"yes\"")
+    {
         navigation.push("Fine".to_string());
     }
     let mut inst_change = None;
@@ -6429,30 +6464,107 @@ fn parse_direction(s: &str) -> DirEv {
             }
             text_spans.push(("<dir>".to_string(), wt.to_string()));
         } else if !wt.is_empty() {
-            let is_above = s.find('>').is_some_and(|q| {
-                attr_value(&s[..=q], "placement").as_deref() == Some("above")
-            });
+            let is_above = s
+                .find('>')
+                .is_some_and(|q| attr_value(&s[..=q], "placement").as_deref() == Some("above"));
             let first_w = wl.split_whitespace().next().unwrap_or("");
             let wl_nodot = wl.trim_end_matches('.');
             let is_non_tempo_dir = matches!(
                 first_w,
-                "cresc." | "cresc" | "dim." | "dim" | "dolce" | "poco" | "espr." | "espressivo"
-                    | "legato" | "marcato" | "marc." | "sotto" | "sempre" | "molto"
-                    | "8va" | "8vb" | "15ma" | "15mb" | "loco"
-                    | "pizz." | "pizz" | "pizzicato" | "arco"
-                    | "solo" | "tutti" | "div." | "div" | "divisi" | "unis." | "unis" | "unisono"
-                    | "sim." | "simile" | "stacc." | "staccato" | "ten." | "tenuto"
-                    | "con" | "senza" | "col" | "sul" | "a" | "a2" | "a3" | "a4"
-                    | "muted" | "open" | "sord." | "sordino" | "harm." | "gliss." | "trem."
-                    | "tacet" | "bis" | "ossia" | "cue" | "v.s." | "opt." | "ped." | "ped"
-                    | "mute" | "plunger" | "bucket" | "vibrato" | "morendo" | "perdendosi"
-                    | "smorzando" | "2x" | "3x" | "4x" | "x2" | "x3" | "x4"
+                "cresc."
+                    | "cresc"
+                    | "dim."
+                    | "dim"
+                    | "dolce"
+                    | "poco"
+                    | "espr."
+                    | "espressivo"
+                    | "legato"
+                    | "marcato"
+                    | "marc."
+                    | "sotto"
+                    | "sempre"
+                    | "molto"
+                    | "8va"
+                    | "8vb"
+                    | "15ma"
+                    | "15mb"
+                    | "loco"
+                    | "pizz."
+                    | "pizz"
+                    | "pizzicato"
+                    | "arco"
+                    | "solo"
+                    | "tutti"
+                    | "div."
+                    | "div"
+                    | "divisi"
+                    | "unis."
+                    | "unis"
+                    | "unisono"
+                    | "sim."
+                    | "simile"
+                    | "stacc."
+                    | "staccato"
+                    | "ten."
+                    | "tenuto"
+                    | "con"
+                    | "senza"
+                    | "col"
+                    | "sul"
+                    | "a"
+                    | "a2"
+                    | "a3"
+                    | "a4"
+                    | "muted"
+                    | "open"
+                    | "sord."
+                    | "sordino"
+                    | "harm."
+                    | "gliss."
+                    | "trem."
+                    | "tacet"
+                    | "bis"
+                    | "ossia"
+                    | "cue"
+                    | "v.s."
+                    | "opt."
+                    | "ped."
+                    | "ped"
+                    | "mute"
+                    | "plunger"
+                    | "bucket"
+                    | "vibrato"
+                    | "morendo"
+                    | "perdendosi"
+                    | "smorzando"
+                    | "2x"
+                    | "3x"
+                    | "4x"
+                    | "x2"
+                    | "x3"
+                    | "x4"
             ) || matches!(
                 wl_nodot,
-                "a 2" | "a 3" | "a 4" | "con sord" | "senza sord" | "con sordino"
-                    | "senza sordino" | "col legno" | "sul pont" | "sul ponticello"
-                    | "sul tasto" | "bell up" | "straight mute" | "cup mute"
-                    | "harmon mute" | "non vib" | "senza vib" | "1st time" | "2nd time"
+                "a 2"
+                    | "a 3"
+                    | "a 4"
+                    | "con sord"
+                    | "senza sord"
+                    | "con sordino"
+                    | "senza sordino"
+                    | "col legno"
+                    | "sul pont"
+                    | "sul ponticello"
+                    | "sul tasto"
+                    | "bell up"
+                    | "straight mute"
+                    | "cup mute"
+                    | "harmon mute"
+                    | "non vib"
+                    | "senza vib"
+                    | "1st time"
+                    | "2nd time"
             );
             let has_tempo_word = wl.split_whitespace().any(|w| {
                 let cw = w.trim_matches(|c: char| {
@@ -7665,9 +7777,11 @@ mod tests {
 </score-partwise>"#;
         let drum_events = bekern_events(drum_xml).unwrap();
         assert!(
-            drum_events
-                .iter()
-                .all(|e| e.full.as_deref().and_then(|f| f.inst_change.as_deref()).is_none()),
+            drum_events.iter().all(|e| e
+                .full
+                .as_deref()
+                .and_then(|f| f.inst_change.as_deref())
+                .is_none()),
             "unpitched percussion drumkit instrument IDs must not emit inst_change"
         );
         #[cfg(feature = "bekern")]
@@ -7716,7 +7830,11 @@ mod tests {
         assert_eq!(
             pitched_events
                 .iter()
-                .filter(|e| e.full.as_deref().and_then(|f| f.inst_change.as_deref()).is_some())
+                .filter(|e| e
+                    .full
+                    .as_deref()
+                    .and_then(|f| f.inst_change.as_deref())
+                    .is_some())
                 .count(),
             1,
             "pitched instrument change must still set inst_change"
@@ -7791,10 +7909,7 @@ mod tests {
           <kind text="m7">minor-seventh</kind>
           <degree><degree-value>5</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree>
         </harmony>"#;
-        assert_eq!(
-            super::parse_harmony(fsharp_m7b5).as_deref(),
-            Some("F#m7b5")
-        );
+        assert_eq!(super::parse_harmony(fsharp_m7b5).as_deref(), Some("F#m7b5"));
 
         let double_flat_bass = r#"<harmony>
           <root><root-step>B</root-step><root-alter>-2</root-alter></root>
@@ -7892,10 +8007,7 @@ mod tests {
             super::attr_value(r#"<kind context="wrong" text="m7">"#, "text").as_deref(),
             Some("m7")
         );
-        assert_eq!(
-            super::attr_value(r#"<kind context="wrong">"#, "text"),
-            None
-        );
+        assert_eq!(super::attr_value(r#"<kind context="wrong">"#, "text"), None);
         assert_eq!(
             super::attr_value(r#"<measure page-number="2" number="7">"#, "number").as_deref(),
             Some("7")
@@ -7912,10 +8024,18 @@ mod tests {
             super::attr_value(r#"<words print-object = "no">x</words>"#, "print-object").as_deref(),
             Some("no")
         );
-        assert!(super::is_hidden_element(r#"<words print-object='no'>x</words>"#));
-        assert!(super::is_hidden_element(r#"<words print-object = "no">x</words>"#));
-        assert!(super::is_hidden_element(r#"<words print-object = 'no'>x</words>"#));
-        assert!(!super::is_hidden_element(r#"<words no-print-object="no">x</words>"#));
+        assert!(super::is_hidden_element(
+            r#"<words print-object='no'>x</words>"#
+        ));
+        assert!(super::is_hidden_element(
+            r#"<words print-object = "no">x</words>"#
+        ));
+        assert!(super::is_hidden_element(
+            r#"<words print-object = 'no'>x</words>"#
+        ));
+        assert!(!super::is_hidden_element(
+            r#"<words no-print-object="no">x</words>"#
+        ));
     }
 
     #[test]
@@ -7969,19 +8089,24 @@ mod tests {
         );
 
         // Full MusicXML 3.1 <kind-value> table + unknown/other fallback.
-        let dom11 = r#"<harmony><root><root-step>G</root-step></root><kind>dominant-11th</kind></harmony>"#;
+        let dom11 =
+            r#"<harmony><root><root-step>G</root-step></root><kind>dominant-11th</kind></harmony>"#;
         assert_eq!(super::parse_harmony(dom11).as_deref(), Some("G11"));
 
-        let maj_min = r#"<harmony><root><root-step>C</root-step></root><kind>major-minor</kind></harmony>"#;
+        let maj_min =
+            r#"<harmony><root><root-step>C</root-step></root><kind>major-minor</kind></harmony>"#;
         assert_eq!(super::parse_harmony(maj_min).as_deref(), Some("Cm(maj7)"));
 
-        let other_kind = r#"<harmony><root><root-step>D</root-step></root><kind>other</kind></harmony>"#;
+        let other_kind =
+            r#"<harmony><root><root-step>D</root-step></root><kind>other</kind></harmony>"#;
         assert_eq!(super::parse_harmony(other_kind).as_deref(), Some("D"));
 
-        let ped_kind = r#"<harmony><root><root-step>A</root-step></root><kind>pedal</kind></harmony>"#;
+        let ped_kind =
+            r#"<harmony><root><root-step>A</root-step></root><kind>pedal</kind></harmony>"#;
         assert_eq!(super::parse_harmony(ped_kind).as_deref(), Some("Aped"));
 
-        let unknown_kind = r#"<harmony><root><root-step>E</root-step></root><kind>Neapolitan</kind></harmony>"#;
+        let unknown_kind =
+            r#"<harmony><root><root-step>E</root-step></root><kind>Neapolitan</kind></harmony>"#;
         assert_eq!(super::parse_harmony(unknown_kind).as_deref(), Some("E"));
     }
 
@@ -8083,7 +8208,8 @@ mod tests {
         assert_eq!(parts.len(), 1);
         assert!(parts[0].starts_with("<part id='P1'>"));
         assert_eq!(super::tag_text(xml, "part").as_deref(), Some("body"));
-        let harm_xml = "<harmony><bass-step>G</bass-step><bass><bass-step>D</bass-step></bass></harmony>";
+        let harm_xml =
+            "<harmony><bass-step>G</bass-step><bass><bass-step>D</bass-step></bass></harmony>";
         assert_eq!(
             super::block_inclusive(harm_xml, "bass"),
             Some("<bass><bass-step>D</bass-step></bass>")
@@ -8101,9 +8227,16 @@ mod tests {
         // 7. <metronome> <beat-unit-dot/> counting + <pedal type="sost"/>.
         let met_dir = r#"<direction><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>60</per-minute></metronome></direction-type></direction>"#;
         let mdev = super::parse_direction(met_dir);
-        assert_eq!(mdev.text_spans, vec![("<tempo>".to_string(), "quarter.=60".to_string())]);
-        let sost_dir = r#"<direction><direction-type><pedal type="sost"/></direction-type></direction>"#;
-        assert_eq!(super::parse_direction(sost_dir).pedal.as_deref(), Some("pedal-sost-open"));
+        assert_eq!(
+            mdev.text_spans,
+            vec![("<tempo>".to_string(), "quarter.=60".to_string())]
+        );
+        let sost_dir =
+            r#"<direction><direction-type><pedal type="sost"/></direction-type></direction>"#;
+        assert_eq!(
+            super::parse_direction(sost_dir).pedal.as_deref(),
+            Some("pedal-sost-open")
+        );
 
         // 8. <dynamics><other-dynamics> recognized vs unrecognized -> <dir>.
         let od_sfz = r#"<direction><direction-type><dynamics><other-dynamics>sfz</other-dynamics></dynamics></direction-type></direction>"#;
@@ -8111,7 +8244,10 @@ mod tests {
         assert_eq!(od_sfz_ev.v2_dynamic.as_deref(), Some("dyn-sfz"));
         let od_custom = r#"<direction><direction-type><dynamics><other-dynamics>poco f</other-dynamics></dynamics></direction-type></direction>"#;
         let od_custom_ev = super::parse_direction(od_custom);
-        assert_eq!(od_custom_ev.text_spans, vec![("<dir>".to_string(), "poco f".to_string())]);
+        assert_eq!(
+            od_custom_ev.text_spans,
+            vec![("<dir>".to_string(), "poco f".to_string())]
+        );
 
         // 9. Single-quoted <tie> and <slur>.
         let sq_note = r#"<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><tie type='start'/><voice>1</voice><notations><slur type='start' number='2'/></notations></note>"#;
@@ -8170,12 +8306,12 @@ mod tests {
   </part>
 </score-partwise>"#;
 
-        let events = bekern_events(xml).expect("import MusicXML with damper pedals");
-        let headers = staff_headers(xml).expect("extract staff headers");
+        let _events = bekern_events(xml).expect("import MusicXML with damper pedals");
+        let _headers = staff_headers(xml).expect("extract staff headers");
         #[cfg(feature = "bekern")]
         {
             let (toks, _stats) =
-                crate::bekern::to_bekern_full(&events, &headers).expect("emit bekern-full");
+                crate::bekern::to_bekern_full(&_events, &_headers).expect("emit bekern-full");
             assert!(
                 toks.iter().any(|t| t == "pedal-start"),
                 "expected pedal-start in bekern-full: {toks:?}"
@@ -8241,13 +8377,19 @@ mod tests {
   </part>
 </score-partwise>"#;
 
-        let ev_c = bekern_events(xml_clefs).expect("import extended clefs");
-        let hd_c = staff_headers(xml_clefs).expect("headers extended clefs");
+        let _ev_c = bekern_events(xml_clefs).expect("import extended clefs");
+        let _hd_c = staff_headers(xml_clefs).expect("headers extended clefs");
         #[cfg(feature = "bekern")]
         {
-            let (toks, _) = crate::bekern::to_bekern_full(&ev_c, &hd_c).expect("bekern clefs");
-            assert!(toks.iter().any(|t| t == "clef-G-2-15ma"), "missing clef-G-2-15ma: {toks:?}");
-            assert!(toks.iter().any(|t| t == "clef-F-4-8va"), "missing clef-F-4-8va: {toks:?}");
+            let (toks, _) = crate::bekern::to_bekern_full(&_ev_c, &_hd_c).expect("bekern clefs");
+            assert!(
+                toks.iter().any(|t| t == "clef-G-2-15ma"),
+                "missing clef-G-2-15ma: {toks:?}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "clef-F-4-8va"),
+                "missing clef-F-4-8va: {toks:?}"
+            );
             let dec = crate::decode::decode_bekern(&toks.join(" ")).expect("decode clefs");
             assert_eq!(dec.parts[0].clef_sign, Some('G'));
             assert_eq!(dec.parts[0].clef_line, Some(2));
@@ -8257,8 +8399,14 @@ mod tests {
             assert_eq!(dec.parts[1].clef_octave_change, Some(1));
             let (sc, mut losses) = crate::parse_score(&dec).expect("parse clefs");
             let out_xml = crate::to_musicxml(&sc, &mut losses);
-            assert!(out_xml.contains("<clef-octave-change>2</clef-octave-change>"), "missing +2 in XML:\n{out_xml}");
-            assert!(out_xml.contains("<clef-octave-change>1</clef-octave-change>"), "missing +1 in XML:\n{out_xml}");
+            assert!(
+                out_xml.contains("<clef-octave-change>2</clef-octave-change>"),
+                "missing +2 in XML:\n{out_xml}"
+            );
+            assert!(
+                out_xml.contains("<clef-octave-change>1</clef-octave-change>"),
+                "missing +1 in XML:\n{out_xml}"
+            );
         }
 
         // 2. <staff-hidden> (<staff-details print-object="no"/>) + <slash-start> / <slash-stop>
@@ -8288,20 +8436,39 @@ mod tests {
   </part>
 </score-partwise>"#;
 
-        let ev_cs = bekern_events(xml_cut_slash).expect("import cutaway+slash");
-        let hd_cs = staff_headers(xml_cut_slash).expect("headers cutaway+slash");
+        let _ev_cs = bekern_events(xml_cut_slash).expect("import cutaway+slash");
+        let _hd_cs = staff_headers(xml_cut_slash).expect("headers cutaway+slash");
         #[cfg(feature = "bekern")]
         {
-            let (toks, _) = crate::bekern::to_bekern_full(&ev_cs, &hd_cs).expect("bekern cutaway+slash");
-            assert!(toks.iter().any(|t| t == "<slash-start>"), "missing <slash-start>: {toks:?}");
-            assert!(toks.iter().any(|t| t == "<slash-stop>"), "missing <slash-stop>: {toks:?}");
-            assert!(toks.iter().any(|t| t == "<staff-hidden>"), "missing <staff-hidden>: {toks:?}");
+            let (toks, _) =
+                crate::bekern::to_bekern_full(&_ev_cs, &_hd_cs).expect("bekern cutaway+slash");
+            assert!(
+                toks.iter().any(|t| t == "<slash-start>"),
+                "missing <slash-start>: {toks:?}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "<slash-stop>"),
+                "missing <slash-stop>: {toks:?}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "<staff-hidden>"),
+                "missing <staff-hidden>: {toks:?}"
+            );
             let dec = crate::decode::decode_bekern(&toks.join(" ")).expect("decode cutaway+slash");
             let (sc, mut losses) = crate::parse_score(&dec).expect("parse cutaway+slash");
             let out_xml = crate::to_musicxml(&sc, &mut losses);
-            assert!(out_xml.contains(r#"<measure-style><slash type="start"/></measure-style>"#), "missing slash start XML:\n{out_xml}");
-            assert!(out_xml.contains(r#"<measure-style><slash type="stop"/></measure-style>"#), "missing slash stop XML:\n{out_xml}");
-            assert!(out_xml.contains(r#"<staff-details print-object="no"/>"#), "missing staff-hidden XML:\n{out_xml}");
+            assert!(
+                out_xml.contains(r#"<measure-style><slash type="start"/></measure-style>"#),
+                "missing slash start XML:\n{out_xml}"
+            );
+            assert!(
+                out_xml.contains(r#"<measure-style><slash type="stop"/></measure-style>"#),
+                "missing slash stop XML:\n{out_xml}"
+            );
+            assert!(
+                out_xml.contains(r#"<staff-details print-object="no"/>"#),
+                "missing staff-hidden XML:\n{out_xml}"
+            );
         }
 
         // 3. tuning-guitar-std and tuning-lute-ren
@@ -8353,20 +8520,32 @@ mod tests {
   </part>
 </score-partwise>"#;
 
-        let ev_t = bekern_events(xml_tunings).expect("import tunings");
-        let hd_t = staff_headers(xml_tunings).expect("headers tunings");
+        let _ev_t = bekern_events(xml_tunings).expect("import tunings");
+        let _hd_t = staff_headers(xml_tunings).expect("headers tunings");
         #[cfg(feature = "bekern")]
         {
-            let (toks, _) = crate::bekern::to_bekern_full(&ev_t, &hd_t).expect("bekern tunings");
-            assert!(toks.iter().any(|t| t == "tuning-guitar-std"), "missing tuning-guitar-std: {toks:?}");
-            assert!(toks.iter().any(|t| t == "tuning-lute-ren"), "missing tuning-lute-ren: {toks:?}");
+            let (toks, _) = crate::bekern::to_bekern_full(&_ev_t, &_hd_t).expect("bekern tunings");
+            assert!(
+                toks.iter().any(|t| t == "tuning-guitar-std"),
+                "missing tuning-guitar-std: {toks:?}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "tuning-lute-ren"),
+                "missing tuning-lute-ren: {toks:?}"
+            );
             let dec = crate::decode::decode_bekern(&toks.join(" ")).expect("decode tunings");
             assert_eq!(
-                dec.parts[0].full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+                dec.parts[0]
+                    .full
+                    .as_deref()
+                    .and_then(|f| f.staff_tuning.as_deref()),
                 Some("tuning-guitar-std")
             );
             assert_eq!(
-                dec.parts[1].full.as_deref().and_then(|f| f.staff_tuning.as_deref()),
+                dec.parts[1]
+                    .full
+                    .as_deref()
+                    .and_then(|f| f.staff_tuning.as_deref()),
                 Some("tuning-lute-ren")
             );
             // Verify Renaissance lute open string 1 reconciles to G4 (MIDI 67), not E4 (MIDI 64)!
@@ -8411,7 +8590,11 @@ mod tests {
 </score-partwise>"#;
         let evs = bekern_events(xml).expect("import self-closing tags");
         let pitched: Vec<_> = evs.iter().filter_map(|e| e.pitch).collect();
-        assert_eq!(pitched.len(), 2, "self-closing tags swallowed notes: {evs:?}");
+        assert_eq!(
+            pitched.len(),
+            2,
+            "self-closing tags swallowed notes: {evs:?}"
+        );
         assert_eq!(pitched[0].0, 'C');
         assert_eq!(pitched[1].0, 'D');
     }
@@ -8446,32 +8629,80 @@ mod tests {
     </measure>
   </part>
 </score-partwise>"#;
-        let evs = bekern_events(xml).expect("import phase8");
-        let hds = staff_headers(xml).expect("headers phase8");
+        let _evs = bekern_events(xml).expect("import phase8");
+        let _hds = staff_headers(xml).expect("headers phase8");
         #[cfg(feature = "bekern")]
         {
-            let (toks, _) = crate::bekern::to_bekern_v4(&evs, &hds).expect("v4 emit");
+            let (toks, _) = crate::bekern::to_bekern_v4(&_evs, &_hds).expect("v4 emit");
             let joined = toks.join(" ");
-            assert!(toks.iter().any(|t| t == "time-denom-dotted-note"), "missing time-denom-dotted-note: {joined}");
-            assert!(toks.iter().any(|t| t == "segno-double"), "missing segno-double: {joined}");
-            assert!(toks.iter().any(|t| t == "coda-double"), "missing coda-double: {joined}");
-            assert!(!toks.iter().any(|t| t == "Segno"), "phantom Segno alongside segno-double: {joined}");
-            assert!(!toks.iter().any(|t| t == "Coda"), "phantom Coda alongside coda-double: {joined}");
-            assert!(toks.iter().any(|t| t == "dyn-ppppp"), "missing dyn-ppppp: {joined}");
-            assert!(toks.iter().any(|t| t == "dyn-ffp"), "missing dyn-ffp: {joined}");
-            assert!(toks.iter().any(|t| t == "dyn-sfzp"), "missing dyn-sfzp: {joined}");
-            assert!(toks.iter().any(|t| t == "stem-double"), "missing stem-double: {joined}");
-            assert!(toks.iter().any(|t| t == "pstr-7"), "missing pstr-7: {joined}");
-            assert!(toks.iter().any(|t| t == "pstr-8"), "missing pstr-8: {joined}");
-            assert!(toks.iter().any(|t| t == "nav-dss-al-fine"), "missing nav-dss-al-fine: {joined}");
-            assert!(!toks.iter().any(|t| t == "Fine"), "phantom Fine emitted with nav-dss-al-fine: {joined}");
-            assert!(!toks.iter().any(|t| t == "D.S."), "phantom D.S. emitted with nav-dss-al-fine: {joined}");
-            assert!(joined.contains("rep-count 3"), "missing rep-count 3 in m3: {joined}");
+            assert!(
+                toks.iter().any(|t| t == "time-denom-dotted-note"),
+                "missing time-denom-dotted-note: {joined}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "segno-double"),
+                "missing segno-double: {joined}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "coda-double"),
+                "missing coda-double: {joined}"
+            );
+            assert!(
+                !toks.iter().any(|t| t == "Segno"),
+                "phantom Segno alongside segno-double: {joined}"
+            );
+            assert!(
+                !toks.iter().any(|t| t == "Coda"),
+                "phantom Coda alongside coda-double: {joined}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "dyn-ppppp"),
+                "missing dyn-ppppp: {joined}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "dyn-ffp"),
+                "missing dyn-ffp: {joined}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "dyn-sfzp"),
+                "missing dyn-sfzp: {joined}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "stem-double"),
+                "missing stem-double: {joined}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "pstr-7"),
+                "missing pstr-7: {joined}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "pstr-8"),
+                "missing pstr-8: {joined}"
+            );
+            assert!(
+                toks.iter().any(|t| t == "nav-dss-al-fine"),
+                "missing nav-dss-al-fine: {joined}"
+            );
+            assert!(
+                !toks.iter().any(|t| t == "Fine"),
+                "phantom Fine emitted with nav-dss-al-fine: {joined}"
+            );
+            assert!(
+                !toks.iter().any(|t| t == "D.S."),
+                "phantom D.S. emitted with nav-dss-al-fine: {joined}"
+            );
+            assert!(
+                joined.contains("rep-count 3"),
+                "missing rep-count 3 in m3: {joined}"
+            );
 
             let dec = crate::decode::decode_bekern(&joined).expect("decode phase8");
             let (sc, mut losses) = crate::parse_score(&dec).expect("parse phase8");
             let out_xml = crate::to_musicxml(&sc, &mut losses);
-            assert!(out_xml.contains("times=\"3\""), "missing times=3 in MusicXML:\n{out_xml}");
+            assert!(
+                out_xml.contains("times=\"3\""),
+                "missing times=3 in MusicXML:\n{out_xml}"
+            );
         }
     }
 
@@ -8535,33 +8766,63 @@ mod tests {
         let events = bekern_events(xml).expect("import post-backup directions/harmony/fb");
         assert_eq!(events.len(), 4);
         // Staff 1: onset 0 has C, onset 2 has G7
-        let s1_0 = events.iter().find(|e| e.staff == 0 && (e.onset - 0.0).abs() < 1e-6).unwrap();
-        let s1_2 = events.iter().find(|e| e.staff == 0 && (e.onset - 2.0).abs() < 1e-6).unwrap();
+        let s1_0 = events
+            .iter()
+            .find(|e| e.staff == 0 && (e.onset - 0.0).abs() < 1e-6)
+            .unwrap();
+        let s1_2 = events
+            .iter()
+            .find(|e| e.staff == 0 && (e.onset - 2.0).abs() < 1e-6)
+            .unwrap();
         assert_eq!(
-            s1_0.full.as_ref().map(|f| f.text_spans.clone()).unwrap_or_default(),
+            s1_0.full
+                .as_ref()
+                .map(|f| f.text_spans.clone())
+                .unwrap_or_default(),
             vec![("<harm>".to_string(), "C".to_string())]
         );
         assert_eq!(
-            s1_2.full.as_ref().map(|f| f.text_spans.clone()).unwrap_or_default(),
+            s1_2.full
+                .as_ref()
+                .map(|f| f.text_spans.clone())
+                .unwrap_or_default(),
             vec![("<harm>".to_string(), "G7".to_string())]
         );
         // Staff 2: onset 0 has pedal-start + 6n, onset 2 has pedal-stop + 5
-        let s2_0 = events.iter().find(|e| e.staff == 1 && (e.onset - 0.0).abs() < 1e-6).unwrap();
-        let s2_2 = events.iter().find(|e| e.staff == 1 && (e.onset - 2.0).abs() < 1e-6).unwrap();
+        let s2_0 = events
+            .iter()
+            .find(|e| e.staff == 1 && (e.onset - 0.0).abs() < 1e-6)
+            .unwrap();
+        let s2_2 = events
+            .iter()
+            .find(|e| e.staff == 1 && (e.onset - 2.0).abs() < 1e-6)
+            .unwrap();
         assert_eq!(
-            s2_0.full.as_ref().map(|f| f.pedals.clone()).unwrap_or_default(),
+            s2_0.full
+                .as_ref()
+                .map(|f| f.pedals.clone())
+                .unwrap_or_default(),
             vec!["pedal-start".to_string()]
         );
         assert_eq!(
-            s2_2.full.as_ref().map(|f| f.pedals.clone()).unwrap_or_default(),
+            s2_2.full
+                .as_ref()
+                .map(|f| f.pedals.clone())
+                .unwrap_or_default(),
             vec!["pedal-stop".to_string()]
         );
         assert_eq!(
-            s2_0.full.as_ref().map(|f| f.text_spans.clone()).unwrap_or_default(),
+            s2_0.full
+                .as_ref()
+                .map(|f| f.text_spans.clone())
+                .unwrap_or_default(),
             vec![("<fb>".to_string(), "6n".to_string())]
         );
         assert_eq!(
-            s2_2.full.as_ref().map(|f| f.text_spans.clone()).unwrap_or_default(),
+            s2_2.full
+                .as_ref()
+                .map(|f| f.text_spans.clone())
+                .unwrap_or_default(),
             vec![("<fb>".to_string(), "5".to_string())]
         );
 
@@ -8600,12 +8861,20 @@ mod tests {
         let ev_single = bekern_events(xml_single).expect("import single-staff post-backup pedal");
         let starts: Vec<f64> = ev_single
             .iter()
-            .filter(|e| e.full.as_deref().is_some_and(|f| f.pedals.iter().any(|p| p == "pedal-start")))
+            .filter(|e| {
+                e.full
+                    .as_deref()
+                    .is_some_and(|f| f.pedals.iter().any(|p| p == "pedal-start"))
+            })
             .map(|e| e.onset)
             .collect();
         let stops: Vec<f64> = ev_single
             .iter()
-            .filter(|e| e.full.as_deref().is_some_and(|f| f.pedals.iter().any(|p| p == "pedal-stop")))
+            .filter(|e| {
+                e.full
+                    .as_deref()
+                    .is_some_and(|f| f.pedals.iter().any(|p| p == "pedal-stop"))
+            })
             .map(|e| e.onset)
             .collect();
         assert_eq!(starts, vec![0.0]);
@@ -8614,7 +8883,19 @@ mod tests {
 
     #[test]
     fn r3_tempo_vs_dir_classification_no_false_positives() {
-        for dir_txt in ["8va", "pizz.", "arco", "a 2", "Solo", "con sord.", "Molto espressivo", "Tacet", "Bis", "2x", "Ped."] {
+        for dir_txt in [
+            "8va",
+            "pizz.",
+            "arco",
+            "a 2",
+            "Solo",
+            "con sord.",
+            "Molto espressivo",
+            "Tacet",
+            "Bis",
+            "2x",
+            "Ped.",
+        ] {
             let xml = format!(
                 r#"<direction placement="above"><direction-type><words>{dir_txt}</words></direction-type></direction>"#
             );
@@ -8625,7 +8906,14 @@ mod tests {
                 "expected <dir> for {dir_txt:?}"
             );
         }
-        for tempo_txt in ["Molto allegro", "Sehr langsam", "Allegro ma non troppo", "Con brio", "Bright jazz", "Poco sostenuto"] {
+        for tempo_txt in [
+            "Molto allegro",
+            "Sehr langsam",
+            "Allegro ma non troppo",
+            "Con brio",
+            "Bright jazz",
+            "Poco sostenuto",
+        ] {
             let xml = format!(
                 r#"<direction placement="above"><direction-type><words>{tempo_txt}</words></direction-type></direction>"#
             );
@@ -8652,66 +8940,201 @@ mod tests {
 
         // 2. German & Solfège printed root stripping (zero double-roots like BHm7, BbB, F#Fism7, GSolM)
         let german_solfege = [
-            (r#"<harmony><root><root-step>B</root-step></root><kind text="Hm7">minor-seventh</kind></harmony>"#, "Bm7"),
-            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="B">major</kind></harmony>"#, "Bb"),
-            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bm7">minor-seventh</kind></harmony>"#, "Bbm7"),
-            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bbm7">minor-seventh</kind></harmony>"#, "Bbm7"),
-            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fism7">minor-seventh</kind></harmony>"#, "F#m7"),
-            (r#"<harmony><root><root-step>C</root-step><root-alter>1</root-alter></root><kind text="Cis7">dominant</kind></harmony>"#, "C#7"),
-            (r#"<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Es7">dominant</kind></harmony>"#, "Eb7"),
-            (r#"<harmony><root><root-step>A</root-step><root-alter>-1</root-alter></root><kind text="Asmaj7">major-seventh</kind></harmony>"#, "Abmaj7"),
-            (r#"<harmony><root><root-step>D</root-step><root-alter>-1</root-alter></root><kind text="Des">major</kind></harmony>"#, "Db"),
-            (r#"<harmony><root><root-step>G</root-step><root-alter>-1</root-alter></root><kind text="Ges7">dominant</kind></harmony>"#, "Gb7"),
-            (r#"<harmony><root><root-step>G</root-step></root><kind text="SolM">major</kind></harmony>"#, "GM"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="Do7">dominant</kind></harmony>"#, "C7"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="Utm7">minor-seventh</kind></harmony>"#, "Cm7"),
-            (r#"<harmony><root><root-step>D</root-step></root><kind text="Rém7">minor-seventh</kind></harmony>"#, "Dm7"),
-            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fa#m7">minor-seventh</kind></harmony>"#, "F#m7"),
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="Lam7">minor-seventh</kind></harmony>"#, "Am7"),
-            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Sib7">dominant</kind></harmony>"#, "Bb7"),
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="Mi">major</kind></harmony>"#, "E"),
+            (
+                r#"<harmony><root><root-step>B</root-step></root><kind text="Hm7">minor-seventh</kind></harmony>"#,
+                "Bm7",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="B">major</kind></harmony>"#,
+                "Bb",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bm7">minor-seventh</kind></harmony>"#,
+                "Bbm7",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bbm7">minor-seventh</kind></harmony>"#,
+                "Bbm7",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fism7">minor-seventh</kind></harmony>"#,
+                "F#m7",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step><root-alter>1</root-alter></root><kind text="Cis7">dominant</kind></harmony>"#,
+                "C#7",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Es7">dominant</kind></harmony>"#,
+                "Eb7",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step><root-alter>-1</root-alter></root><kind text="Asmaj7">major-seventh</kind></harmony>"#,
+                "Abmaj7",
+            ),
+            (
+                r#"<harmony><root><root-step>D</root-step><root-alter>-1</root-alter></root><kind text="Des">major</kind></harmony>"#,
+                "Db",
+            ),
+            (
+                r#"<harmony><root><root-step>G</root-step><root-alter>-1</root-alter></root><kind text="Ges7">dominant</kind></harmony>"#,
+                "Gb7",
+            ),
+            (
+                r#"<harmony><root><root-step>G</root-step></root><kind text="SolM">major</kind></harmony>"#,
+                "GM",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="Do7">dominant</kind></harmony>"#,
+                "C7",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="Utm7">minor-seventh</kind></harmony>"#,
+                "Cm7",
+            ),
+            (
+                r#"<harmony><root><root-step>D</root-step></root><kind text="Rém7">minor-seventh</kind></harmony>"#,
+                "Dm7",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fa#m7">minor-seventh</kind></harmony>"#,
+                "F#m7",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="Lam7">minor-seventh</kind></harmony>"#,
+                "Am7",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Sib7">dominant</kind></harmony>"#,
+                "Bb7",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="Mi">major</kind></harmony>"#,
+                "E",
+            ),
             // English minor suffix `Mi7`/`Min7` on E must NOT strip `Mi`!
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="Mi7">minor-seventh</kind></harmony>"#, "EMi7"),
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="Min7">minor-seventh</kind></harmony>"#, "EMin7"),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="Mi7">minor-seventh</kind></harmony>"#,
+                "EMi7",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="Min7">minor-seventh</kind></harmony>"#,
+                "EMin7",
+            ),
             // German/Solfège bass normalization without `/H/B` or `/Sol/G` duplication
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="Am/H">minor</kind><bass><bass-step>B</bass-step></bass></harmony>"#, "Am/B"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="Do/Sol">major</kind><bass><bass-step>G</bass-step></bass></harmony>"#, "C/G"),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="Am/H">minor</kind><bass><bass-step>B</bass-step></bass></harmony>"#,
+                "Am/B",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="Do/Sol">major</kind><bass><bass-step>G</bass-step></bass></harmony>"#,
+                "C/G",
+            ),
         ];
         for (xml, expected) in german_solfege {
-            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+            assert_eq!(
+                super::parse_harmony(xml).as_deref(),
+                Some(expected),
+                "xml={xml}"
+            );
         }
 
         // 3. use-symbols="yes" with text="7"/"9"/"" (5.24% real-world MusicXML bug!)
         let use_sym_cases = [
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">minor-seventh</kind></harmony>"#, "Cm7"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="9" use-symbols="yes">minor-ninth</kind></harmony>"#, "Cm9"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">major-seventh</kind></harmony>"#, "Cmaj7"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">half-diminished</kind></harmony>"#, "Cm7b5"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">diminished-seventh</kind></harmony>"#, "Cdim7"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">augmented-seventh</kind></harmony>"#, "Caug7"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">major-minor</kind></harmony>"#, "Cm(maj7)"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="" use-symbols="yes">major-seventh</kind></harmony>"#, "Cmaj7"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7(b9)" use-symbols="yes">minor-seventh</kind></harmony>"#, "Cm7(b9)"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="m7" use-symbols="yes">minor-seventh</kind></harmony>"#, "Cm7"),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">minor-seventh</kind></harmony>"#,
+                "Cm7",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="9" use-symbols="yes">minor-ninth</kind></harmony>"#,
+                "Cm9",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">major-seventh</kind></harmony>"#,
+                "Cmaj7",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">half-diminished</kind></harmony>"#,
+                "Cm7b5",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">diminished-seventh</kind></harmony>"#,
+                "Cdim7",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">augmented-seventh</kind></harmony>"#,
+                "Caug7",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7" use-symbols="yes">major-minor</kind></harmony>"#,
+                "Cm(maj7)",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="" use-symbols="yes">major-seventh</kind></harmony>"#,
+                "Cmaj7",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7(b9)" use-symbols="yes">minor-seventh</kind></harmony>"#,
+                "Cm7(b9)",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="m7" use-symbols="yes">minor-seventh</kind></harmony>"#,
+                "Cm7",
+            ),
         ];
         for (xml, expected) in use_sym_cases {
-            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+            assert_eq!(
+                super::parse_harmony(xml).as_deref(),
+                Some(expected),
+                "xml={xml}"
+            );
         }
 
         // 4. Duplicate <degree> suppression for -5/+5/-9/+9/+11/-13, 7+, omit5, addb9
         let dedup_cases = [
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7-9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7-9"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="m7-5">half-diminished</kind><degree><degree-value>5</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "Cm7-5"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7+5">augmented-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7+5"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7+9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7+9"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="maj7+11">major-seventh</kind><degree><degree-value>11</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "Cmaj7+11"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7-13">dominant</kind><degree><degree-value>13</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7-13"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7+">augmented-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#, "C7+"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="omit5">major</kind><degree><degree-value>5</degree-value><degree-alter>0</degree-alter><degree-type>subtract</degree-type></degree></harmony>"#, "Comit5"),
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="7b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "C7b9"),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7-9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#,
+                "C7-9",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="m7-5">half-diminished</kind><degree><degree-value>5</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#,
+                "Cm7-5",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7+5">augmented-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#,
+                "C7+5",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7+9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#,
+                "C7+9",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="maj7+11">major-seventh</kind><degree><degree-value>11</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#,
+                "Cmaj7+11",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7-13">dominant</kind><degree><degree-value>13</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#,
+                "C7-13",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7+">augmented-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree></harmony>"#,
+                "C7+",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="omit5">major</kind><degree><degree-value>5</degree-value><degree-alter>0</degree-alter><degree-type>subtract</degree-type></degree></harmony>"#,
+                "Comit5",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="7b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>add</degree-type></degree></harmony>"#,
+                "C7b9",
+            ),
         ];
         for (xml, expected) in dedup_cases {
-            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+            assert_eq!(
+                super::parse_harmony(xml).as_deref(),
+                Some(expected),
+                "xml={xml}"
+            );
         }
 
         // 5. Uppercase 'O' diminished + Unicode ▲, ∅, −
@@ -8738,50 +9161,156 @@ mod tests {
         // 1. English chords starting with Solfège / German substrings must NEVER be mangled.
         let english_collision_cases = [
             // `Fa*` English collisions (`Fadd*`, `Faug*`, `Falt`)
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd2">major</kind></harmony>"#, "Fadd2"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd4">major</kind></harmony>"#, "Fadd4"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd4">major</kind><degree><degree-value>4</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "Fadd4"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd6">major</kind></harmony>"#, "Fadd6"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd9">major</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "Fadd9"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd11">major</kind><degree><degree-value>11</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "Fadd11"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd13">major</kind><degree><degree-value>13</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#, "Fadd13"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Faug">augmented</kind></harmony>"#, "Faug"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Faug7">augmented-seventh</kind></harmony>"#, "Faug7"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Falt">dominant</kind></harmony>"#, "Falt"),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd2">major</kind></harmony>"#,
+                "Fadd2",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd4">major</kind></harmony>"#,
+                "Fadd4",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd4">major</kind><degree><degree-value>4</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#,
+                "Fadd4",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd6">major</kind></harmony>"#,
+                "Fadd6",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd9">major</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#,
+                "Fadd9",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd11">major</kind><degree><degree-value>11</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#,
+                "Fadd11",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Fadd13">major</kind><degree><degree-value>13</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree></harmony>"#,
+                "Fadd13",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Faug">augmented</kind></harmony>"#,
+                "Faug",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Faug7">augmented-seventh</kind></harmony>"#,
+                "Faug7",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Falt">dominant</kind></harmony>"#,
+                "Falt",
+            ),
             // `Do*` English collisions (`Domit3`, `Domit5`, `Domit1`)
-            (r#"<harmony><root><root-step>D</root-step></root><kind text="Domit3">major</kind></harmony>"#, "Domit3"),
-            (r#"<harmony><root><root-step>D</root-step></root><kind text="Domit5">major</kind><degree><degree-value>5</degree-value><degree-alter>0</degree-alter><degree-type>subtract</degree-type></degree></harmony>"#, "Domit5"),
-            (r#"<harmony><root><root-step>D</root-step></root><kind text="omit3">major</kind></harmony>"#, "Domit3"),
+            (
+                r#"<harmony><root><root-step>D</root-step></root><kind text="Domit3">major</kind></harmony>"#,
+                "Domit3",
+            ),
+            (
+                r#"<harmony><root><root-step>D</root-step></root><kind text="Domit5">major</kind><degree><degree-value>5</degree-value><degree-alter>0</degree-alter><degree-type>subtract</degree-type></degree></harmony>"#,
+                "Domit5",
+            ),
+            (
+                r#"<harmony><root><root-step>D</root-step></root><kind text="omit3">major</kind></harmony>"#,
+                "Domit3",
+            ),
             // `Es*` / `As*` English collisions (`Esus2`, `Esus4`, `E7sus4`, `Asus2`, `Asus4`)
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="Esus2">suspended-second</kind></harmony>"#, "Esus2"),
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="Esus4">suspended-fourth</kind></harmony>"#, "Esus4"),
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="E7sus4">suspended-fourth</kind></harmony>"#, "E7sus4"),
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="Asus2">suspended-second</kind></harmony>"#, "Asus2"),
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="Asus4">suspended-fourth</kind></harmony>"#, "Asus4"),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="Esus2">suspended-second</kind></harmony>"#,
+                "Esus2",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="Esus4">suspended-fourth</kind></harmony>"#,
+                "Esus4",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="E7sus4">suspended-fourth</kind></harmony>"#,
+                "E7sus4",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="Asus2">suspended-second</kind></harmony>"#,
+                "Asus2",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="Asus4">suspended-fourth</kind></harmony>"#,
+                "Asus4",
+            ),
             // Lowercase `A*` / `D*` English collisions
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="Aaug">augmented</kind></harmony>"#, "Aaug"),
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="Aadd9">major</kind></harmony>"#, "Aadd9"),
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="Aalt">dominant</kind></harmony>"#, "Aalt"),
-            (r#"<harmony><root><root-step>D</root-step></root><kind text="Ddim">diminished</kind></harmony>"#, "Ddim"),
-            (r#"<harmony><root><root-step>D</root-step></root><kind text="Ddim7">diminished-seventh</kind></harmony>"#, "Ddim7"),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="Aaug">augmented</kind></harmony>"#,
+                "Aaug",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="Aadd9">major</kind></harmony>"#,
+                "Aadd9",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="Aalt">dominant</kind></harmony>"#,
+                "Aalt",
+            ),
+            (
+                r#"<harmony><root><root-step>D</root-step></root><kind text="Ddim">diminished</kind></harmony>"#,
+                "Ddim",
+            ),
+            (
+                r#"<harmony><root><root-step>D</root-step></root><kind text="Ddim7">diminished-seventh</kind></harmony>"#,
+                "Ddim7",
+            ),
             // `Bb5` (B + b5 vs Bb + 5)
-            (r#"<harmony><root><root-step>B</root-step></root><kind text="b5">major</kind></harmony>"#, "Bb5"),
-            (r#"<harmony><root><root-step>B</root-step></root><kind text="(b5)">major</kind></harmony>"#, "B(b5)"),
-            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bb5">power</kind></harmony>"#, "Bb5"),
-            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="5">power</kind></harmony>"#, "Bb5"),
+            (
+                r#"<harmony><root><root-step>B</root-step></root><kind text="b5">major</kind></harmony>"#,
+                "Bb5",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step></root><kind text="(b5)">major</kind></harmony>"#,
+                "B(b5)",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Bb5">power</kind></harmony>"#,
+                "Bb5",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="5">power</kind></harmony>"#,
+                "Bb5",
+            ),
             // `Cmin7`, `Emin7`, and `Mi` non-stripping on E minor
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="Cmin7">minor-seventh</kind></harmony>"#, "Cmin7"),
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="Emin7">minor-seventh</kind></harmony>"#, "Emin7"),
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="min7">minor-seventh</kind></harmony>"#, "Emin7"),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="Cmin7">minor-seventh</kind></harmony>"#,
+                "Cmin7",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="Emin7">minor-seventh</kind></harmony>"#,
+                "Emin7",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="min7">minor-seventh</kind></harmony>"#,
+                "Emin7",
+            ),
             // `Solo` must NOT strip `Sol` leaving `o` (diminished)!
-            (r#"<harmony><root><root-step>G</root-step></root><kind text="Solo">major</kind></harmony>"#, "GSolo"),
+            (
+                r#"<harmony><root><root-step>G</root-step></root><kind text="Solo">major</kind></harmony>"#,
+                "GSolo",
+            ),
             // `omit` must not collide with `o` (diminished) across roots
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="Comit3">major</kind></harmony>"#, "Comit3"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fomit5">major</kind></harmony>"#, "Fomit5"),
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="Aomit1">major</kind></harmony>"#, "Aomit1"),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="Comit3">major</kind></harmony>"#,
+                "Comit3",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Fomit5">major</kind></harmony>"#,
+                "Fomit5",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="Aomit1">major</kind></harmony>"#,
+                "Aomit1",
+            ),
         ];
         for (xml, expected) in english_collision_cases {
-            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+            assert_eq!(
+                super::parse_harmony(xml).as_deref(),
+                Some(expected),
+                "xml={xml}"
+            );
         }
         assert_eq!(
             super::parse_harmony(r#"<harmony><kind text="Solo">none</kind></harmony>"#),
@@ -8791,35 +9320,114 @@ mod tests {
         // 2. Genuine Solfège & German roots + basses
         let genuine_solfege_german = [
             // Solfège
-            (r#"<harmony><root><root-step>C</root-step></root><kind text="Do">major</kind></harmony>"#, "C"),
-            (r#"<harmony><root><root-step>C</root-step><root-alter>1</root-alter></root><kind text="Do#m7">minor-seventh</kind></harmony>"#, "C#m7"),
-            (r#"<harmony><root><root-step>D</root-step></root><kind text="Ré">major</kind></harmony>"#, "D"),
-            (r#"<harmony><root><root-step>D</root-step></root><kind text="Re7">dominant</kind></harmony>"#, "D7"),
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="Mi">major</kind></harmony>"#, "E"),
-            (r#"<harmony><root><root-step>E</root-step></root><kind text="Mim7">minor-seventh</kind></harmony>"#, "Em7"),
-            (r#"<harmony><root><root-step>F</root-step></root><kind text="Fa">major</kind></harmony>"#, "F"),
-            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fa#m7b5">half-diminished</kind></harmony>"#, "F#m7b5"),
-            (r#"<harmony><root><root-step>G</root-step></root><kind text="Sol">major</kind></harmony>"#, "G"),
-            (r#"<harmony><root><root-step>G</root-step></root><kind text="Sol7">dominant</kind></harmony>"#, "G7"),
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="La">major</kind></harmony>"#, "A"),
-            (r#"<harmony><root><root-step>A</root-step></root><kind text="Lam7">minor-seventh</kind></harmony>"#, "Am7"),
-            (r#"<harmony><root><root-step>B</root-step></root><kind text="Si">major</kind></harmony>"#, "B"),
-            (r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Sib7">dominant</kind></harmony>"#, "Bb7"),
+            (
+                r#"<harmony><root><root-step>C</root-step></root><kind text="Do">major</kind></harmony>"#,
+                "C",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step><root-alter>1</root-alter></root><kind text="Do#m7">minor-seventh</kind></harmony>"#,
+                "C#m7",
+            ),
+            (
+                r#"<harmony><root><root-step>D</root-step></root><kind text="Ré">major</kind></harmony>"#,
+                "D",
+            ),
+            (
+                r#"<harmony><root><root-step>D</root-step></root><kind text="Re7">dominant</kind></harmony>"#,
+                "D7",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="Mi">major</kind></harmony>"#,
+                "E",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step></root><kind text="Mim7">minor-seventh</kind></harmony>"#,
+                "Em7",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step></root><kind text="Fa">major</kind></harmony>"#,
+                "F",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fa#m7b5">half-diminished</kind></harmony>"#,
+                "F#m7b5",
+            ),
+            (
+                r#"<harmony><root><root-step>G</root-step></root><kind text="Sol">major</kind></harmony>"#,
+                "G",
+            ),
+            (
+                r#"<harmony><root><root-step>G</root-step></root><kind text="Sol7">dominant</kind></harmony>"#,
+                "G7",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="La">major</kind></harmony>"#,
+                "A",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step></root><kind text="Lam7">minor-seventh</kind></harmony>"#,
+                "Am7",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step></root><kind text="Si">major</kind></harmony>"#,
+                "B",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step><root-alter>-1</root-alter></root><kind text="Sib7">dominant</kind></harmony>"#,
+                "Bb7",
+            ),
             // German
-            (r#"<harmony><root><root-step>B</root-step></root><kind text="H">major</kind></harmony>"#, "B"),
-            (r#"<harmony><root><root-step>B</root-step></root><kind text="Hm7">minor-seventh</kind></harmony>"#, "Bm7"),
-            (r#"<harmony><root><root-step>B</root-step></root><kind text="H7">dominant</kind></harmony>"#, "B7"),
-            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fis">major</kind></harmony>"#, "F#"),
-            (r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fism7">minor-seventh</kind></harmony>"#, "F#m7"),
-            (r#"<harmony><root><root-step>C</root-step><root-alter>1</root-alter></root><kind text="Cis7">dominant</kind></harmony>"#, "C#7"),
-            (r#"<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Es">major</kind></harmony>"#, "Eb"),
-            (r#"<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Esmaj7">major-seventh</kind></harmony>"#, "Ebmaj7"),
-            (r#"<harmony><root><root-step>A</root-step><root-alter>-1</root-alter></root><kind text="As7">dominant</kind></harmony>"#, "Ab7"),
-            (r#"<harmony><root><root-step>D</root-step><root-alter>-1</root-alter></root><kind text="Des">major</kind></harmony>"#, "Db"),
-            (r#"<harmony><root><root-step>G</root-step><root-alter>-1</root-alter></root><kind text="Ges">major</kind></harmony>"#, "Gb"),
+            (
+                r#"<harmony><root><root-step>B</root-step></root><kind text="H">major</kind></harmony>"#,
+                "B",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step></root><kind text="Hm7">minor-seventh</kind></harmony>"#,
+                "Bm7",
+            ),
+            (
+                r#"<harmony><root><root-step>B</root-step></root><kind text="H7">dominant</kind></harmony>"#,
+                "B7",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fis">major</kind></harmony>"#,
+                "F#",
+            ),
+            (
+                r#"<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind text="Fism7">minor-seventh</kind></harmony>"#,
+                "F#m7",
+            ),
+            (
+                r#"<harmony><root><root-step>C</root-step><root-alter>1</root-alter></root><kind text="Cis7">dominant</kind></harmony>"#,
+                "C#7",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Es">major</kind></harmony>"#,
+                "Eb",
+            ),
+            (
+                r#"<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text="Esmaj7">major-seventh</kind></harmony>"#,
+                "Ebmaj7",
+            ),
+            (
+                r#"<harmony><root><root-step>A</root-step><root-alter>-1</root-alter></root><kind text="As7">dominant</kind></harmony>"#,
+                "Ab7",
+            ),
+            (
+                r#"<harmony><root><root-step>D</root-step><root-alter>-1</root-alter></root><kind text="Des">major</kind></harmony>"#,
+                "Db",
+            ),
+            (
+                r#"<harmony><root><root-step>G</root-step><root-alter>-1</root-alter></root><kind text="Ges">major</kind></harmony>"#,
+                "Gb",
+            ),
         ];
         for (xml, expected) in genuine_solfege_german {
-            assert_eq!(super::parse_harmony(xml).as_deref(), Some(expected), "xml={xml}");
+            assert_eq!(
+                super::parse_harmony(xml).as_deref(),
+                Some(expected),
+                "xml={xml}"
+            );
         }
 
         // 3. Parameterized `use-symbols="yes"` across all 7 kinds x 4 texts x multiple roots
@@ -8884,13 +9492,19 @@ mod tests {
                 let xml = format!(
                     r#"<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind text="{tri}">major-seventh</kind></harmony>"#
                 );
-                assert_eq!(super::parse_harmony(&xml).as_deref(), Some(format!("{root_label}maj7").as_str()));
+                assert_eq!(
+                    super::parse_harmony(&xml).as_deref(),
+                    Some(format!("{root_label}maj7").as_str())
+                );
             }
             for hd in ["ø", "Ø", "∅", "⌀", "ø7", "Ø7", "∅7", "⌀7"] {
                 let xml = format!(
                     r#"<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind text="{hd}">half-diminished</kind></harmony>"#
                 );
-                assert_eq!(super::parse_harmony(&xml).as_deref(), Some(format!("{root_label}m7b5").as_str()));
+                assert_eq!(
+                    super::parse_harmony(&xml).as_deref(),
+                    Some(format!("{root_label}m7b5").as_str())
+                );
             }
             for (dim_sym, kind, sfx) in [
                 ("°", "diminished", "dim"),
@@ -8905,13 +9519,19 @@ mod tests {
                 let xml = format!(
                     r#"<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind text="{dim_sym}">{kind}</kind></harmony>"#
                 );
-                assert_eq!(super::parse_harmony(&xml).as_deref(), Some(format!("{root_label}{sfx}").as_str()));
+                assert_eq!(
+                    super::parse_harmony(&xml).as_deref(),
+                    Some(format!("{root_label}{sfx}").as_str())
+                );
             }
             for dash in ["−", "–", "—"] {
                 let xml = format!(
                     r#"<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind text="{dash}7">minor-seventh</kind></harmony>"#
                 );
-                assert_eq!(super::parse_harmony(&xml).as_deref(), Some(format!("{root_label}-7").as_str()));
+                assert_eq!(
+                    super::parse_harmony(&xml).as_deref(),
+                    Some(format!("{root_label}-7").as_str())
+                );
             }
         }
         assert_eq!(
@@ -8929,13 +9549,31 @@ mod tests {
             let shorthands = [
                 (r#"text="7M">major-seventh"#, "7M"),
                 (r#"text="(maj7)">major-seventh"#, "(maj7)"),
-                (r#"text="m7(11)">minor-seventh</kind><degree><degree-value>11</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree"#, "m7(11)"),
-                (r#"text="+(maj7)">major-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree"#, "+(maj7)"),
-                (r#"text="7/9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree"#, "7/9"),
-                (r#"text="7/b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree"#, "7/b9"),
+                (
+                    r#"text="m7(11)">minor-seventh</kind><degree><degree-value>11</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree"#,
+                    "m7(11)",
+                ),
+                (
+                    r#"text="+(maj7)">major-seventh</kind><degree><degree-value>5</degree-value><degree-alter>1</degree-alter><degree-type>alter</degree-type></degree"#,
+                    "+(maj7)",
+                ),
+                (
+                    r#"text="7/9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree"#,
+                    "7/9",
+                ),
+                (
+                    r#"text="7/b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree"#,
+                    "7/b9",
+                ),
                 (r#"text="(ped)">pedal"#, "(ped)"),
-                (r#"text="add9">major</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree"#, "add9"),
-                (r#"text="7b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree"#, "7b9"),
+                (
+                    r#"text="add9">major</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree"#,
+                    "add9",
+                ),
+                (
+                    r#"text="7b9">dominant</kind><degree><degree-value>9</degree-value><degree-alter>-1</degree-alter><degree-type>alter</degree-type></degree"#,
+                    "7b9",
+                ),
             ];
             for (body, exp_sfx) in shorthands {
                 let xml = if body.contains("</kind>") {

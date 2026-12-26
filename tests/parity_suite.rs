@@ -84,9 +84,27 @@ fn compile_and_validate(bekern: &str, title: &str) -> (ScoreInput, String, Strin
 #[test]
 fn parity_single_staff_clefs_and_octave_transposition() {
     for (clef_tok, exp_sign, exp_line, exp_oct, exp_ms4) in [
-        ("clef-G-2", 'G', 2, None, "<concertClefType>G</concertClefType>"),
-        ("clef-F-4", 'F', 4, None, "<concertClefType>F</concertClefType>"),
-        ("clef-C-3", 'C', 3, None, "<concertClefType>C3</concertClefType>"),
+        (
+            "clef-G-2",
+            'G',
+            2,
+            None,
+            "<concertClefType>G</concertClefType>",
+        ),
+        (
+            "clef-F-4",
+            'F',
+            4,
+            None,
+            "<concertClefType>F</concertClefType>",
+        ),
+        (
+            "clef-C-3",
+            'C',
+            3,
+            None,
+            "<concertClefType>C3</concertClefType>",
+        ),
         (
             "clef-G-2-8vb",
             'G',
@@ -110,7 +128,11 @@ fn parity_single_staff_clefs_and_octave_transposition() {
         let hdrs = staff_headers(&xml).expect("staff_headers");
         assert_eq!(hdrs.len(), 1);
         assert_eq!(
-            (hdrs[0].clef_sign, hdrs[0].clef_line, hdrs[0].clef_octave_change),
+            (
+                hdrs[0].clef_sign,
+                hdrs[0].clef_line,
+                hdrs[0].clef_octave_change
+            ),
             (exp_sign, exp_line, exp_oct)
         );
         assert_eq!(hdrs[0].key_fifths, -2);

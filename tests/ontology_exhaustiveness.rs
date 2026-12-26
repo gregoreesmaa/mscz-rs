@@ -1,3 +1,5 @@
+#![cfg(feature = "bekern")]
+
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -23,13 +25,8 @@ struct OntologyToken {
 
 /// Control / prompt-only tokens that are stripped before decode or never emitted
 /// as standalone musical events.
-const EXEMPT_CONTROL_TOKENS: &[&str] = &[
-    "<pad>",
-    "<bos>",
-    "<eos>",
-    "<prev_state>",
-    "</prev_state>",
-];
+const EXEMPT_CONTROL_TOKENS: &[&str] =
+    &["<pad>", "<bos>", "<eos>", "<prev_state>", "</prev_state>"];
 
 /// Legacy unparameterized `v3` TAB tokens superseded by `str-1..6` / `fret-0..24`
 /// (pruned in `v4` via `V4_PRUNED_LEGACY_TOKENS`).
@@ -396,12 +393,18 @@ fn ontology_v3_and_v4_exhaustiveness_gate() {
         "v3 token count mismatch in ontology JSON"
     );
     let v3_ids: BTreeSet<usize> = v3_tokens.iter().filter_map(|t| t.v3_id).collect();
-    assert_eq!(v3_ids.len(), ont.v3_vocab_size, "v3_id must be unique and contiguous");
+    assert_eq!(
+        v3_ids.len(),
+        ont.v3_vocab_size,
+        "v3_id must be unique and contiguous"
+    );
     assert_eq!(*v3_ids.iter().max().unwrap(), ont.v3_vocab_size - 1);
 
     let mut v3_failures: Vec<String> = Vec::new();
     for entry in &v3_tokens {
-        if exempt_control.contains(entry.token.as_str()) || exempt_v3_legacy.contains(entry.token.as_str()) {
+        if exempt_control.contains(entry.token.as_str())
+            || exempt_v3_legacy.contains(entry.token.as_str())
+        {
             continue;
         }
         let stream = wrap_token_for_decode(&entry.token, &entry.role);
@@ -442,7 +445,11 @@ fn ontology_v3_and_v4_exhaustiveness_gate() {
         "v4 token count mismatch in ontology JSON"
     );
     let v4_ids: BTreeSet<usize> = v4_tokens.iter().filter_map(|t| t.v4_id).collect();
-    assert_eq!(v4_ids.len(), ont.v4_vocab_size, "v4_id must be unique and contiguous");
+    assert_eq!(
+        v4_ids.len(),
+        ont.v4_vocab_size,
+        "v4_id must be unique and contiguous"
+    );
     assert_eq!(*v4_ids.iter().max().unwrap(), ont.v4_vocab_size - 1);
 
     let mut v4_skipped: BTreeSet<String> = BTreeSet::new();
@@ -467,7 +474,8 @@ fn ontology_v3_and_v4_exhaustiveness_gate() {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    let unexpected_regressions: Vec<&String> = v4_skipped.difference(&expected_v4_skipped).collect();
+    let unexpected_regressions: Vec<&String> =
+        v4_skipped.difference(&expected_v4_skipped).collect();
     let newly_supported: Vec<&String> = expected_v4_skipped.difference(&v4_skipped).collect();
     assert!(
         unexpected_regressions.is_empty() && newly_supported.is_empty(),

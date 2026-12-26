@@ -71,7 +71,9 @@ fn full_metadata_exports_cleanly_in_musicxml_31_40_and_mscx_mscz() {
             "MusicXML {version:?} validation failed: {issues:?}\n{xml}"
         );
 
-        assert!(xml.contains("<work><work-title>Frühlingslied &amp; &lt;Dawn&gt;</work-title></work>"));
+        assert!(
+            xml.contains("<work><work-title>Frühlingslied &amp; &lt;Dawn&gt;</work-title></work>")
+        );
         assert!(xml.contains("<movement-title>Frühlingslied &amp; &lt;Dawn&gt;</movement-title>"));
         assert!(xml.contains("<creator type=\"composer\">F. Mendelssohn &amp; Co.</creator>"));
         assert!(xml.contains("<creator type=\"lyricist\">H. Heine &lt;poet&gt;</creator>"));
@@ -117,14 +119,18 @@ fn full_metadata_exports_cleanly_in_musicxml_31_40_and_mscx_mscz() {
     assert!(mscx.contains("<metaTag name=\"composer\">F. Mendelssohn &amp; Co.</metaTag>"));
     assert!(mscx.contains("<metaTag name=\"lyricist\">H. Heine &lt;poet&gt;</metaTag>"));
     assert!(mscx.contains("<metaTag name=\"arranger\">G. Arranger</metaTag>"));
-    assert!(mscx.contains("<metaTag name=\"copyright\">© 1844 / CC0 &apos;Public Domain&apos;</metaTag>"));
+    assert!(mscx
+        .contains("<metaTag name=\"copyright\">© 1844 / CC0 &apos;Public Domain&apos;</metaTag>"));
     assert!(mscx.contains("<metaTag name=\"pageNumber\">12</metaTag>"));
 
-    assert!(mscx.contains("<style>title</style>\n          <text>Frühlingslied &amp; &lt;Dawn&gt;</text>"));
+    assert!(mscx
+        .contains("<style>title</style>\n          <text>Frühlingslied &amp; &lt;Dawn&gt;</text>"));
     assert!(mscx.contains(
         "<style>subtitle</style>\n          <text>Op. 10, No. 1 &quot;Spring&apos;s Awakening&quot;</text>"
     ));
-    assert!(mscx.contains("<style>composer</style>\n          <text>F. Mendelssohn &amp; Co.</text>"));
+    assert!(
+        mscx.contains("<style>composer</style>\n          <text>F. Mendelssohn &amp; Co.</text>")
+    );
     assert!(mscx.contains("<style>lyricist</style>\n          <text>H. Heine &lt;poet&gt;</text>"));
 
     assert!(mscx.contains("<showFooter>1</showFooter>"));

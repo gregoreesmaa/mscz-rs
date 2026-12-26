@@ -346,13 +346,15 @@ fn microtone_flat_spelling_preserved_in_parse_and_musicxml() {
 //    post-sys <group>/<transpose>, staff-scoped skipped_* maps)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "bekern")]
 #[test]
 fn voice_and_tuplet_bounds_prevent_oom_and_overflow() {
     let huge_voice = "clef-G-2 key+0 time-4-4 voice-1000000000 quarter C 4 bar";
     assert!(mscz::decode::decode_bekern_unmerged(huge_voice).is_err());
     let (decoded, warnings) = mscz::decode::decode_bekern_unmerged_lenient(huge_voice).unwrap();
     assert!(warnings.skipped_tokens >= 1);
-    let total_notes: usize = decoded.notes.len() + decoded.parts.iter().map(|p| p.notes.len()).sum::<usize>();
+    let total_notes: usize =
+        decoded.notes.len() + decoded.parts.iter().map(|p| p.notes.len()).sum::<usize>();
     assert_eq!(total_notes, 1);
 
     let over_cap_voice = "clef-G-2 key+0 time-4-4 voice-65 quarter C 4 bar";
@@ -372,25 +374,22 @@ fn voice_and_tuplet_bounds_prevent_oom_and_overflow() {
     }
 }
 
+#[cfg(feature = "bekern")]
 #[test]
 fn post_sys_multistaff_header_handles_group_and_transpose() {
     let stream = "<schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <staff> voice-1 whole D 4 bar <sys> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole E 5 <staff> voice-1 whole F 4 bar";
     let decoded = mscz::decode::decode_bekern_unmerged(stream).expect("post-sys group+transpose");
     assert_eq!(decoded.parts.len(), 2);
     assert_eq!(
-        decoded.parts[1]
-            .full
-            .as_deref()
-            .and_then(|f| f.transpose),
+        decoded.parts[1].full.as_deref().and_then(|f| f.transpose),
         Some((-1, -2))
     );
     // Courtesy repeat of opening transpose on system 2 should not create a spurious mid-piece change.
-    assert!(
-        decoded.parts[1]
-            .measure_attrs
-            .iter()
-            .all(|a| a.full.as_deref().and_then(|f| f.transpose).is_none())
-    );
+    assert!(decoded.parts[1].measure_attrs.iter().all(|a| a
+        .full
+        .as_deref()
+        .and_then(|f| f.transpose)
+        .is_none()));
 }
 
 #[test]
@@ -474,9 +473,16 @@ fn mscx_mixed_subdivision_tuplet_uses_true_unit_base() {
     };
     let (score, mut losses) = parse_score(&input).unwrap();
     let mscx = mscz::to_mscx(&score, &mut losses);
-    assert_eq!(mscx.matches("<Tuplet>").count(), 1, "expected 1 Tuplet:\n{mscx}");
+    assert_eq!(
+        mscx.matches("<Tuplet>").count(),
+        1,
+        "expected 1 Tuplet:\n{mscx}"
+    );
     assert_eq!(mscx.matches("<endTuplet/>").count(), 1);
-    assert!(mscx.contains("<baseNote>eighth</baseNote>"), "mscx:\n{mscx}");
+    assert!(
+        mscx.contains("<baseNote>eighth</baseNote>"),
+        "mscx:\n{mscx}"
+    );
 }
 
 #[test]
@@ -558,11 +564,24 @@ fn r2_wasm_sys2_staff1_change_emits_full_header_run_without_leaking_to_staff0() 
     let score_in = mscz::decode::decode_bekern_unmerged(&stitched).unwrap();
     assert_eq!(score_in.parts.len(), 2);
     // Staff 0 must NOT receive staff 1's clef-F-4, key-1, or transpose (-2, -3).
-    let p0_m2 = score_in.parts[0].measure_attrs.iter().find(|a| a.measure == 2);
-    assert_ne!(p0_m2.and_then(|a| a.clef_sign), Some('F'), "staff 1 clef leaked onto staff 0: {stitched}");
-    assert_ne!(p0_m2.and_then(|a| a.key_fifths), Some(-1), "staff 1 key leaked onto staff 0: {stitched}");
+    let p0_m2 = score_in.parts[0]
+        .measure_attrs
+        .iter()
+        .find(|a| a.measure == 2);
     assert_ne!(
-        p0_m2.and_then(|a| a.full.as_deref()).and_then(|f| f.transpose),
+        p0_m2.and_then(|a| a.clef_sign),
+        Some('F'),
+        "staff 1 clef leaked onto staff 0: {stitched}"
+    );
+    assert_ne!(
+        p0_m2.and_then(|a| a.key_fifths),
+        Some(-1),
+        "staff 1 key leaked onto staff 0: {stitched}"
+    );
+    assert_ne!(
+        p0_m2
+            .and_then(|a| a.full.as_deref())
+            .and_then(|f| f.transpose),
         Some((-2, -3)),
         "staff 1 transpose leaked onto staff 0: {stitched}"
     );
@@ -574,9 +593,13 @@ fn r2_wasm_sys2_staff1_change_emits_full_header_run_without_leaking_to_staff0() 
         .expect("staff 1 measure 2 attrs missing");
     assert_eq!(p1_m2.clef_sign, Some('F'));
     assert_eq!(p1_m2.key_fifths, Some(-1));
-    assert_eq!(p1_m2.full.as_deref().and_then(|f| f.transpose), Some((-2, -3)));
+    assert_eq!(
+        p1_m2.full.as_deref().and_then(|f| f.transpose),
+        Some((-2, -3))
+    );
 }
 
+#[cfg(feature = "bekern")]
 #[test]
 fn r2_stitch_pages_bekern_full_preserves_schema_and_per_staff_headers() {
     let p1 = "<bos> <schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <staff> voice-1 whole D 4 bar <eos>";
@@ -589,12 +612,21 @@ fn r2_stitch_pages_bekern_full_preserves_schema_and_per_staff_headers() {
         "Page 2 must start with <schema:full>, never injected scalar key: {}",
         parts[1]
     );
-    assert!(parts[1].contains("key+0 time-4-4"), "Page 2 should carry time-4-4 on staff 0: {}", parts[1]);
-    assert!(parts[1].contains("key+2 <transpose> -1 -2"), "Page 2 should keep staff 1 key+2 and transpose: {}", parts[1]);
+    assert!(
+        parts[1].contains("key+0 time-4-4"),
+        "Page 2 should carry time-4-4 on staff 0: {}",
+        parts[1]
+    );
+    assert!(
+        parts[1].contains("key+2 <transpose> -1 -2"),
+        "Page 2 should keep staff 1 key+2 and transpose: {}",
+        parts[1]
+    );
     let score_in = mscz::decode::decode_bekern_unmerged(&stitched).unwrap();
     assert_eq!(score_in.parts.len(), 2);
 }
 
+#[cfg(feature = "bekern")]
 #[test]
 fn r2_decode_active_transposes_and_part_name_stop_guard() {
     // Clarinet switches Bb (-1,-2) -> A (-2,-3) in m2, then System 2 (m3) returns to Bb (-1,-2)
@@ -649,12 +681,21 @@ fn r2_parse_score_caps_xml_escaping_and_mscx_instrument_change() {
     };
     assert!(parse_score(&bad_div).is_err());
     bad_div.divisions = 480;
-    bad_div.time = Some(TimeSig { beats: 300, beat_type: 4 });
+    bad_div.time = Some(TimeSig {
+        beats: 300,
+        beat_type: 4,
+    });
     assert!(parse_score(&bad_div).is_err());
-    bad_div.time = Some(TimeSig { beats: 4, beat_type: 4 });
+    bad_div.time = Some(TimeSig {
+        beats: 4,
+        beat_type: 4,
+    });
     bad_div.measure_attrs.push(MeasureAttr {
         measure: 1,
-        time: Some(TimeSig { beats: 4, beat_type: 7 }),
+        time: Some(TimeSig {
+            beats: 4,
+            beat_type: 7,
+        }),
         ..Default::default()
     });
     assert!(parse_score(&bad_div).is_err());
@@ -662,7 +703,10 @@ fn r2_parse_score_caps_xml_escaping_and_mscx_instrument_change() {
     // Validate/escape hairpin-num & volta <ending number="..."> + standalone beat-0 & mid-bar <InstrumentChange> in to_mscx
     let score_in = ScoreInput {
         divisions: 480,
-        time: Some(TimeSig { beats: 4, beat_type: 4 }),
+        time: Some(TimeSig {
+            beats: 4,
+            beat_type: 4,
+        }),
         parts: vec![PartInput {
             name: "Clarinet".to_string(),
             notes: vec![
@@ -713,15 +757,33 @@ fn r2_parse_score_caps_xml_escaping_and_mscx_instrument_change() {
     };
     let (score, mut losses) = parse_score(&score_in).unwrap();
     let xml = mscz::to_musicxml(&score, &mut losses);
-    assert!(!xml.contains("1\"evil"), "invalid hairpin-num must be rejected: {xml}");
-    assert!(xml.contains("number=\"2\""), "valid hairpin-num must be emitted: {xml}");
-    assert!(xml.contains("number=\"1&quot;&lt;x&gt;\""), "volta number must be XML-escaped: {xml}");
+    assert!(
+        !xml.contains("1\"evil"),
+        "invalid hairpin-num must be rejected: {xml}"
+    );
+    assert!(
+        xml.contains("number=\"2\""),
+        "valid hairpin-num must be emitted: {xml}"
+    );
+    assert!(
+        xml.contains("number=\"1&quot;&lt;x&gt;\""),
+        "volta number must be XML-escaped: {xml}"
+    );
     assert!(!has_errors(&validate_musicxml(&xml)));
 
     let mscx = mscz::to_mscx(&score, &mut losses);
-    assert!(mscx.contains("<InstrumentChange>"), "to_mscx must emit <InstrumentChange>: {mscx}");
-    assert!(mscx.contains("<transposeChromatic>-14</transposeChromatic>"), "mid-bar transpose missing: {mscx}");
-    assert!(mscx.contains("<transposeChromatic>0</transposeChromatic>"), "standalone beat-0 transpose missing: {mscx}");
+    assert!(
+        mscx.contains("<InstrumentChange>"),
+        "to_mscx must emit <InstrumentChange>: {mscx}"
+    );
+    assert!(
+        mscx.contains("<transposeChromatic>-14</transposeChromatic>"),
+        "mid-bar transpose missing: {mscx}"
+    );
+    assert!(
+        mscx.contains("<transposeChromatic>0</transposeChromatic>"),
+        "standalone beat-0 transpose missing: {mscx}"
+    );
 
     // Round-trip mid-bar <InstrumentChange> and C-instrument return swap (no transpose tags) through mscx_import
     let mscx_c_return = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -761,18 +823,30 @@ fn r2_parse_score_caps_xml_escaping_and_mscx_instrument_change() {
   </Score>
 </museScore>"#;
     let imported = mscz::mscx_import::import_mscx(mscx_c_return).unwrap();
-    let m1 = imported.parts[0].measure_attrs.iter().find(|a| a.measure == 1).expect("m1 attrs");
+    let m1 = imported.parts[0]
+        .measure_attrs
+        .iter()
+        .find(|a| a.measure == 1)
+        .expect("m1 attrs");
     assert!(
-        m1.timed_events.iter().any(|te| te.kind == "inst-change" && (te.onset_beats - 2.0).abs() < 1e-6),
+        m1.timed_events
+            .iter()
+            .any(|te| te.kind == "inst-change" && (te.onset_beats - 2.0).abs() < 1e-6),
         "mid-bar <InstrumentChange> must emit TimedEvent: {:?}",
         m1.timed_events
     );
     assert!(
-        m1.timed_events.iter().any(|te| te.kind == "transpose" && te.value == "7:12" && (te.onset_beats - 2.0).abs() < 1e-6),
+        m1.timed_events.iter().any(|te| te.kind == "transpose"
+            && te.value == "7:12"
+            && (te.onset_beats - 2.0).abs() < 1e-6),
         "mid-bar <InstrumentChange> transpose TimedEvent missing: {:?}",
         m1.timed_events
     );
-    let m2 = imported.parts[0].measure_attrs.iter().find(|a| a.measure == 2).expect("m2 attrs");
+    let m2 = imported.parts[0]
+        .measure_attrs
+        .iter()
+        .find(|a| a.measure == 2)
+        .expect("m2 attrs");
     assert_eq!(
         m2.full.as_deref().and_then(|f| f.transpose),
         Some((0, 0)),
@@ -855,7 +929,8 @@ fn tied_note_layer3_at_index_lyric_preserved_and_duplicate_tie_start_flushed() {
 #[test]
 fn unclosed_part_name_breaks_on_header_tokens_and_lenient_numbered_slurs() {
     // Unclosed `<part_name> Flute clef-G-2 ...` must stop at `clef-G-2` and never swallow system 1.
-    let bekern = "<schema:full> <part> <part_name> Flute clef-G-2 key+0 time-4-4 whole C 5 bar-light-heavy";
+    let bekern =
+        "<schema:full> <part> <part_name> Flute clef-G-2 key+0 time-4-4 whole C 5 bar-light-heavy";
     let (decoded, warnings) = mscz::decode::decode_bekern_lenient(bekern).expect("lenient decode");
     assert_eq!(decoded.parts[0].name, "Flute");
     assert_eq!(decoded.parts[0].notes.len(), 1);
@@ -923,10 +998,7 @@ fn mscx_irregular_pickup_transposing_actual_key_tpc2_and_percussion() {
                 name: "Snare Drum".to_string(),
                 clef_sign: Some('P'),
                 clef_line: Some(3),
-                notes: vec![
-                    NoteInput::rest(0.0, 1.0),
-                    NoteInput::note("C5", 4.0, 4.0),
-                ],
+                notes: vec![NoteInput::rest(0.0, 1.0), NoteInput::note("C5", 4.0, 4.0)],
                 ..Default::default()
             },
         ],
@@ -935,16 +1007,39 @@ fn mscx_irregular_pickup_transposing_actual_key_tpc2_and_percussion() {
     let (score, mut losses) = parse_score(&input).unwrap();
     let mscx = mscz::to_mscx(&score, &mut losses);
     // Pickup measure emits <Measure len="1/4"> + <irregular>1</irregular> + reduced measure-rest duration
-    assert!(mscx.contains("<Measure len=\"1/4\">"), "missing irregular len:\n{mscx}");
-    assert!(mscx.contains("<irregular>1</irregular>"), "missing <irregular>:\n{mscx}");
-    assert!(mscx.contains("<duration>1/4</duration>"), "missing reduced measure-rest duration:\n{mscx}");
+    assert!(
+        mscx.contains("<Measure len=\"1/4\">"),
+        "missing irregular len:\n{mscx}"
+    );
+    assert!(
+        mscx.contains("<irregular>1</irregular>"),
+        "missing <irregular>:\n{mscx}"
+    );
+    assert!(
+        mscx.contains("<duration>1/4</duration>"),
+        "missing reduced measure-rest duration:\n{mscx}"
+    );
     // Transposing Clarinet in Bb: <Staff id="1"> in <Part>, <concertKey>0</concertKey>, <actualKey>2</actualKey>,
     // concert <pitch>60</pitch>, concert <tpc>14</tpc>, written <tpc2>16</tpc2>
-    assert!(mscx.contains("<Staff id=\"1\">\n        <StaffType group=\"pitched\">"), "missing Staff id in Part:\n{mscx}");
-    assert!(mscx.contains("<concertKey>0</concertKey>\n            <actualKey>2</actualKey>"), "missing actualKey:\n{mscx}");
-    assert!(mscx.contains("<pitch>60</pitch>\n              <tpc>14</tpc>\n              <tpc2>16</tpc2>"), "missing tpc2:\n{mscx}");
+    assert!(
+        mscx.contains("<Staff id=\"1\">\n        <StaffType group=\"pitched\">"),
+        "missing Staff id in Part:\n{mscx}"
+    );
+    assert!(
+        mscx.contains("<concertKey>0</concertKey>\n            <actualKey>2</actualKey>"),
+        "missing actualKey:\n{mscx}"
+    );
+    assert!(
+        mscx.contains(
+            "<pitch>60</pitch>\n              <tpc>14</tpc>\n              <tpc2>16</tpc2>"
+        ),
+        "missing tpc2:\n{mscx}"
+    );
     // Percussion staff type
-    assert!(mscx.contains("<StaffType group=\"percussion\">"), "missing percussion StaffType:\n{mscx}");
+    assert!(
+        mscx.contains("<StaffType group=\"percussion\">"),
+        "missing percussion StaffType:\n{mscx}"
+    );
     // Packed .mscz passes upgraded validate_mscz
     let bytes = pack_mscz_bytes(&score, &mut losses).unwrap();
     let issues = validate_mscz(&bytes);
@@ -1033,7 +1128,10 @@ fn container_xml_traversal_rejected_and_mscz_structure_validated() {
     // Path traversal (`..`) and absolute path (`/`) must be rejected by both read_mscz and validate_mscz.
     for bad_path in ["../evil.mscx", "/etc/passwd.mscx", "sub/../../evil.mscx"] {
         let bytes = build_raw_mscz(bad_path, valid_mscx, None);
-        assert!(read_mscz(&bytes).is_err(), "read_mscz should reject {bad_path}");
+        assert!(
+            read_mscz(&bytes).is_err(),
+            "read_mscz should reject {bad_path}"
+        );
         let issues = validate_mscz(&bytes);
         assert!(
             has_errors(&issues),
@@ -1042,7 +1140,8 @@ fn container_xml_traversal_rejected_and_mscz_structure_validated() {
     }
 
     // Malformed / unclosed XML in .mscx must fail validate_mscz.
-    let unclosed_mscx = b"<?xml version=\"1.0\"?><museScore version=\"4.20\"><Score><Measure></Score></museScore>";
+    let unclosed_mscx =
+        b"<?xml version=\"1.0\"?><museScore version=\"4.20\"><Score><Measure></Score></museScore>";
     let bad_xml_bytes = build_raw_mscz("score.mscx", unclosed_mscx, None);
     let xml_issues = validate_mscz(&bad_xml_bytes);
     assert!(
@@ -1176,12 +1275,17 @@ fn cutaway_reduced_and_expanded_staves_and_tempo_at_bar2_staff0() {
 #[test]
 fn resume1_overflow_folding_and_multirest_17_tuplet_eof_flush() {
     let overflow = "<schema:full> clef-G-2 time-4-4 whole C 4 bar whole D 4 <staff> whole E 4 bar";
-    assert_eq!(mscz::decode::decode_bekern(overflow).unwrap().parts.len(), 1);
+    assert_eq!(
+        mscz::decode::decode_bekern(overflow).unwrap().parts.len(),
+        1
+    );
     let multirest = "<schema:full> clef-G-2 time-4-4 <multirest> multirest-4 bar whole C 4 bar";
     let mr_in = mscz::decode::decode_bekern(multirest).unwrap();
     let (mr_score, _) = mscz::parse_score(&mr_in).unwrap();
     assert_eq!(mr_score.measure_count(), 5);
-    let tup17 = "<schema:full> clef-G-2 time-4-4 tup-open 17 : 16 ".to_owned() + &"16th C 4 ".repeat(17) + "tup-close";
+    let tup17 = "<schema:full> clef-G-2 time-4-4 tup-open 17 : 16 ".to_owned()
+        + &"16th C 4 ".repeat(17)
+        + "tup-close";
     let t_in = mscz::decode::decode_bekern(&tup17).unwrap();
     let (s17, _) = mscz::parse_score(&t_in).unwrap();
     assert_eq!(s17.measure_count(), 1);
@@ -1192,7 +1296,8 @@ fn resume1_overflow_folding_and_multirest_17_tuplet_eof_flush() {
 #[test]
 fn alternating_dual_meter_and_cross_page_partial_bar_at_remap() {
     // Alternating dual meter `time-3-4 time-2-4` alternates 3.0 and 2.0 beats per measure.
-    let alt = "<schema:full> clef-G-2 time-3-4 time-2-4 half C 4 dot bar half D 4 bar half E 4 dot bar";
+    let alt =
+        "<schema:full> clef-G-2 time-3-4 time-2-4 half C 4 dot bar half D 4 bar half E 4 dot bar";
     let alt_in = mscz::decode::decode_bekern(alt).unwrap();
     let (alt_score, _) = mscz::parse_score(&alt_in).unwrap();
     let wins = alt_score.measure_windows();
@@ -1209,7 +1314,10 @@ fn alternating_dual_meter_and_cross_page_partial_bar_at_remap() {
         !stitched.contains("<sys>") && !stitched.contains("<page>"),
         "empty S1 must be omitted: {stitched}"
     );
-    assert!(stitched.contains("@2 f"), "hoisted @0 must remap to @(1 + 1 + 0) = @2: {stitched}");
+    assert!(
+        stitched.contains("@2 f"),
+        "hoisted @0 must remap to @(1 + 1 + 0) = @2: {stitched}"
+    );
     let dec = mscz::decode::decode_bekern(&stitched).unwrap();
     let (sc, _) = mscz::parse_score(&dec).unwrap();
     assert_eq!(sc.measure_count(), 2);
@@ -1225,7 +1333,9 @@ fn lenient_mode_uses_nominal_rest_padding_and_voice_wrap_while_opt_in_preserves_
     let (len_score, _) = mscz::parse_score(&len_in).unwrap();
     let len_wins = len_score.measure_windows();
     assert_eq!(len_wins.len(), 2);
-    assert!(((len_wins[0].1 - len_wins[0].0) as f64 / len_score.divisions as f64 - 4.0).abs() < 1e-6);
+    assert!(
+        ((len_wins[0].1 - len_wins[0].0) as f64 / len_score.divisions as f64 - 4.0).abs() < 1e-6
+    );
     let mut losses = mscz::LossTable::default();
     let len_xml = mscz::to_musicxml(&len_score, &mut losses);
     assert!(
@@ -1239,10 +1349,13 @@ fn lenient_mode_uses_nominal_rest_padding_and_voice_wrap_while_opt_in_preserves_
     assert!(!mscz::has_errors(&mscz::validate_musicxml(&len_xml)));
 
     // Opt-in preserve_errata=true in lenient mode preserves literal errata isolation.
-    let (err_in, _) = mscz::decode::decode_bekern_with_errata(underfill, false, true, true).unwrap();
+    let (err_in, _) =
+        mscz::decode::decode_bekern_with_errata(underfill, false, true, true).unwrap();
     let (err_score, _) = mscz::parse_score(&err_in).unwrap();
     let err_wins = err_score.measure_windows();
-    assert!(((err_wins[0].1 - err_wins[0].0) as f64 / err_score.divisions as f64 - 3.5).abs() < 1e-6);
+    assert!(
+        ((err_wins[0].1 - err_wins[0].0) as f64 / err_score.divisions as f64 - 3.5).abs() < 1e-6
+    );
     let mut err_losses = mscz::LossTable::default();
     let err_xml = mscz::to_musicxml(&err_score, &mut err_losses);
     assert!(err_xml.contains("printed_meter_mismatch"));
@@ -1309,7 +1422,10 @@ fn split_repeat_half_bar_syncs_bar_start_and_measure_windows_without_wiped_notes
         // Half 2's F4 must NOT be wiped into a measure rest, and m4/m5 must keep G4/A4!
         let measures: Vec<&str> = xml.split("<measure ").skip(1).collect();
         assert_eq!(measures.len(), 5, "{label}: expected 5 XML measures");
-        assert!(measures[0].contains("<step>C</step>"), "{label}: m1 missing C4");
+        assert!(
+            measures[0].contains("<step>C</step>"),
+            "{label}: m1 missing C4"
+        );
         assert!(
             measures[1].contains("<step>D</step>") && measures[1].contains("<step>E</step>"),
             "{label}: m2 missing D4/E4"
@@ -1419,7 +1535,8 @@ fn duplicate_verse_text_lyrics_on_same_notehead_are_deduplicated_in_export() {
             let f = n
                 .full
                 .get_or_insert_with(|| Box::new(mscz::FullNoteExt::default()));
-            f.lyrics.push((1, Some("single".to_string()), "boom".to_string(), false));
+            f.lyrics
+                .push((1, Some("single".to_string()), "boom".to_string(), false));
             f.lyrics.push((1, None, "boom".to_string(), false));
         }
     }
@@ -1573,7 +1690,13 @@ fn harm_and_dir_anchors_and_inline_spans_align_to_exact_note_onset() {
     let c_pos = meas_in[1].find("<root-step>C</root-step>").expect("m2 C");
     let dolce_pos = meas_in[1].find("<words>dolce</words>").expect("m2 dolce");
     let e4_pos = meas_in[1].find("<step>E</step>").expect("m2 E4");
-    assert!(g7_pos < d4_pos && d4_pos < c_pos && c_pos < e4_pos && d4_pos < dolce_pos && dolce_pos < e4_pos);
+    assert!(
+        g7_pos < d4_pos
+            && d4_pos < c_pos
+            && c_pos < e4_pos
+            && d4_pos < dolce_pos
+            && dolce_pos < e4_pos
+    );
     assert!(!mscz::has_errors(&mscz::validate_musicxml(&xml_in)));
 
     // 3. `@k` pointing to a tie-continuation slot in `merge_ties = true` mode snaps to
@@ -1587,7 +1710,11 @@ fn harm_and_dir_anchors_and_inline_spans_align_to_exact_note_onset() {
         .measure_attrs
         .iter()
         .find(|a| a.measure == 2)
-        .is_some_and(|a| a.timed_events.iter().any(|te| te.kind == "harm" && te.value == "G"));
+        .is_some_and(|a| {
+            a.timed_events
+                .iter()
+                .any(|te| te.kind == "harm" && te.value == "G")
+        });
     assert!(
         m2_has_g,
         "harm anchored to swallowed tie-stop @2 must stay on m2 (not teleport to m1): {:?}",
@@ -1686,4 +1813,3 @@ fn multi_staff_short_bar_at_double_or_repeat_is_not_marked_pickup() {
         );
     }
 }
-

@@ -14,13 +14,35 @@
 //! [`wasm_error_ptr`] / [`wasm_error_len`] when the returned length is `0`).
 
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::slice;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
     decode,
+    decode_guards::{
+        compute_dynamic_max_bar_toks, compute_dynamic_max_bar_toks_with_override,
+        detect_repetition_loop, detect_repetition_loop_with_meta, effective_max_bar_toks,
+        evaluate_rewind_gate, should_suppress_early_eos, BarAnchorMonitor, BarErrors,
+        BarRewindConfig, EarlyEosParams, MonitorArena, RepetitionLoopOptions, RewindCandidate,
+        RewindGateInput, VocabMeta,
+    },
+    fsa::{
+        BekernFsa, DecodeSelectOptions, FsaArena, FsaOptions, FsaStateSummary,
+        SelectTokenStatsOptions, VocabIndex,
+    },
+    geometry,
     instrument::{apply_part_names, resolve_score_instruments},
-    is_empty_score_input, pack_mscz, pack_mscz_for_title, parse_score, to_empty_mscx,
-    to_empty_musicxml, to_mscx, to_musicxml,
+    is_empty_score_input, ocr_metadata, ocr_regions, pack_mscz, pack_mscz_for_title, parse_score,
+    sanitize, to_empty_mscx, to_empty_musicxml, to_mscx, to_musicxml,
+    token_class::{
+        self, is_bar_token, is_clef_token, is_group_symbol_or_none, is_header_start, is_key_token,
+        is_time_token, is_transpose_arg,
+    },
 };
 
 thread_local! {
@@ -28,27 +50,44 @@ thread_local! {
     static LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn is_key_token(tok: &str) -> bool {
-    tok.strip_prefix("key")
-        .is_some_and(|r| r.parse::<i32>().is_ok())
+fn ffi_catch<T>(default: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "panic across FFI boundary".to_string()
+            };
+            LAST_RESULT.with(|r| r.borrow_mut().clear());
+            LAST_ERROR.with(|e| *e.borrow_mut() = format!("FFI panic: {msg}").into_bytes());
+            default
+        }
+    }
 }
 
-fn is_header_start(tok: &str) -> bool {
-    tok.starts_with("clef-")
-        || is_key_token(tok)
-        || tok.starts_with("time-")
-        || matches!(
-            tok,
-            "<schema:full>"
-                | "<schema:v1>"
-                | "<schema:v2a>"
-                | "<score_meta>"
-                | "<group>"
-                | "<part>"
-                | "<part_name>"
-                | "<staff-def>"
-                | "<transpose>"
-        )
+fn is_stitch_header_start(tok: &str) -> bool {
+    is_header_start(tok) || matches!(tok, "key-custom-open" | "<tuning-custom>")
+}
+
+fn consume_delimited_span<'a>(sys: &[&'a str], start: usize, closer: &str) -> Vec<&'a str> {
+    let mut span = vec![sys[start]];
+    let mut i = start + 1;
+    while i < sys.len() {
+        let p = sys[i];
+        if p == closer {
+            span.push(p);
+            break;
+        }
+        if is_bar_token(p) || p == "<staff>" || is_text_span_start(p) {
+            break;
+        }
+        span.push(p);
+        i += 1;
+    }
+    span
 }
 
 fn last_non_l3_token<'a>(toks: &[&'a str]) -> (Option<&'a str>, Option<&'a str>) {
@@ -95,14 +134,6 @@ fn last_non_l3_token<'a>(toks: &[&'a str]) -> (Option<&'a str>, Option<&'a str>)
         i += 1;
     }
     (prev, last)
-}
-
-fn is_bar_token(tok: &str) -> bool {
-    tok == "bar"
-        || (tok.starts_with("bar-")
-            && tok != "bar-rest"
-            && tok != "bar-rest-hidden"
-            && tok != "bar-repeat-left")
 }
 
 fn is_text_span_start(tok: &str) -> bool {
@@ -208,14 +239,14 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
 
     let mut out: Vec<&str> = leading_prefix;
     let mut active_clefs: Vec<&str> = Vec::new();
-    let mut active_keys: Vec<Option<&str>> = Vec::new();
+    let mut active_keys: Vec<Option<Vec<&str>>> = Vec::new();
     let mut active_transposes: Vec<Option<(&str, &str)>> = Vec::new();
     let mut active_time: Vec<&str> = Vec::new();
 
     for (sys_idx, (is_page, sys)) in systems.iter().enumerate() {
         let mut idx = 0usize;
         if sys_idx == 0 {
-            while idx < sys.len() && is_header_start(sys[idx]) {
+            while idx < sys.len() && is_stitch_header_start(sys[idx]) {
                 let tok = sys[idx];
                 if matches!(tok, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
                     out.push(tok);
@@ -233,14 +264,11 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                 } else if tok == "<group>" {
                     out.push(tok);
                     idx += 1;
-                    if let Some(&sym) = sys
-                        .get(idx)
-                        .filter(|&&s| matches!(s, "brace" | "bracket" | "barline"))
-                    {
+                    if let Some(&sym) = sys.get(idx).filter(|&&s| is_group_symbol_or_none(s)) {
                         out.push(sym);
                         idx += 1;
                     }
-                } else if tok == "<part>" {
+                } else if tok == "<group-stop>" || tok == "<part>" || tok == "<staff-ossia>" {
                     out.push(tok);
                     idx += 1;
                 } else if tok == "<part_name>" {
@@ -253,13 +281,7 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                             idx += 1;
                             break;
                         }
-                        if matches!(
-                            ptk,
-                            "<group>" | "<part>" | "<staff-def>" | "<transpose>"
-                        ) || ptk.starts_with("clef-")
-                            || ptk.starts_with("time-")
-                            || is_key_token(ptk)
-                        {
+                        if is_stitch_header_start(ptk) {
                             break;
                         }
                         out.push(ptk);
@@ -274,11 +296,20 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                         out.push(ln);
                         idx += 1;
                     }
+                    if sys.get(idx).copied() == Some("<tuning-custom>") {
+                        let span = consume_delimited_span(sys, idx, "</tuning-custom>");
+                        idx += span.len();
+                        out.extend_from_slice(&span);
+                    }
+                } else if tok == "<tuning-custom>" {
+                    let span = consume_delimited_span(sys, idx, "</tuning-custom>");
+                    idx += span.len();
+                    out.extend_from_slice(&span);
                 } else if tok == "<transpose>" {
                     out.push(tok);
                     if let (Some(&dia), Some(&chr)) = (
-                        sys.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
-                        sys.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
+                        sys.get(idx + 1).filter(|&&s| is_transpose_arg(s)),
+                        sys.get(idx + 2).filter(|&&s| is_transpose_arg(s)),
                     ) {
                         out.push(dia);
                         out.push(chr);
@@ -291,25 +322,41 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                     } else {
                         idx += 1;
                     }
-                } else if tok.starts_with("clef-") {
-                    active_clefs.push(tok);
-                    active_keys.push(None);
-                    active_transposes.push(None);
-                    out.push(tok);
-                    idx += 1;
-                } else if is_key_token(tok) {
-                    if let Some(slot) = active_keys.last_mut() {
-                        *slot = Some(tok);
-                    } else {
-                        active_keys.push(Some(tok));
+                } else if is_clef_token(tok) {
+                    if !matches!(tok, "clef-cue" | "clef-after-barline" | "clef-hidden") {
+                        active_clefs.push(tok);
+                        active_keys.push(None);
+                        active_transposes.push(None);
                     }
                     out.push(tok);
                     idx += 1;
-                } else if tok.starts_with("time-") {
+                } else if tok == "key-custom-open" {
+                    let span = consume_delimited_span(sys, idx, "key-custom-close");
+                    idx += span.len();
+                    out.extend_from_slice(&span);
+                    if let Some(slot) = active_keys.last_mut() {
+                        *slot = Some(span);
+                    } else {
+                        active_keys.push(Some(span));
+                    }
+                } else if is_key_token(tok) {
+                    if let Some(slot) = active_keys.last_mut() {
+                        *slot = Some(vec![tok]);
+                    } else {
+                        active_keys.push(Some(vec![tok]));
+                    }
+                    out.push(tok);
+                    idx += 1;
+                } else if tok == "time-open" {
+                    let span = consume_delimited_span(sys, idx, "time-close");
+                    idx += span.len();
+                    out.extend_from_slice(&span);
+                    active_time = span;
+                } else if is_time_token(tok) {
                     let mut pair = vec![tok];
                     out.push(tok);
                     idx += 1;
-                    if let Some(&t2) = sys.get(idx).filter(|s| s.starts_with("time-") && **s != tok) {
+                    if let Some(&t2) = sys.get(idx).filter(|&&s| is_time_token(s) && s != tok) {
                         pair.push(t2);
                         out.push(t2);
                         idx += 1;
@@ -332,13 +379,13 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
             struct SysStaffHdr<'a> {
                 prefix: Vec<&'a str>,
                 clef: Option<&'a str>,
-                key: Option<&'a str>,
+                key: Option<Vec<&'a str>>,
                 transpose: Option<(&'a str, &'a str)>,
             }
             let mut sys_staves: Vec<SysStaffHdr<'_>> = Vec::new();
             let mut pending_prefix: Vec<&str> = Vec::new();
             let mut sys_time: Vec<&str> = Vec::new();
-            while idx < sys.len() && is_header_start(sys[idx]) {
+            while idx < sys.len() && is_stitch_header_start(sys[idx]) {
                 let tok = sys[idx];
                 if matches!(tok, "<schema:full>" | "<schema:v1>" | "<schema:v2a>") {
                     idx += 1;
@@ -354,14 +401,11 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                 } else if tok == "<group>" {
                     pending_prefix.push(tok);
                     idx += 1;
-                    if let Some(&s) = sys
-                        .get(idx)
-                        .filter(|&&s| matches!(s, "brace" | "bracket" | "barline"))
-                    {
+                    if let Some(&s) = sys.get(idx).filter(|&&s| is_group_symbol_or_none(s)) {
                         pending_prefix.push(s);
                         idx += 1;
                     }
-                } else if tok == "<part>" {
+                } else if tok == "<group-stop>" || tok == "<part>" || tok == "<staff-ossia>" {
                     pending_prefix.push(tok);
                     idx += 1;
                 } else if tok == "<part_name>" {
@@ -374,13 +418,7 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                             idx += 1;
                             break;
                         }
-                        if matches!(
-                            ptk,
-                            "<group>" | "<part>" | "<staff-def>" | "<transpose>"
-                        ) || ptk.starts_with("clef-")
-                            || ptk.starts_with("time-")
-                            || is_key_token(ptk)
-                        {
+                        if is_stitch_header_start(ptk) {
                             break;
                         }
                         pending_prefix.push(ptk);
@@ -395,10 +433,19 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                         pending_prefix.push(ln);
                         idx += 1;
                     }
+                    if sys.get(idx).copied() == Some("<tuning-custom>") {
+                        let span = consume_delimited_span(sys, idx, "</tuning-custom>");
+                        idx += span.len();
+                        pending_prefix.extend_from_slice(&span);
+                    }
+                } else if tok == "<tuning-custom>" {
+                    let span = consume_delimited_span(sys, idx, "</tuning-custom>");
+                    idx += span.len();
+                    pending_prefix.extend_from_slice(&span);
                 } else if tok == "<transpose>" {
                     if let (Some(&dia), Some(&chr)) = (
-                        sys.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
-                        sys.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
+                        sys.get(idx + 1).filter(|&&s| is_transpose_arg(s)),
+                        sys.get(idx + 2).filter(|&&s| is_transpose_arg(s)),
                     ) {
                         if let Some(last) = sys_staves.last_mut() {
                             last.transpose = Some((dia, chr));
@@ -414,30 +461,53 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                     } else {
                         idx += 1;
                     }
-                } else if tok.starts_with("clef-") {
-                    sys_staves.push(SysStaffHdr {
-                        prefix: std::mem::take(&mut pending_prefix),
-                        clef: Some(tok),
-                        key: None,
-                        transpose: None,
-                    });
-                    idx += 1;
-                } else if is_key_token(tok) {
-                    if let Some(last) = sys_staves.last_mut() {
-                        last.key = Some(tok);
+                } else if is_clef_token(tok) {
+                    if matches!(tok, "clef-cue" | "clef-after-barline" | "clef-hidden") {
+                        pending_prefix.push(tok);
                     } else {
                         sys_staves.push(SysStaffHdr {
                             prefix: std::mem::take(&mut pending_prefix),
-                            clef: None,
-                            key: Some(tok),
+                            clef: Some(tok),
+                            key: None,
                             transpose: None,
                         });
                     }
                     idx += 1;
-                } else if tok.starts_with("time-") {
+                } else if tok == "key-custom-open" {
+                    let span = consume_delimited_span(sys, idx, "key-custom-close");
+                    idx += span.len();
+                    if let Some(last) = sys_staves.last_mut() {
+                        last.key = Some(span);
+                    } else {
+                        sys_staves.push(SysStaffHdr {
+                            prefix: std::mem::take(&mut pending_prefix),
+                            clef: None,
+                            key: Some(span),
+                            transpose: None,
+                        });
+                    }
+                } else if is_key_token(tok) {
+                    if let Some(last) = sys_staves.last_mut() {
+                        last.key = Some(vec![tok]);
+                    } else {
+                        sys_staves.push(SysStaffHdr {
+                            prefix: std::mem::take(&mut pending_prefix),
+                            clef: None,
+                            key: Some(vec![tok]),
+                            transpose: None,
+                        });
+                    }
+                    idx += 1;
+                } else if tok == "time-open" {
+                    let span = consume_delimited_span(sys, idx, "time-close");
+                    idx += span.len();
+                    if sys_time.is_empty() {
+                        sys_time = span;
+                    }
+                } else if is_time_token(tok) {
                     let mut pair = vec![tok];
                     idx += 1;
-                    if let Some(&t2) = sys.get(idx).filter(|s| s.starts_with("time-") && **s != tok) {
+                    if let Some(&t2) = sys.get(idx).filter(|&&s| is_time_token(s) && s != tok) {
                         pair.push(t2);
                         idx += 1;
                     }
@@ -464,8 +534,8 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                     if let Some(c) = sh.clef {
                         out.push(c);
                     }
-                    if let Some(k) = sh.key {
-                        out.push(k);
+                    if let Some(ref k) = sh.key {
+                        out.extend_from_slice(k);
                     }
                     if st == 0 && time_changed {
                         out.extend_from_slice(&sys_time);
@@ -496,13 +566,18 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
 
                 for (st, sh) in sys_staves.iter().enumerate() {
                     let c_chg = sh.clef.is_some_and(|c| active_clefs[st] != c);
-                    let k_chg = sh.key.is_some_and(|k| active_keys[st] != Some(k));
-                    let tr_chg = sh.transpose.is_some_and(|tr| active_transposes[st] != Some(tr));
+                    let k_chg = sh
+                        .key
+                        .as_ref()
+                        .is_some_and(|k| active_keys[st].as_ref() != Some(k));
+                    let tr_chg = sh
+                        .transpose
+                        .is_some_and(|tr| active_transposes[st] != Some(tr));
                     if let Some(c) = sh.clef {
                         active_clefs[st] = c;
                     }
-                    if let Some(k) = sh.key {
-                        active_keys[st] = Some(k);
+                    if let Some(ref k) = sh.key {
+                        active_keys[st] = Some(k.clone());
                     }
                     if let Some(tr) = sh.transpose {
                         active_transposes[st] = Some(tr);
@@ -525,8 +600,8 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                             out.extend_from_slice(&sh.prefix);
                         }
                         out.push(active_clefs[st]);
-                        if let Some(k) = active_keys[st] {
-                            out.push(k);
+                        if let Some(ref k) = active_keys[st] {
+                            out.extend_from_slice(k);
                         }
                         if st == 0 && time_changed {
                             out.extend_from_slice(&sys_time);
@@ -544,8 +619,8 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                         }
                     }
                     if staff0_key_changed {
-                        if let Some(k) = sys_staves.first().and_then(|s| s.key) {
-                            out.push(k);
+                        if let Some(k) = sys_staves.first().and_then(|s| s.key.as_ref()) {
+                            out.extend_from_slice(k);
                         }
                     }
                     if time_changed {
@@ -589,7 +664,9 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                 body_staff = 0;
             } else if tok == "<staff>" {
                 body_staff += 1;
-            } else if tok.starts_with("clef-") {
+            } else if is_clef_token(tok)
+                && !matches!(tok, "clef-cue" | "clef-after-barline" | "clef-hidden")
+            {
                 if body_staff >= active_clefs.len() {
                     active_clefs.resize(body_staff + 1, "clef-G-2");
                 }
@@ -600,16 +677,36 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                 if active_transposes.len() < active_clefs.len() {
                     active_transposes.resize(active_clefs.len(), None);
                 }
+            } else if tok == "key-custom-open" {
+                let span = consume_delimited_span(sys, idx, "key-custom-close");
+                idx += span.len();
+                out.extend_from_slice(&span);
+                if body_staff >= active_keys.len() {
+                    active_keys.resize(body_staff + 1, None);
+                }
+                active_keys[body_staff] = Some(span);
+                continue;
             } else if is_key_token(tok) {
                 if body_staff >= active_keys.len() {
                     active_keys.resize(body_staff + 1, None);
                 }
-                active_keys[body_staff] = Some(tok);
-            } else if tok.starts_with("time-") {
+                active_keys[body_staff] = Some(vec![tok]);
+            } else if tok == "<tuning-custom>" {
+                let span = consume_delimited_span(sys, idx, "</tuning-custom>");
+                idx += span.len();
+                out.extend_from_slice(&span);
+                continue;
+            } else if tok == "time-open" {
+                let span = consume_delimited_span(sys, idx, "time-close");
+                idx += span.len();
+                out.extend_from_slice(&span);
+                active_time = span;
+                continue;
+            } else if is_time_token(tok) {
                 let mut pair = vec![tok];
                 out.push(tok);
                 idx += 1;
-                if let Some(&t2) = sys.get(idx).filter(|s| s.starts_with("time-") && **s != tok) {
+                if let Some(&t2) = sys.get(idx).filter(|&&s| is_time_token(s) && s != tok) {
                     pair.push(t2);
                     out.push(t2);
                     idx += 1;
@@ -618,8 +715,8 @@ pub fn stitch_uni_bekern(raw: &str) -> String {
                 continue;
             } else if tok == "<transpose>" {
                 if let (Some(&dia), Some(&chr)) = (
-                    sys.get(idx + 1).filter(|s| s.parse::<i32>().is_ok()),
-                    sys.get(idx + 2).filter(|s| s.parse::<i32>().is_ok()),
+                    sys.get(idx + 1).filter(|&&s| is_transpose_arg(s)),
+                    sys.get(idx + 2).filter(|&&s| is_transpose_arg(s)),
                 ) {
                     if body_staff >= active_transposes.len() {
                         active_transposes.resize(body_staff + 1, None);
@@ -682,25 +779,60 @@ impl ScoreMetadata {
     }
 
     pub fn apply_to(&self, input: &mut crate::ScoreInput) {
-        if let Some(v) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             input.title = Some(v.to_string());
         }
-        if let Some(v) = self.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             input.subtitle = Some(v.to_string());
         }
-        if let Some(v) = self.composer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .composer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             input.composer = Some(v.to_string());
         }
-        if let Some(v) = self.lyricist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .lyricist
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             input.lyricist = Some(v.to_string());
         }
-        if let Some(v) = self.arranger.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .arranger
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             input.arranger = Some(v.to_string());
         }
-        if let Some(v) = self.copyright.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .copyright
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             input.copyright = Some(v.to_string());
         }
-        if let Some(v) = self.page_number.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .page_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             input.page_number = Some(v.to_string());
         }
     }
@@ -931,12 +1063,14 @@ unsafe fn read_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<&'a str, Strin
 /// Allocate `len` bytes in WASM linear memory for host-to-WASM string passing.
 #[no_mangle]
 pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
-    let size = len.max(1);
-    let Ok(layout) = std::alloc::Layout::from_size_align(size, 1) else {
-        return std::ptr::null_mut();
-    };
-    // SAFETY: `size >= 1` and `align == 1` is a valid non-zero layout.
-    unsafe { std::alloc::alloc(layout) }
+    ffi_catch(std::ptr::null_mut(), || {
+        let size = len.max(1);
+        let Ok(layout) = std::alloc::Layout::from_size_align(size, 1) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: `size >= 1` and `align == 1` is a valid non-zero layout.
+        unsafe { std::alloc::alloc(layout) }
+    })
 }
 
 /// Free a buffer previously allocated by [`wasm_alloc`].
@@ -945,19 +1079,23 @@ pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
 /// `ptr` must have been returned by `wasm_alloc(len)` and not already freed.
 #[no_mangle]
 pub unsafe extern "C" fn wasm_free(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() {
-        let size = len.max(1);
-        if let Ok(layout) = std::alloc::Layout::from_size_align(size, 1) {
-            std::alloc::dealloc(ptr, layout);
+    ffi_catch((), || {
+        if !ptr.is_null() {
+            let size = len.max(1);
+            if let Ok(layout) = std::alloc::Layout::from_size_align(size, 1) {
+                std::alloc::dealloc(ptr, layout);
+            }
         }
-    }
+    });
 }
 
 /// Release any heap capacity retained by the thread-local result and error buffers.
 #[no_mangle]
 pub extern "C" fn wasm_clear() {
-    LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
-    LAST_ERROR.with(|e| *e.borrow_mut() = Vec::new());
+    ffi_catch((), || {
+        LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
+        LAST_ERROR.with(|e| *e.borrow_mut() = Vec::new());
+    });
 }
 
 /// Convert UTF-8 `bekern+` text (and optional UTF-8 `title`) into `.mscz` bytes.
@@ -973,19 +1111,21 @@ pub unsafe extern "C" fn bekern_to_mscz(
     title_ptr: *const u8,
     title_len: usize,
 ) -> usize {
-    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let title = match read_utf8_arg(title_ptr, title_len) {
-        Ok(s) if !s.is_empty() => Some(s),
-        Ok(_) => None,
-        Err(e) => return set_error(e),
-    };
-    match compile_bekern_to_mscz(bekern, title) {
-        Ok(bytes) => set_result(bytes),
-        Err(e) => set_error(e),
-    }
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let title = match read_utf8_arg(title_ptr, title_len) {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return set_error(e),
+        };
+        match compile_bekern_to_mscz(bekern, title) {
+            Ok(bytes) => set_result(bytes),
+            Err(e) => set_error(e),
+        }
+    })
 }
 
 /// Convert UTF-8 `bekern+` text with optional `title`, comma-separated `part_names`,
@@ -1005,29 +1145,31 @@ pub unsafe extern "C" fn bekern_to_mscz_with_meta(
     hint_ptr: *const u8,
     hint_len: usize,
 ) -> usize {
-    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let title = match read_utf8_arg(title_ptr, title_len) {
-        Ok(s) if !s.is_empty() => Some(s),
-        Ok(_) => None,
-        Err(e) => return set_error(e),
-    };
-    let part_names = match read_utf8_arg(part_names_ptr, part_names_len) {
-        Ok(s) if !s.is_empty() => Some(s),
-        Ok(_) => None,
-        Err(e) => return set_error(e),
-    };
-    let hint = match read_utf8_arg(hint_ptr, hint_len) {
-        Ok(s) if !s.is_empty() => Some(s),
-        Ok(_) => None,
-        Err(e) => return set_error(e),
-    };
-    match compile_bekern_to_mscz_with_meta(bekern, title, part_names, hint) {
-        Ok(bytes) => set_result(bytes),
-        Err(e) => set_error(e),
-    }
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let title = match read_utf8_arg(title_ptr, title_len) {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return set_error(e),
+        };
+        let part_names = match read_utf8_arg(part_names_ptr, part_names_len) {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return set_error(e),
+        };
+        let hint = match read_utf8_arg(hint_ptr, hint_len) {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return set_error(e),
+        };
+        match compile_bekern_to_mscz_with_meta(bekern, title, part_names, hint) {
+            Ok(bytes) => set_result(bytes),
+            Err(e) => set_error(e),
+        }
+    })
 }
 
 /// Convert UTF-8 `bekern+` text (and optional UTF-8 `title`) into MusicXML 3.1 UTF-8 bytes.
@@ -1042,19 +1184,21 @@ pub unsafe extern "C" fn bekern_to_musicxml(
     title_ptr: *const u8,
     title_len: usize,
 ) -> usize {
-    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let title = match read_utf8_arg(title_ptr, title_len) {
-        Ok(s) if !s.is_empty() => Some(s),
-        Ok(_) => None,
-        Err(e) => return set_error(e),
-    };
-    match compile_bekern_to_musicxml(bekern, title) {
-        Ok(xml) => set_result(xml.into_bytes()),
-        Err(e) => set_error(e),
-    }
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let title = match read_utf8_arg(title_ptr, title_len) {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return set_error(e),
+        };
+        match compile_bekern_to_musicxml(bekern, title) {
+            Ok(xml) => set_result(xml.into_bytes()),
+            Err(e) => set_error(e),
+        }
+    })
 }
 
 fn frame_mscz_and_musicxml(mscz: Vec<u8>, xml: String) -> usize {
@@ -1086,19 +1230,21 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml(
     title_ptr: *const u8,
     title_len: usize,
 ) -> usize {
-    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let title = match read_utf8_arg(title_ptr, title_len) {
-        Ok(s) if !s.is_empty() => Some(s),
-        Ok(_) => None,
-        Err(e) => return set_error(e),
-    };
-    match compile_bekern_to_mscz_and_musicxml(bekern, title) {
-        Ok((mscz, xml)) => frame_mscz_and_musicxml(mscz, xml),
-        Err(e) => set_error(e),
-    }
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let title = match read_utf8_arg(title_ptr, title_len) {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return set_error(e),
+        };
+        match compile_bekern_to_mscz_and_musicxml(bekern, title) {
+            Ok((mscz, xml)) => frame_mscz_and_musicxml(mscz, xml),
+            Err(e) => set_error(e),
+        }
+    })
 }
 
 /// Lenient single-pass `bekern+` -> framed `(mscz_len_le_u32 || mscz_bytes || musicxml_utf8)`.
@@ -1113,19 +1259,21 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_lenient(
     title_ptr: *const u8,
     title_len: usize,
 ) -> usize {
-    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let title = match read_utf8_arg(title_ptr, title_len) {
-        Ok(s) if !s.is_empty() => Some(s),
-        Ok(_) => None,
-        Err(e) => return set_error(e),
-    };
-    match compile_bekern_to_mscz_and_musicxml_lenient(bekern, title) {
-        Ok((mscz, xml)) => frame_mscz_and_musicxml(mscz, xml),
-        Err(e) => set_error(e),
-    }
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let title = match read_utf8_arg(title_ptr, title_len) {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return set_error(e),
+        };
+        match compile_bekern_to_mscz_and_musicxml_lenient(bekern, title) {
+            Ok((mscz, xml)) => frame_mscz_and_musicxml(mscz, xml),
+            Err(e) => set_error(e),
+        }
+    })
 }
 
 /// Compile `bekern+` with `key=value\n` UTF-8 metadata block into framed
@@ -1141,19 +1289,21 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_with_metadata(
     meta_kv_len: usize,
     lenient: u32,
 ) -> usize {
-    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let meta_kv = match read_utf8_arg(meta_kv_ptr, meta_kv_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let metadata = ScoreMetadata::from_kv_lines(meta_kv);
-    match compile_bekern_to_mscz_and_musicxml_with_metadata(bekern, &metadata, lenient != 0) {
-        Ok((mscz, xml)) => frame_mscz_and_musicxml(mscz, xml),
-        Err(e) => set_error(e),
-    }
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let meta_kv = match read_utf8_arg(meta_kv_ptr, meta_kv_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let metadata = ScoreMetadata::from_kv_lines(meta_kv);
+        match compile_bekern_to_mscz_and_musicxml_with_metadata(bekern, &metadata, lenient != 0) {
+            Ok((mscz, xml)) => frame_mscz_and_musicxml(mscz, xml),
+            Err(e) => set_error(e),
+        }
+    })
 }
 
 fn format_measure_map_meta_json(
@@ -1162,9 +1312,8 @@ fn format_measure_map_meta_json(
     measure_index_map: &[decode::MeasureIndexMapEntry],
 ) -> String {
     use std::fmt::Write as _;
-    let mut out = String::with_capacity(
-        64 + staff_to_xml_part.len() * 4 + measure_index_map.len() * 112,
-    );
+    let mut out =
+        String::with_capacity(64 + staff_to_xml_part.len() * 4 + measure_index_map.len() * 112);
     let _ = write!(
         out,
         "{{\"used_lenient\":{used_lenient},\"staff_to_xml_part\":["
@@ -1230,8 +1379,7 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2(
     let staff_to_xml = crate::staff_to_xml_part(&score.parts);
     let windows_len = score.measure_windows().len();
     let parts_len = score.parts.len();
-    measure_index_map
-        .retain(|e| e.staff_index < parts_len && e.measure_list_index < windows_len);
+    measure_index_map.retain(|e| e.staff_index < parts_len && e.measure_list_index < windows_len);
     let mscx = to_mscx(&score, &mut losses);
     let mscz = pack_mscz(&score, &mscx)?;
     let xml = to_musicxml(&score, &mut losses);
@@ -1276,21 +1424,24 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_with_metadata_v2(
     meta_kv_len: usize,
     lenient: u32,
 ) -> usize {
-    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let meta_kv = match read_utf8_arg(meta_kv_ptr, meta_kv_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let metadata = ScoreMetadata::from_kv_lines(meta_kv);
-    match compile_bekern_to_mscz_and_musicxml_with_metadata_v2(bekern, &metadata, lenient != 0) {
-        Ok((mscz, xml, meta_json)) => {
-            frame_mscz_and_musicxml_with_metadata_v2(mscz, xml, meta_json)
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let meta_kv = match read_utf8_arg(meta_kv_ptr, meta_kv_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let metadata = ScoreMetadata::from_kv_lines(meta_kv);
+        match compile_bekern_to_mscz_and_musicxml_with_metadata_v2(bekern, &metadata, lenient != 0)
+        {
+            Ok((mscz, xml, meta_json)) => {
+                frame_mscz_and_musicxml_with_metadata_v2(mscz, xml, meta_json)
+            }
+            Err(e) => set_error(e),
         }
-        Err(e) => set_error(e),
-    }
+    })
 }
 
 /// Validate UTF-8 `bekern+` syntax without serializing `.mscx`/MusicXML/ZIP.
@@ -1300,27 +1451,26 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_with_metadata_v2(
 /// # Safety
 /// `bekern_ptr` must be valid for `bekern_len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn validate_bekern_syntax(
-    bekern_ptr: *const u8,
-    bekern_len: usize,
-) -> u32 {
-    let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
-        Ok(s) => s,
-        Err(e) => {
-            set_error(e);
-            return 0;
+pub unsafe extern "C" fn validate_bekern_syntax(bekern_ptr: *const u8, bekern_len: usize) -> u32 {
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        match validate_bekern_syntax_str(bekern) {
+            Ok(()) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                1
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
         }
-    };
-    match validate_bekern_syntax_str(bekern) {
-        Ok(()) => {
-            LAST_ERROR.with(|e| e.borrow_mut().clear());
-            1
-        }
-        Err(e) => {
-            set_error(e);
-            0
-        }
-    }
+    })
 }
 
 /// Stitch newline-separated per-page `bekern+` streams into a single `<page>`-joined
@@ -1330,20 +1480,19 @@ pub unsafe extern "C" fn validate_bekern_syntax(
 /// # Safety
 /// `pages_ptr` must be valid for `pages_len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn stitch_pages_bekern(
-    pages_ptr: *const u8,
-    pages_len: usize,
-) -> usize {
-    let raw = match read_utf8_arg(pages_ptr, pages_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let pages: Vec<&str> = raw.split('\n').collect();
-    let stitched = crate::bekern::stitch_pages_bekern(&pages);
-    if stitched.is_empty() {
-        return set_error("empty bekern pages".to_string());
-    }
-    set_result(stitched.into_bytes())
+pub unsafe extern "C" fn stitch_pages_bekern(pages_ptr: *const u8, pages_len: usize) -> usize {
+    ffi_catch(0, || {
+        let raw = match read_utf8_arg(pages_ptr, pages_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let pages: Vec<&str> = raw.split('\n').collect();
+        let stitched = crate::bekern::stitch_pages_bekern(&pages);
+        if stitched.is_empty() {
+            return set_error("empty bekern pages".to_string());
+        }
+        set_result(stitched.into_bytes())
+    })
 }
 
 /// Zero-dependency recursive-descent parser for opt-in `overlay_json`.
@@ -1426,19 +1575,18 @@ impl<'a> OverlayJsonParser<'a> {
                                 let low = self.parse_hex4()?;
                                 if (0xDC00..=0xDFFF).contains(&low) {
                                     let combined = 0x10000
-                                        + (((code as u32 - 0xD800) << 10)
-                                            | (low as u32 - 0xDC00));
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                                     if let Some(ch) = char::from_u32(combined) {
                                         out.push(ch);
                                     }
                                 } else {
                                     return Err(
-                                        "invalid overlay JSON: invalid low surrogate".to_string(),
+                                        "invalid overlay JSON: invalid low surrogate".to_string()
                                     );
                                 }
                             } else {
                                 return Err(
-                                    "invalid overlay JSON: unpaired high surrogate".to_string(),
+                                    "invalid overlay JSON: unpaired high surrogate".to_string()
                                 );
                             }
                         } else if let Some(ch) = char::from_u32(code as u32) {
@@ -1717,7 +1865,9 @@ impl<'a> OverlayJsonParser<'a> {
         })
     }
 
-    fn parse_annotation_array(&mut self) -> Result<Vec<crate::MeasureUncertaintyAnnotation>, String> {
+    fn parse_annotation_array(
+        &mut self,
+    ) -> Result<Vec<crate::MeasureUncertaintyAnnotation>, String> {
         self.expect_byte(b'[')?;
         self.skip_ws();
         let mut anns = Vec::new();
@@ -1824,11 +1974,11 @@ fn expand_overlay_to_staves(
                 // every matching staff whose `full.part_index == Some(flatPartIndex)`
                 // (defaulting to `score_part_idx` when `part_index` is `None`).
                 for (score_part_idx, part) in parts.iter().enumerate() {
-                    let part_ordinal = part
-                        .full
-                        .as_deref()
-                        .and_then(|f| f.part_index)
-                        .unwrap_or(score_part_idx as u32) as usize;
+                    let part_ordinal =
+                        part.full
+                            .as_deref()
+                            .and_then(|f| f.part_index)
+                            .unwrap_or(score_part_idx as u32) as usize;
                     if part_ordinal == ann.part_index {
                         expanded.push(crate::MeasureUncertaintyAnnotation {
                             part_index: score_part_idx,
@@ -2002,27 +2152,29 @@ pub unsafe extern "C" fn musicxml_to_mscz_annotated(
     meta_kv_ptr: *const u8,
     meta_kv_len: usize,
 ) -> usize {
-    let xml = match read_utf8_arg(xml_ptr, xml_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let overlay_json = match read_utf8_arg(overlay_json_ptr, overlay_json_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let meta_kv = match read_utf8_arg(meta_kv_ptr, meta_kv_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
-    };
-    let overlay = match parse_uncertainty_overlay_json(overlay_json) {
-        Ok(ov) => ov,
-        Err(e) => return set_error(e),
-    };
-    let metadata = ScoreMetadata::from_kv_lines(meta_kv);
-    match compile_musicxml_to_mscz_annotated(xml, &overlay, &metadata) {
-        Ok(bytes) => set_result(bytes),
-        Err(e) => set_error(e),
-    }
+    ffi_catch(0, || {
+        let xml = match read_utf8_arg(xml_ptr, xml_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let overlay_json = match read_utf8_arg(overlay_json_ptr, overlay_json_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let meta_kv = match read_utf8_arg(meta_kv_ptr, meta_kv_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let overlay = match parse_uncertainty_overlay_json(overlay_json) {
+            Ok(ov) => ov,
+            Err(e) => return set_error(e),
+        };
+        let metadata = ScoreMetadata::from_kv_lines(meta_kv);
+        match compile_musicxml_to_mscz_annotated(xml, &overlay, &metadata) {
+            Ok(bytes) => set_result(bytes),
+            Err(e) => set_error(e),
+        }
+    })
 }
 
 /// Convert UTF-8 MusicXML 3.1 text (and optional UTF-8 `title`) into native `.mscz` bytes.
@@ -2037,19 +2189,1918 @@ pub unsafe extern "C" fn musicxml_to_mscz(
     title_ptr: *const u8,
     title_len: usize,
 ) -> usize {
-    let xml = match read_utf8_arg(xml_ptr, xml_len) {
-        Ok(s) => s,
-        Err(e) => return set_error(e),
+    ffi_catch(0, || {
+        let xml = match read_utf8_arg(xml_ptr, xml_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let title = match read_utf8_arg(title_ptr, title_len) {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return set_error(e),
+        };
+        match compile_musicxml_to_mscz(xml, title) {
+            Ok(bytes) => set_result(bytes),
+            Err(e) => set_error(e),
+        }
+    })
+}
+
+/// Protocol ABI version exported by this `mscz` WASM/FFI binary.
+#[no_mangle]
+pub extern "C" fn mscz_abi_version() -> u32 {
+    2
+}
+
+// ---------------------------------------------------------------------------
+// Thread-Safe / WASM-Safe Arenas & Content-Hashed Vocabulary Caches
+// ---------------------------------------------------------------------------
+
+fn hash_vocab_tokens(tokens: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
     };
-    let title = match read_utf8_arg(title_ptr, title_len) {
-        Ok(s) if !s.is_empty() => Some(s),
-        Ok(_) => None,
-        Err(e) => return set_error(e),
-    };
-    match compile_musicxml_to_mscz(xml, title) {
-        Ok(bytes) => set_result(bytes),
-        Err(e) => set_error(e),
+    mix(&mut h, &(tokens.len() as u64).to_le_bytes());
+    for tok in tokens {
+        mix(&mut h, &(tok.len() as u64).to_le_bytes());
+        mix(&mut h, tok.as_bytes());
     }
+    h
+}
+
+fn vocab_index_matches(idx: &VocabIndex, tokens: &[String]) -> bool {
+    idx.len() == tokens.len()
+        && tokens
+            .iter()
+            .enumerate()
+            .all(|(i, t)| idx.token(i) == Some(t.as_str()))
+}
+
+fn vocab_meta_matches(meta: &VocabMeta, tokens: &[String]) -> bool {
+    meta.len() == tokens.len()
+        && tokens
+            .iter()
+            .enumerate()
+            .all(|(i, t)| meta.token_str(i as u32) == t.as_str())
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static FSA_ARENA: RefCell<FsaArena> = RefCell::new(FsaArena::new());
+    static MONITOR_ARENA: RefCell<MonitorArena> = RefCell::new(MonitorArena::new());
+    static VOCAB_INDEX_CACHE: RefCell<HashMap<u64, Vec<Arc<VocabIndex>>>> =
+        RefCell::new(HashMap::new());
+    static VOCAB_META_CACHE: RefCell<HashMap<u64, Vec<Arc<VocabMeta>>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static FSA_ARENA: OnceLock<Mutex<FsaArena>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static MONITOR_ARENA: OnceLock<Mutex<MonitorArena>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static VOCAB_INDEX_CACHE: OnceLock<Mutex<HashMap<u64, Vec<Arc<VocabIndex>>>>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static VOCAB_META_CACHE: OnceLock<Mutex<HashMap<u64, Vec<Arc<VocabMeta>>>>> = OnceLock::new();
+
+fn with_fsa_arena<R>(f: impl FnOnce(&mut FsaArena) -> R) -> R {
+    #[cfg(target_arch = "wasm32")]
+    {
+        FSA_ARENA.with(|cell| f(&mut cell.borrow_mut()))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mutex = FSA_ARENA.get_or_init(|| Mutex::new(FsaArena::new()));
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}
+
+fn with_monitor_arena<R>(f: impl FnOnce(&mut MonitorArena) -> R) -> R {
+    #[cfg(target_arch = "wasm32")]
+    {
+        MONITOR_ARENA.with(|cell| f(&mut cell.borrow_mut()))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mutex = MONITOR_ARENA.get_or_init(|| Mutex::new(MonitorArena::new()));
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}
+
+fn get_or_build_vocab_index(tokens: &[String]) -> Result<Arc<VocabIndex>, String> {
+    let h = hash_vocab_tokens(tokens);
+    let find_cached = |map: &HashMap<u64, Vec<Arc<VocabIndex>>>| -> Option<Arc<VocabIndex>> {
+        map.get(&h).and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|v| vocab_index_matches(v, tokens))
+                .cloned()
+        })
+    };
+    #[cfg(target_arch = "wasm32")]
+    if let Some(hit) = VOCAB_INDEX_CACHE.with(|c| find_cached(&c.borrow())) {
+        return Ok(hit);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(hit) = {
+        let m = VOCAB_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        find_cached(&guard)
+    } {
+        return Ok(hit);
+    }
+
+    let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let built = VocabIndex::from_tokens(&refs)?;
+    #[cfg(target_arch = "wasm32")]
+    VOCAB_INDEX_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        let bucket = map.entry(h).or_default();
+        if !bucket.iter().any(|v| vocab_index_matches(v, tokens)) {
+            bucket.push(Arc::clone(&built));
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let m = VOCAB_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = m.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = map.entry(h).or_default();
+        if !bucket.iter().any(|v| vocab_index_matches(v, tokens)) {
+            bucket.push(Arc::clone(&built));
+        }
+    }
+    Ok(built)
+}
+
+fn get_or_build_vocab_meta(tokens: &[String]) -> Arc<VocabMeta> {
+    let h = hash_vocab_tokens(tokens);
+    let find_cached = |map: &HashMap<u64, Vec<Arc<VocabMeta>>>| -> Option<Arc<VocabMeta>> {
+        map.get(&h).and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|v| vocab_meta_matches(v, tokens))
+                .cloned()
+        })
+    };
+    #[cfg(target_arch = "wasm32")]
+    if let Some(hit) = VOCAB_META_CACHE.with(|c| find_cached(&c.borrow())) {
+        return hit;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(hit) = {
+        let m = VOCAB_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        find_cached(&guard)
+    } {
+        return hit;
+    }
+
+    let built = Arc::new(VocabMeta::from_tokens(tokens));
+    #[cfg(target_arch = "wasm32")]
+    VOCAB_META_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        let bucket = map.entry(h).or_default();
+        if !bucket.iter().any(|v| vocab_meta_matches(v, tokens)) {
+            bucket.push(Arc::clone(&built));
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let m = VOCAB_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = m.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = map.entry(h).or_default();
+        if !bucket.iter().any(|v| vocab_meta_matches(v, tokens)) {
+            bucket.push(Arc::clone(&built));
+        }
+    }
+    built
+}
+
+unsafe fn read_f32_slice<'a>(ptr: *const f32, len: usize) -> Result<&'a [f32], String> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err("null f32 input pointer".to_string());
+    }
+    if !(ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+        return Err("unaligned f32 input pointer".to_string());
+    }
+    Ok(slice::from_raw_parts(ptr, len))
+}
+
+unsafe fn read_u8_mut_slice<'a>(ptr: *mut u8, len: usize) -> Result<&'a mut [u8], String> {
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    if ptr.is_null() {
+        return Err("null mutable output pointer".to_string());
+    }
+    Ok(slice::from_raw_parts_mut(ptr, len))
+}
+
+// ---------------------------------------------------------------------------
+// JSON DTOs for C-ABI Endpoints
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct FsaOptionsDto {
+    strict: bool,
+    #[serde(alias = "allowPercussionTab")]
+    allow_percussion_tab: bool,
+    #[serde(alias = "maxTupletDepth")]
+    max_tuplet_depth: usize,
+    #[serde(alias = "enforceDeclaredStaffCap")]
+    enforce_declared_staff_cap: bool,
+    #[serde(alias = "enforceChordOrder")]
+    enforce_chord_order: bool,
+    #[serde(alias = "allowLegacyHarm")]
+    allow_legacy_harm: bool,
+    #[serde(alias = "banV5TempoWords")]
+    ban_v5_tempo_words: bool,
+    #[serde(alias = "syntaxOnly")]
+    syntax_only: bool,
+}
+
+impl Default for FsaOptionsDto {
+    fn default() -> Self {
+        let d = FsaOptions::default();
+        Self {
+            strict: d.strict,
+            allow_percussion_tab: d.allow_percussion_tab,
+            max_tuplet_depth: d.max_tuplet_depth,
+            enforce_declared_staff_cap: d.enforce_declared_staff_cap,
+            enforce_chord_order: d.enforce_chord_order,
+            allow_legacy_harm: d.allow_legacy_harm,
+            ban_v5_tempo_words: d.ban_v5_tempo_words,
+            syntax_only: d.syntax_only,
+        }
+    }
+}
+
+impl From<FsaOptionsDto> for FsaOptions {
+    fn from(d: FsaOptionsDto) -> Self {
+        Self {
+            strict: d.strict,
+            allow_percussion_tab: d.allow_percussion_tab,
+            max_tuplet_depth: d.max_tuplet_depth,
+            enforce_declared_staff_cap: d.enforce_declared_staff_cap,
+            enforce_chord_order: d.enforce_chord_order,
+            allow_legacy_harm: d.allow_legacy_harm,
+            ban_v5_tempo_words: d.ban_v5_tempo_words,
+            syntax_only: d.syntax_only,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct DecodeSelectOptionsDto {
+    #[serde(alias = "textGateProb")]
+    text_gate_prob: Option<f32>,
+    #[serde(alias = "modeGateConfThresh")]
+    mode_gate_conf_thresh: f32,
+    #[serde(alias = "curLen")]
+    cur_len: Option<usize>,
+    #[serde(alias = "maxLen")]
+    max_len: Option<usize>,
+}
+
+impl Default for DecodeSelectOptionsDto {
+    fn default() -> Self {
+        let d = DecodeSelectOptions::default();
+        Self {
+            text_gate_prob: d.text_gate_prob,
+            mode_gate_conf_thresh: d.mode_gate_conf_thresh,
+            cur_len: d.cur_len,
+            max_len: d.max_len,
+        }
+    }
+}
+
+impl From<DecodeSelectOptionsDto> for DecodeSelectOptions {
+    fn from(d: DecodeSelectOptionsDto) -> Self {
+        Self {
+            text_gate_prob: d.text_gate_prob,
+            mode_gate_conf_thresh: d.mode_gate_conf_thresh,
+            cur_len: d.cur_len,
+            max_len: d.max_len,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct SelectTokenStatsOptionsDto {
+    #[serde(alias = "tLogit")]
+    t_logit: f32,
+    #[serde(alias = "collectCandDeltas")]
+    collect_cand_deltas: bool,
+}
+
+impl Default for SelectTokenStatsOptionsDto {
+    fn default() -> Self {
+        let d = SelectTokenStatsOptions::default();
+        Self {
+            t_logit: d.t_logit,
+            collect_cand_deltas: d.collect_cand_deltas,
+        }
+    }
+}
+
+impl From<SelectTokenStatsOptionsDto> for SelectTokenStatsOptions {
+    fn from(d: SelectTokenStatsOptionsDto) -> Self {
+        Self {
+            t_logit: d.t_logit,
+            collect_cand_deltas: d.collect_cand_deltas,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TokenUncertaintyStatDto {
+    best_id: usize,
+    second_id: Option<usize>,
+    margin: f32,
+    top1_logit: f32,
+    second_logit: f32,
+    entropy: f32,
+    top1_prob: f32,
+    top2_prob: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cand_deltas: Option<Vec<f32>>,
+}
+
+#[derive(Serialize)]
+struct FsaStateSummaryDto<'a> {
+    mode: u8,
+    header_open: bool,
+    in_text_span: bool,
+    in_staff_def: bool,
+    has_open_tuplet: bool,
+    harm_state: u8,
+    tempo_substate: u8,
+    after_final_bar: bool,
+    can_emit_sys: bool,
+    can_emit_eos: bool,
+    broken: bool,
+    pos: u32,
+    sys_count: u32,
+    bars_in_system: u32,
+    staves_in_bar: u32,
+    sys_note_count: u32,
+    text_span_tokens: u32,
+    consec_dir_spans: u32,
+    active_staff_spanners: u16,
+    open_slur_mask: u8,
+    open_hairpin_mask: u8,
+    active_text_tag: Option<&'a str>,
+    cycle_forbidden: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct EarlyEosRequestDto {
+    #[serde(alias = "emittedSystems")]
+    emitted_systems: usize,
+    #[serde(alias = "expectedSysCount")]
+    expected_sys_count: Option<f64>,
+    #[serde(alias = "isNegativeControl")]
+    is_negative_control: bool,
+    #[serde(alias = "eosMinSysGap")]
+    eos_min_sys_gap: i32,
+    #[serde(alias = "nTokens")]
+    n_tokens: Option<usize>,
+    #[serde(alias = "safetyMaxTokens")]
+    safety_max_tokens: Option<usize>,
+    #[serde(alias = "endedWithFinalBar")]
+    ended_with_final_bar: bool,
+    tokens: Option<Vec<String>>,
+    #[serde(alias = "expectedFromSysCountPred")]
+    expected_from_sys_count_pred: bool,
+    #[serde(alias = "eosMinTokensPerSys")]
+    eos_min_tokens_per_sys: usize,
+}
+
+impl Default for EarlyEosRequestDto {
+    fn default() -> Self {
+        Self {
+            emitted_systems: 0,
+            expected_sys_count: None,
+            is_negative_control: false,
+            eos_min_sys_gap: 2,
+            n_tokens: None,
+            safety_max_tokens: None,
+            ended_with_final_bar: false,
+            tokens: None,
+            expected_from_sys_count_pred: true,
+            eos_min_tokens_per_sys: 180,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RepetitionLoopRequestDto {
+    tokens: Vec<u32>,
+    vocab: Option<Vec<String>>,
+    window: Option<usize>,
+    repeats: Option<usize>,
+    #[serde(alias = "knownStaffDefCount")]
+    known_staff_def_count: Option<usize>,
+    #[serde(alias = "expectedSysCount")]
+    expected_sys_count: Option<f64>,
+    #[serde(alias = "emittedSystems")]
+    emitted_systems: Option<usize>,
+    #[serde(alias = "allowRestLoopSysBreak")]
+    allow_rest_loop_sys_break: Option<bool>,
+    #[serde(alias = "maxWindow")]
+    max_window: Option<usize>,
+    #[serde(alias = "period1MinRun")]
+    period1_min_run: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct BarRewindConfigDto {
+    enabled: bool,
+    #[serde(alias = "maxRewindsPerPage")]
+    max_rewinds_per_page: usize,
+    #[serde(alias = "maxLoopRewindsPerPage")]
+    max_loop_rewinds_per_page: usize,
+    #[serde(alias = "maxBarToks")]
+    max_bar_toks: usize,
+    #[serde(alias = "maxLpDrop")]
+    max_lp_drop: f64,
+    #[serde(alias = "barRestToPitchedMaxLpDrop")]
+    bar_rest_to_pitched_max_lp_drop: f64,
+    #[serde(alias = "registerJumpSemitones")]
+    register_jump_semitones: i32,
+    #[serde(alias = "maxConsecRestBars")]
+    max_consec_rest_bars: usize,
+}
+
+impl Default for BarRewindConfigDto {
+    fn default() -> Self {
+        let d = BarRewindConfig::default();
+        Self {
+            enabled: d.enabled,
+            max_rewinds_per_page: d.max_rewinds_per_page,
+            max_loop_rewinds_per_page: d.max_loop_rewinds_per_page,
+            max_bar_toks: d.max_bar_toks,
+            max_lp_drop: d.max_lp_drop,
+            bar_rest_to_pitched_max_lp_drop: d.bar_rest_to_pitched_max_lp_drop,
+            register_jump_semitones: d.register_jump_semitones,
+            max_consec_rest_bars: d.max_consec_rest_bars,
+        }
+    }
+}
+
+impl From<BarRewindConfigDto> for BarRewindConfig {
+    fn from(d: BarRewindConfigDto) -> Self {
+        Self {
+            enabled: d.enabled,
+            max_rewinds_per_page: d.max_rewinds_per_page,
+            max_loop_rewinds_per_page: d.max_loop_rewinds_per_page,
+            max_bar_toks: d.max_bar_toks,
+            max_lp_drop: d.max_lp_drop,
+            bar_rest_to_pitched_max_lp_drop: d.bar_rest_to_pitched_max_lp_drop,
+            register_jump_semitones: d.register_jump_semitones,
+            max_consec_rest_bars: d.max_consec_rest_bars,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BarErrorsDto {
+    #[serde(alias = "meterErr")]
+    meter_err: f64,
+    #[serde(alias = "staffErr")]
+    staff_err: f64,
+    #[serde(alias = "maxRegJump")]
+    max_reg_jump: f64,
+    #[serde(alias = "nStaves")]
+    n_staves: usize,
+    #[serde(alias = "conflictingStaves")]
+    conflicting_staves: BTreeSet<usize>,
+}
+
+impl From<BarErrorsDto> for BarErrors {
+    fn from(d: BarErrorsDto) -> Self {
+        Self {
+            meter_err: d.meter_err,
+            staff_err: d.staff_err,
+            max_reg_jump: d.max_reg_jump,
+            n_staves: d.n_staves,
+            conflicting_staves: d.conflicting_staves,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RewindCandidateDto {
+    tokens: Vec<u32>,
+    #[serde(alias = "rawLp")]
+    raw_lp: f64,
+    #[serde(default)]
+    errs: BarErrorsDto,
+}
+
+#[derive(Deserialize)]
+struct RewindGateRequestDto {
+    #[serde(alias = "failedTokens")]
+    failed_tokens: Vec<u32>,
+    #[serde(alias = "failedRawLp")]
+    failed_raw_lp: f64,
+    #[serde(default, alias = "failedErrs")]
+    failed_errs: BarErrorsDto,
+    candidates: Vec<RewindCandidateDto>,
+    #[serde(default, alias = "sysIdx")]
+    sys_idx: usize,
+    #[serde(default, alias = "barIdx")]
+    bar_idx: usize,
+    #[serde(default, alias = "totalBars")]
+    total_bars: usize,
+    vocab: Vec<String>,
+    #[serde(default)]
+    config: BarRewindConfigDto,
+}
+
+fn parse_decode_select_opts(opts_str: &str) -> Result<DecodeSelectOptions, String> {
+    let trimmed = opts_str.trim();
+    if trimmed.is_empty() {
+        return Ok(DecodeSelectOptions::default());
+    }
+    let dto: DecodeSelectOptionsDto = serde_json::from_str(trimmed)
+        .map_err(|e| format!("invalid DecodeSelectOptions JSON: {e}"))?;
+    Ok(dto.into())
+}
+
+// ---------------------------------------------------------------------------
+// FSA C-ABI Exports (`fsa_*`)
+// ---------------------------------------------------------------------------
+
+/// Create a new [`BekernFsa`] instance in the arena from a JSON string array
+/// vocabulary and optional `FsaOptions` JSON.
+/// Returns a non-zero generational `u32` handle on success, or `0` on error.
+///
+/// # Safety
+/// Input pointers must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn fsa_new(
+    vocab_json_ptr: *const u8,
+    vocab_json_len: usize,
+    opts_json_ptr: *const u8,
+    opts_json_len: usize,
+) -> u32 {
+    ffi_catch(0, || {
+        let vocab_json = match read_utf8_arg(vocab_json_ptr, vocab_json_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        let opts_json = match read_utf8_arg(opts_json_ptr, opts_json_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        let tokens: Vec<String> = match serde_json::from_str(vocab_json) {
+            Ok(v) => v,
+            Err(e) => {
+                set_error(format!("invalid vocab JSON: {e}"));
+                return 0;
+            }
+        };
+        let opts: FsaOptions = if opts_json.trim().is_empty() {
+            FsaOptions::default()
+        } else {
+            match serde_json::from_str::<FsaOptionsDto>(opts_json) {
+                Ok(d) => d.into(),
+                Err(e) => {
+                    set_error(format!("invalid FsaOptions JSON: {e}"));
+                    return 0;
+                }
+            }
+        };
+        let vocab = match get_or_build_vocab_index(&tokens) {
+            Ok(v) => v,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        let fsa = BekernFsa::new(vocab, opts);
+        match with_fsa_arena(|arena| arena.insert(fsa)) {
+            Ok(h) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                h
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    })
+}
+
+/// Clone an existing [`BekernFsa`] handle, sharing its cached `Arc<VocabIndex>`.
+/// Returns a new non-zero handle on success, or `0` on error.
+#[no_mangle]
+pub extern "C" fn fsa_clone(handle: u32) -> u32 {
+    ffi_catch(0, || {
+        match with_fsa_arena(|arena| arena.clone_handle(handle)) {
+            Ok(h) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                h
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    })
+}
+
+/// Reset an [`BekernFsa`] instance to its initial state.
+/// Returns `1` on success, or `0` on invalid handle.
+#[no_mangle]
+pub extern "C" fn fsa_reset(handle: u32) -> u32 {
+    ffi_catch(0, || {
+        match with_fsa_arena(|arena| {
+            arena.get_mut(handle).map(|fsa| {
+                fsa.reset();
+            })
+        }) {
+            Ok(()) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                1
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    })
+}
+
+/// Reset the current system state of an [`BekernFsa`] instance.
+/// Returns `1` on success, or `0` on invalid handle.
+#[no_mangle]
+pub extern "C" fn fsa_reset_system(handle: u32) -> u32 {
+    ffi_catch(0, || {
+        match with_fsa_arena(|arena| {
+            arena.get_mut(handle).map(|fsa| {
+                fsa.reset_system();
+            })
+        }) {
+            Ok(()) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                1
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    })
+}
+
+/// Free an [`BekernFsa`] handle from the arena.
+/// Returns `1` on success, or `0` on invalid/stale handle.
+#[no_mangle]
+pub extern "C" fn fsa_free(handle: u32) -> u32 {
+    ffi_catch(0, || match with_fsa_arena(|arena| arena.remove(handle)) {
+        Ok(_) => {
+            LAST_ERROR.with(|e| e.borrow_mut().clear());
+            1
+        }
+        Err(e) => {
+            set_error(e);
+            0
+        }
+    })
+}
+
+/// Advance an [`BekernFsa`] by vocabulary token ID `tok_id`.
+/// Returns `1` on success, or `0` on error (invalid handle or illegal token ID).
+#[no_mangle]
+pub extern "C" fn fsa_step(handle: u32, tok_id: u32) -> u32 {
+    ffi_catch(0, || {
+        match with_fsa_arena(|arena| arena.get_mut(handle)?.step_id(tok_id as usize)) {
+            Ok(()) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                1
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    })
+}
+
+/// Advance an [`BekernFsa`] by UTF-8 token string.
+/// Returns `1` on success, or `0` on error.
+///
+/// # Safety
+/// `tok_ptr` must be valid for `tok_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fsa_step_token(handle: u32, tok_ptr: *const u8, tok_len: usize) -> u32 {
+    ffi_catch(0, || {
+        let tok = match read_utf8_arg(tok_ptr, tok_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        match with_fsa_arena(|arena| arena.get_mut(handle)?.step_token(tok)) {
+            Ok(()) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                1
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    })
+}
+
+/// Check whether `<eos>` is legal for the current FSA state.
+/// Negative `cur_len` or `max_len` are treated as `None`.
+/// Returns `1` if legal, `0` if illegal (or on invalid handle; inspect `wasm_error_len()`).
+#[no_mangle]
+pub extern "C" fn fsa_can_emit_eos(handle: u32, cur_len: i32, max_len: i32) -> u32 {
+    ffi_catch(0, || {
+        let cur = if cur_len < 0 {
+            None
+        } else {
+            Some(cur_len as usize)
+        };
+        let max = if max_len < 0 {
+            None
+        } else {
+            Some(max_len as usize)
+        };
+        match with_fsa_arena(|arena| arena.get(handle).map(|fsa| fsa.can_emit_eos(cur, max))) {
+            Ok(allowed) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                u32::from(allowed)
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    })
+}
+
+/// Check whether `<sys>` is legal for the current FSA state.
+/// Returns `1` if legal, `0` if illegal (or on invalid handle).
+#[no_mangle]
+pub extern "C" fn fsa_can_emit_sys(handle: u32) -> u32 {
+    ffi_catch(0, || {
+        match with_fsa_arena(|arena| arena.get(handle).map(|fsa| fsa.can_emit_sys())) {
+            Ok(allowed) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                u32::from(allowed)
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    })
+}
+
+/// Populate caller-allocated `out_mask[..out_mask_len]` with `1` for legal token IDs
+/// and `0` otherwise.
+/// Returns `1` if `<eos>` is legal, `0` if `<eos>` is illegal, or `-1` on error.
+///
+/// # Safety
+/// `out_mask_ptr` must be valid for `out_mask_len` writable bytes and `opts_ptr`
+/// for `opts_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fsa_allow_mask(
+    handle: u32,
+    out_mask_ptr: *mut u8,
+    out_mask_len: usize,
+    opts_ptr: *const u8,
+    opts_len: usize,
+) -> i32 {
+    ffi_catch(-1, || {
+        if out_mask_len == 0 {
+            set_error("out_mask_len must be > 0".to_string());
+            return -1;
+        }
+        let out_mask = match read_u8_mut_slice(out_mask_ptr, out_mask_len) {
+            Ok(m) => m,
+            Err(e) => {
+                set_error(e);
+                return -1;
+            }
+        };
+        let opts_str = match read_utf8_arg(opts_ptr, opts_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return -1;
+            }
+        };
+        let opts = match parse_decode_select_opts(opts_str) {
+            Ok(o) => o,
+            Err(e) => {
+                set_error(e);
+                return -1;
+            }
+        };
+        out_mask.fill(0);
+        match with_fsa_arena(|arena| {
+            arena
+                .get(handle)
+                .map(|fsa| fsa.allowed_mask_into(out_mask, &opts))
+        }) {
+            Ok(eos_ok) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                i32::from(eos_ok)
+            }
+            Err(e) => {
+                set_error(e);
+                -1
+            }
+        }
+    })
+}
+
+/// Select the highest-scoring legal token ID from `logits[..logits_len]` under FSA + guards.
+/// Returns the selected token ID (`>= 0`) on success, or `-1` on error.
+///
+/// # Safety
+/// `logits_ptr` must be valid for `logits_len` `f32` elements and `opts_ptr` for
+/// `opts_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fsa_select_next_token(
+    handle: u32,
+    logits_ptr: *const f32,
+    logits_len: usize,
+    opts_ptr: *const u8,
+    opts_len: usize,
+) -> i32 {
+    ffi_catch(-1, || {
+        if logits_len == 0 {
+            set_error("logits_len must be > 0".to_string());
+            return -1;
+        }
+        let logits = match read_f32_slice(logits_ptr, logits_len) {
+            Ok(l) => l,
+            Err(e) => {
+                set_error(e);
+                return -1;
+            }
+        };
+        let opts_str = match read_utf8_arg(opts_ptr, opts_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return -1;
+            }
+        };
+        let opts = match parse_decode_select_opts(opts_str) {
+            Ok(o) => o,
+            Err(e) => {
+                set_error(e);
+                return -1;
+            }
+        };
+        match with_fsa_arena(|arena| {
+            arena
+                .get(handle)
+                .map(|fsa| fsa.select_next_token(logits, &opts))
+        }) {
+            Ok(tok_id) => match i32::try_from(tok_id) {
+                Ok(id) => {
+                    LAST_ERROR.with(|e| e.borrow_mut().clear());
+                    id
+                }
+                Err(_) => {
+                    set_error("selected token ID exceeds i32::MAX".to_string());
+                    -1
+                }
+            },
+            Err(e) => {
+                set_error(e);
+                -1
+            }
+        }
+    })
+}
+
+#[inline]
+fn clamp_finite_f32(v: f32, pos_inf: f32, neg_inf: f32, nan_val: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else if v.is_nan() {
+        nan_val
+    } else if v.is_sign_positive() {
+        pos_inf
+    } else {
+        neg_inf
+    }
+}
+
+/// Select the highest-scoring legal token ID and write lazy-softmax
+/// `TokenUncertaintyStat` JSON to `LAST_RESULT`.
+/// Returns output JSON byte length on success, or `0` on error.
+///
+/// # Safety
+/// `logits_ptr` must be valid for `logits_len` `f32` elements, and option pointers
+/// for their respective UTF-8 byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn fsa_select_next_token_with_stats(
+    handle: u32,
+    logits_ptr: *const f32,
+    logits_len: usize,
+    opts_ptr: *const u8,
+    opts_len: usize,
+    stats_opts_ptr: *const u8,
+    stats_opts_len: usize,
+) -> usize {
+    ffi_catch(0, || {
+        if logits_len == 0 {
+            return set_error("logits_len must be > 0".to_string());
+        }
+        let logits = match read_f32_slice(logits_ptr, logits_len) {
+            Ok(l) => l,
+            Err(e) => return set_error(e),
+        };
+        let opts_str = match read_utf8_arg(opts_ptr, opts_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let stats_opts_str = match read_utf8_arg(stats_opts_ptr, stats_opts_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let opts = match parse_decode_select_opts(opts_str) {
+            Ok(o) => o,
+            Err(e) => return set_error(e),
+        };
+        let stats_opts: SelectTokenStatsOptions = if stats_opts_str.trim().is_empty() {
+            SelectTokenStatsOptions::default()
+        } else {
+            match serde_json::from_str::<SelectTokenStatsOptionsDto>(stats_opts_str) {
+                Ok(d) => d.into(),
+                Err(e) => return set_error(format!("invalid SelectTokenStatsOptions JSON: {e}")),
+            }
+        };
+        let stat = match with_fsa_arena(|arena| {
+            arena
+                .get(handle)
+                .map(|fsa| fsa.select_next_token_with_stats(logits, &opts, &stats_opts))
+        }) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let dto = TokenUncertaintyStatDto {
+            best_id: stat.best_id,
+            second_id: stat.second_id,
+            margin: clamp_finite_f32(stat.margin, 1e30, -1e30, 1e30),
+            top1_logit: clamp_finite_f32(stat.top1_logit, 1e30, -1e30, -1e30),
+            second_logit: clamp_finite_f32(stat.second_logit, 1e30, -1e30, -1e30),
+            entropy: clamp_finite_f32(stat.entropy, 0.0, 0.0, 0.0),
+            top1_prob: clamp_finite_f32(stat.top1_prob, 1.0, 0.0, 0.0),
+            top2_prob: clamp_finite_f32(stat.top2_prob, 1.0, 0.0, 0.0),
+            cand_deltas: stat.cand_deltas.map(|v| {
+                v.into_iter()
+                    .map(|d| clamp_finite_f32(d, 1e30, -1e30, 0.0))
+                    .collect()
+            }),
+        };
+        match serde_json::to_string(&dto) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(format!("failed to serialize TokenUncertaintyStat: {e}")),
+        }
+    })
+}
+
+/// Query the current [`BekernFsa`] state.
+/// If `out_summary_ptr` is non-null, writes `FsaStateSummary` into it.
+/// Also writes a JSON summary to `LAST_RESULT` and returns its byte length,
+/// or `0` on invalid handle.
+///
+/// # Safety
+/// If `out_summary_ptr` is non-null, it must point to writable memory of at least
+/// `size_of::<FsaStateSummary>()` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fsa_query_state(
+    handle: u32,
+    out_summary_ptr: *mut FsaStateSummary,
+) -> usize {
+    ffi_catch(0, || {
+        let res = with_fsa_arena(|arena| {
+            let fsa = arena.get(handle)?;
+            let summary = fsa.state_summary();
+            if !out_summary_ptr.is_null() {
+                std::ptr::write_unaligned(out_summary_ptr, summary);
+            }
+            let dto = FsaStateSummaryDto {
+                mode: summary.mode,
+                header_open: summary.header_open != 0,
+                in_text_span: summary.in_text_span != 0,
+                in_staff_def: summary.in_staff_def != 0,
+                has_open_tuplet: summary.has_open_tuplet != 0,
+                harm_state: summary.harm_state,
+                tempo_substate: summary.tempo_substate,
+                after_final_bar: summary.after_final_bar != 0,
+                can_emit_sys: summary.can_emit_sys != 0,
+                can_emit_eos: summary.can_emit_eos != 0,
+                broken: summary.broken != 0,
+                pos: summary.pos,
+                sys_count: summary.sys_count,
+                bars_in_system: summary.bars_in_system,
+                staves_in_bar: summary.staves_in_bar,
+                sys_note_count: summary.sys_note_count,
+                text_span_tokens: summary.text_span_tokens,
+                consec_dir_spans: summary.consec_dir_spans,
+                active_staff_spanners: summary.active_staff_spanners,
+                open_slur_mask: summary.open_slur_mask,
+                open_hairpin_mask: summary.open_hairpin_mask,
+                active_text_tag: fsa.active_text_tag(),
+                cycle_forbidden: fsa.cycle_forbidden(),
+            };
+            serde_json::to_string(&dto)
+                .map_err(|e| format!("failed to serialize FsaStateSummary: {e}"))
+        });
+        match res {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(e),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OCR Metadata C-ABI Exports (`ocr_*`)
+// ---------------------------------------------------------------------------
+
+unsafe fn run_ocr_pred(
+    text_ptr: *const u8,
+    text_len: usize,
+    pred: impl FnOnce(&str) -> bool,
+) -> u32 {
+    ffi_catch(0, || {
+        let text = match read_utf8_arg(text_ptr, text_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        LAST_ERROR.with(|e| e.borrow_mut().clear());
+        u32::from(pred(text))
+    })
+}
+
+/// Sanitize raw OCR text and write UTF-8 result into `LAST_RESULT`.
+/// Note: returns `0` both for empty sanitized output (`wasm_error_len() == 0`)
+/// and for UTF-8/pointer error (`wasm_error_len() > 0`).
+///
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_sanitize_text(text_ptr: *const u8, text_len: usize) -> usize {
+    ffi_catch(0, || {
+        let text = match read_utf8_arg(text_ptr, text_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        set_result(ocr_metadata::sanitize_ocr_text(text).into_bytes())
+    })
+}
+
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_is_musical_tempo_marking(text_ptr: *const u8, text_len: usize) -> u32 {
+    run_ocr_pred(text_ptr, text_len, ocr_metadata::is_musical_tempo_marking)
+}
+
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_is_in_score_directive(text_ptr: *const u8, text_len: usize) -> u32 {
+    run_ocr_pred(
+        text_ptr,
+        text_len,
+        ocr_metadata::is_in_score_performance_directive,
+    )
+}
+
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_is_score_type_label(text_ptr: *const u8, text_len: usize) -> u32 {
+    run_ocr_pred(text_ptr, text_len, ocr_metadata::is_score_type_label)
+}
+
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_is_part_or_score_type_label(
+    text_ptr: *const u8,
+    text_len: usize,
+) -> u32 {
+    run_ocr_pred(
+        text_ptr,
+        text_len,
+        ocr_metadata::is_part_or_score_type_label,
+    )
+}
+
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_is_grade_or_duration(text_ptr: *const u8, text_len: usize) -> u32 {
+    run_ocr_pred(text_ptr, text_len, ocr_metadata::is_grade_or_duration_text)
+}
+
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_is_copyright_text(text_ptr: *const u8, text_len: usize) -> u32 {
+    run_ocr_pred(text_ptr, text_len, ocr_metadata::is_copyright_text)
+}
+
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_is_by_composer(text_ptr: *const u8, text_len: usize) -> u32 {
+    run_ocr_pred(text_ptr, text_len, ocr_metadata::is_by_composer)
+}
+
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_is_non_metadata_margin_noise(
+    text_ptr: *const u8,
+    text_len: usize,
+) -> u32 {
+    run_ocr_pred(
+        text_ptr,
+        text_len,
+        ocr_metadata::is_non_metadata_margin_noise,
+    )
+}
+
+/// Validate OCR text for a Layer-3 or metadata tag (`<harm>`, `<reh>`, `<part_name>`, etc.).
+/// Returns `1` if valid, `0` if invalid or on UTF-8 error.
+///
+/// # Safety
+/// Input pointers must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_validate_text_for_tag(
+    tag_ptr: *const u8,
+    tag_len: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+    fixed_geom: u32,
+) -> u32 {
+    ffi_catch(0, || {
+        let tag = match read_utf8_arg(tag_ptr, tag_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        let text = match read_utf8_arg(text_ptr, text_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        LAST_ERROR.with(|e| e.borrow_mut().clear());
+        u32::from(ocr_metadata::validate_ocr_text_for_tag_with_opts(
+            tag,
+            text,
+            fixed_geom != 0,
+        ))
+    })
+}
+
+/// Split a multi-chord OCR text box into chord tokens, writing JSON (`null` or `[...]`)
+/// into `LAST_RESULT`. Returns byte length on success, or `0` on error.
+///
+/// # Safety
+/// `text_ptr` must be valid for `text_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_split_multi_chord_tokens(
+    text_ptr: *const u8,
+    text_len: usize,
+    lenient: u32,
+) -> usize {
+    ffi_catch(0, || {
+        let text = match read_utf8_arg(text_ptr, text_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let split = if lenient != 0 {
+            ocr_metadata::split_multi_chord_tokens_lenient(text)
+        } else {
+            ocr_metadata::split_multi_chord_tokens(text)
+        };
+        match serde_json::to_string(&split) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(format!("failed to serialize split_multi_chord_tokens: {e}")),
+        }
+    })
+}
+
+/// Extract page-level bibliographic & layout metadata from JSON request.
+/// Returns output JSON byte length on success, or `0` on error.
+///
+/// # Safety
+/// `req_ptr` must be valid for `req_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_extract_page_metadata_json(
+    req_ptr: *const u8,
+    req_len: usize,
+) -> usize {
+    ffi_catch(0, || {
+        let req = match read_utf8_arg(req_ptr, req_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        match ocr_metadata::extract_page_metadata_json(req) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(e),
+        }
+    })
+}
+
+/// Merge an array of per-page metadata JSON objects into a score-level metadata JSON object.
+/// Returns output JSON byte length on success, or `0` on error.
+///
+/// # Safety
+/// `pages_ptr` must be valid for `pages_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_merge_page_metadata_json(
+    pages_ptr: *const u8,
+    pages_len: usize,
+) -> usize {
+    ffi_catch(0, || {
+        let pages = match read_utf8_arg(pages_ptr, pages_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        match ocr_metadata::merge_page_metadata_json(pages) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(e),
+        }
+    })
+}
+
+/// Inject OCR metadata JSON into a MusicXML 3.1/4.0 document.
+/// Returns updated MusicXML byte length on success, or `0` on error.
+///
+/// # Safety
+/// Input pointers must be valid for their respective UTF-8 byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn ocr_inject_metadata_into_musicxml(
+    xml_ptr: *const u8,
+    xml_len: usize,
+    meta_ptr: *const u8,
+    meta_len: usize,
+    overwrite: u32,
+) -> usize {
+    ffi_catch(0, || {
+        let xml = match read_utf8_arg(xml_ptr, xml_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let meta = match read_utf8_arg(meta_ptr, meta_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        match ocr_metadata::inject_metadata_into_musicxml(xml, meta, overwrite != 0) {
+            Ok(out) => set_result(out.into_bytes()),
+            Err(e) => set_error(e),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Sanitize & Token Class C-ABI Exports (`bekern_*`)
+// ---------------------------------------------------------------------------
+
+/// Classify a `bekern+` token into a `TC_*` bitmask (`crate::token_class`).
+///
+/// # Safety
+/// `tok_ptr` must be valid for `tok_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_classify_token(tok_ptr: *const u8, tok_len: usize) -> u32 {
+    ffi_catch(0, || {
+        let tok = match read_utf8_arg(tok_ptr, tok_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        LAST_ERROR.with(|e| e.borrow_mut().clear());
+        token_class::classify_bekern_token(tok)
+    })
+}
+
+/// Sanitize a raw `bekern+` stream for compilation and write UTF-8 result into `LAST_RESULT`.
+///
+/// # Safety
+/// `raw_ptr` must be valid for `raw_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_sanitize_for_compile(
+    raw_ptr: *const u8,
+    raw_len: usize,
+    bekern_full: u32,
+    preserve_sys_lyr_text: u32,
+) -> usize {
+    ffi_catch(0, || {
+        let raw = match read_utf8_arg(raw_ptr, raw_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let out = sanitize::sanitize_bekern_for_compile(
+            raw,
+            bekern_full != 0,
+            preserve_sys_lyr_text != 0,
+        );
+        set_result(out.into_bytes())
+    })
+}
+
+/// Build ordered deduplicated fallback candidate `bekern+` strings as JSON array.
+/// Returns output JSON byte length on success, or `0` on error.
+///
+/// # Safety
+/// `raw_ptr` must be valid for `raw_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_build_compile_fallback_candidates_json(
+    raw_ptr: *const u8,
+    raw_len: usize,
+    bekern_full: u32,
+) -> usize {
+    ffi_catch(0, || {
+        let raw = match read_utf8_arg(raw_ptr, raw_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let cands = sanitize::build_compile_fallback_candidates(raw, bekern_full != 0);
+        match serde_json::to_string(&cands) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(format!("failed to serialize fallback candidates: {e}")),
+        }
+    })
+}
+
+/// Extract per-staff tail header state tokens from a `bekern+` page as a JSON string array.
+/// Returns output JSON byte length on success, or `0` on error.
+///
+/// # Safety
+/// `bekern_ptr` must be valid for `bekern_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_extract_page_tail_state_json(
+    bekern_ptr: *const u8,
+    bekern_len: usize,
+) -> usize {
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let tail = sanitize::extract_page_tail_state(bekern);
+        match serde_json::to_string(&tail) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(format!("failed to serialize page tail state: {e}")),
+        }
+    })
+}
+
+/// Apply cross-page header carryover using a JSON string array `prev_tail_json`
+/// (empty/`"null"` treated as empty).
+/// Returns updated `bekern+` UTF-8 byte length on success, or `0` on error.
+///
+/// # Safety
+/// Input pointers must be valid for their respective UTF-8 byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_apply_cross_page_header_carryover(
+    page_ptr: *const u8,
+    page_len: usize,
+    prev_tail_json_ptr: *const u8,
+    prev_tail_json_len: usize,
+) -> usize {
+    ffi_catch(0, || {
+        let page = match read_utf8_arg(page_ptr, page_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let tail_json = match read_utf8_arg(prev_tail_json_ptr, prev_tail_json_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let trimmed = tail_json.trim();
+        let prev_tail: Vec<String> = if trimmed.is_empty() || trimmed == "null" {
+            Vec::new()
+        } else {
+            match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => return set_error(format!("invalid prev_tail JSON array: {e}")),
+            }
+        };
+        let refs: Vec<&str> = prev_tail.iter().map(String::as_str).collect();
+        let out = sanitize::apply_cross_page_header_carryover(page, &refs);
+        set_result(out.into_bytes())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Decode Guards & BarAnchorMonitor C-ABI Exports (`guard_*` / `monitor_*`)
+// ---------------------------------------------------------------------------
+
+/// Compute dynamic per-bar token budget. Non-positive `base_cap` or negative
+/// `per_staff_extra` fall back to defaults (`64`, `28`). When `per_staff_extra == 0`
+/// and `base_cap > 0`, returns `base_cap` as an explicit override.
+#[no_mangle]
+pub extern "C" fn guard_compute_dynamic_max_bar_toks(
+    num_staves: u32,
+    base_cap: i32,
+    per_staff_extra: i32,
+) -> u32 {
+    ffi_catch(0, || {
+        if per_staff_extra == 0 && base_cap > 0 {
+            return compute_dynamic_max_bar_toks_with_override(
+                num_staves as usize,
+                Some(base_cap as usize),
+            ) as u32;
+        }
+        let base = if base_cap > 0 {
+            Some(base_cap as usize)
+        } else {
+            None
+        };
+        let extra = if per_staff_extra >= 0 {
+            Some(per_staff_extra as usize)
+        } else {
+            None
+        };
+        compute_dynamic_max_bar_toks(num_staves as usize, base, extra) as u32
+    })
+}
+
+/// Compute effective per-bar token budget scaling with staff count and dense system mode.
+#[no_mangle]
+pub extern "C" fn guard_effective_max_bar_toks(
+    num_staves: u32,
+    in_dense_system: u32,
+    base_max_bar_toks: u32,
+) -> u32 {
+    ffi_catch(0, || {
+        effective_max_bar_toks(
+            num_staves as usize,
+            in_dense_system != 0,
+            base_max_bar_toks as usize,
+        ) as u32
+    })
+}
+
+/// Evaluate premature `<eos>` suppression from JSON parameters.
+/// Returns `1` to suppress `<eos>`, `0` to allow `<eos>`, or `-1` on error.
+///
+/// # Safety
+/// `req_ptr` must be valid for `req_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn guard_should_suppress_early_eos_json(
+    req_ptr: *const u8,
+    req_len: usize,
+) -> i32 {
+    ffi_catch(-1, || {
+        let req_str = match read_utf8_arg(req_ptr, req_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return -1;
+            }
+        };
+        let dto: EarlyEosRequestDto = match serde_json::from_str(req_str) {
+            Ok(d) => d,
+            Err(e) => {
+                set_error(format!("invalid EarlyEosParams JSON: {e}"));
+                return -1;
+            }
+        };
+        let tok_refs: Option<Vec<&str>> = dto
+            .tokens
+            .as_ref()
+            .map(|v| v.iter().map(String::as_str).collect());
+        let params = EarlyEosParams {
+            emitted_systems: dto.emitted_systems,
+            expected_sys_count: dto.expected_sys_count,
+            is_negative_control: dto.is_negative_control,
+            eos_min_sys_gap: dto.eos_min_sys_gap,
+            n_tokens: dto.n_tokens,
+            safety_max_tokens: dto.safety_max_tokens,
+            ended_with_final_bar: dto.ended_with_final_bar,
+            tokens: tok_refs.as_deref(),
+            expected_from_sys_count_pred: dto.expected_from_sys_count_pred,
+            eos_min_tokens_per_sys: dto.eos_min_tokens_per_sys,
+        };
+        LAST_ERROR.with(|e| e.borrow_mut().clear());
+        i32::from(should_suppress_early_eos(&params))
+    })
+}
+
+/// Detect trailing token/bar repetition loops from JSON input.
+/// Supports pure token-ID mode (`tokens`, optional `window`, `repeats`) as well as
+/// vocabulary-aware mode (when `vocab` is supplied).
+/// Returns output `RepetitionLoopResult` JSON byte length, or `0` on error.
+///
+/// # Safety
+/// `req_ptr` must be valid for `req_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn guard_detect_repetition_loop_json(
+    req_ptr: *const u8,
+    req_len: usize,
+) -> usize {
+    ffi_catch(0, || {
+        let req_str = match read_utf8_arg(req_ptr, req_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let dto: RepetitionLoopRequestDto = match serde_json::from_str(req_str) {
+            Ok(d) => d,
+            Err(e) => return set_error(format!("invalid RepetitionLoopRequest JSON: {e}")),
+        };
+        let res = if let Some(ref vocab) = dto.vocab.filter(|v| !v.is_empty()) {
+            let meta = get_or_build_vocab_meta(vocab);
+            let defaults = RepetitionLoopOptions::default();
+            let opts = RepetitionLoopOptions {
+                known_staff_def_count: dto.known_staff_def_count,
+                expected_sys_count: dto.expected_sys_count,
+                emitted_systems: dto.emitted_systems,
+                allow_rest_loop_sys_break: dto
+                    .allow_rest_loop_sys_break
+                    .unwrap_or(defaults.allow_rest_loop_sys_break),
+                max_window: dto.max_window.or(dto.window).unwrap_or(defaults.max_window),
+                period1_min_run: dto.period1_min_run.unwrap_or(defaults.period1_min_run),
+            };
+            detect_repetition_loop_with_meta(&dto.tokens, &meta, &opts)
+        } else {
+            detect_repetition_loop(&dto.tokens, dto.window.or(dto.max_window), dto.repeats)
+        };
+        match serde_json::to_string(&res) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(format!("failed to serialize RepetitionLoopResult: {e}")),
+        }
+    })
+}
+
+/// Evaluate candidate bar rollouts against the bar-KV rewind acceptance gate.
+/// Returns output `RewindGateResult` JSON byte length, or `0` on error.
+///
+/// # Safety
+/// `req_ptr` must be valid for `req_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn guard_evaluate_rewind_gate_json(
+    req_ptr: *const u8,
+    req_len: usize,
+) -> usize {
+    ffi_catch(0, || {
+        let req_str = match read_utf8_arg(req_ptr, req_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let dto: RewindGateRequestDto = match serde_json::from_str(req_str) {
+            Ok(d) => d,
+            Err(e) => return set_error(format!("invalid RewindGateRequest JSON: {e}")),
+        };
+        let meta = get_or_build_vocab_meta(&dto.vocab);
+        let cfg: BarRewindConfig = dto.config.into();
+        let failed_errs: BarErrors = dto.failed_errs.into();
+        let cands: Vec<RewindCandidate<'_>> = dto
+            .candidates
+            .iter()
+            .map(|c| RewindCandidate {
+                tokens: &c.tokens,
+                raw_lp: c.raw_lp,
+                errs: BarErrors {
+                    meter_err: c.errs.meter_err,
+                    staff_err: c.errs.staff_err,
+                    max_reg_jump: c.errs.max_reg_jump,
+                    n_staves: c.errs.n_staves,
+                    conflicting_staves: c.errs.conflicting_staves.clone(),
+                },
+            })
+            .collect();
+        let input = RewindGateInput {
+            failed_tokens: &dto.failed_tokens,
+            failed_raw_lp: dto.failed_raw_lp,
+            failed_errs: &failed_errs,
+            candidates: &cands,
+            sys_idx: dto.sys_idx,
+            bar_idx: dto.bar_idx,
+            total_bars: dto.total_bars,
+        };
+        let res = evaluate_rewind_gate(&input, &meta, &cfg);
+        match serde_json::to_string(&res) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(format!("failed to serialize RewindGateResult: {e}")),
+        }
+    })
+}
+
+/// Create a new [`BarAnchorMonitor`] in the monitor arena from a JSON string array
+/// vocabulary and optional `BarRewindConfig` JSON.
+/// Returns a non-zero generational `u32` handle on success, or `0` on error.
+///
+/// # Safety
+/// Input pointers must be valid for their respective UTF-8 byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn monitor_new(
+    vocab_json_ptr: *const u8,
+    vocab_json_len: usize,
+    cfg_json_ptr: *const u8,
+    cfg_json_len: usize,
+) -> u32 {
+    ffi_catch(0, || {
+        let vocab_json = match read_utf8_arg(vocab_json_ptr, vocab_json_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        let cfg_json = match read_utf8_arg(cfg_json_ptr, cfg_json_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_error(e);
+                return 0;
+            }
+        };
+        let tokens: Vec<String> = match serde_json::from_str(vocab_json) {
+            Ok(v) => v,
+            Err(e) => {
+                set_error(format!("invalid vocab JSON: {e}"));
+                return 0;
+            }
+        };
+        let cfg: BarRewindConfig = if cfg_json.trim().is_empty() {
+            BarRewindConfig::default()
+        } else {
+            match serde_json::from_str::<BarRewindConfigDto>(cfg_json) {
+                Ok(d) => d.into(),
+                Err(e) => {
+                    set_error(format!("invalid BarRewindConfig JSON: {e}"));
+                    return 0;
+                }
+            }
+        };
+        let meta = get_or_build_vocab_meta(&tokens);
+        let monitor = BarAnchorMonitor::new((*meta).clone(), cfg);
+        let handle = with_monitor_arena(|arena| arena.insert(monitor));
+        if handle == 0 {
+            set_error("monitor arena capacity exhausted".to_string());
+        } else {
+            LAST_ERROR.with(|e| e.borrow_mut().clear());
+        }
+        handle
+    })
+}
+
+/// Free a [`BarAnchorMonitor`] handle from the arena.
+/// Returns `1` on success, or `0` on invalid/stale handle.
+#[no_mangle]
+pub extern "C" fn monitor_free(handle: u32) -> u32 {
+    ffi_catch(0, || {
+        let removed = with_monitor_arena(|arena| arena.remove(handle));
+        if removed {
+            LAST_ERROR.with(|e| e.borrow_mut().clear());
+            1
+        } else {
+            set_error(format!("invalid or stale monitor handle {handle:#x}"));
+            0
+        }
+    })
+}
+
+/// Reset a [`BarAnchorMonitor`] handle in-place, preserving its `VocabMeta` and `BarRewindConfig`.
+/// Returns `1` on success, or `0` on invalid/stale handle.
+#[no_mangle]
+pub extern "C" fn monitor_reset(handle: u32) -> u32 {
+    ffi_catch(0, || {
+        let ok = with_monitor_arena(|arena| {
+            if let Some(mon) = arena.get_mut(handle) {
+                let fresh = BarAnchorMonitor::new(mon.meta.clone(), mon.cfg.clone());
+                *mon = fresh;
+                true
+            } else {
+                false
+            }
+        });
+        if ok {
+            LAST_ERROR.with(|e| e.borrow_mut().clear());
+            1
+        } else {
+            set_error(format!("invalid or stale monitor handle {handle:#x}"));
+            0
+        }
+    })
+}
+
+/// Advance a [`BarAnchorMonitor`] by one decoded token and write `MonitorStepResult` JSON
+/// into `LAST_RESULT`. Negative `out_len` is treated as `None`.
+/// Returns JSON byte length on success, or `0` on error.
+#[no_mangle]
+pub extern "C" fn monitor_step_json(
+    handle: u32,
+    tok_id: u32,
+    kv_len: usize,
+    out_len: i32,
+    logprob: f64,
+    margin: f64,
+    second_id: i32,
+) -> usize {
+    ffi_catch(0, || {
+        let out_len_opt = if out_len < 0 {
+            None
+        } else {
+            Some(out_len as usize)
+        };
+        let step_res = with_monitor_arena(|arena| {
+            arena
+                .get_mut(handle)
+                .map(|mon| mon.step(tok_id, kv_len, out_len_opt, logprob, margin, second_id))
+        });
+        let Some(res) = step_res else {
+            return set_error(format!("invalid or stale monitor handle {handle:#x}"));
+        };
+        match serde_json::to_string(&res) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(format!("failed to serialize MonitorStepResult: {e}")),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OCR Regions & Page Geometry C-ABI Exports (`prose_*` / `geom_*`)
+// ---------------------------------------------------------------------------
+
+/// Decode `ProseLayoutHead` heatmap logits + box regressions into JSON `Vec<ProseRegion>`.
+/// Returns JSON byte length on success, or `0` on error.
+///
+/// # Safety
+/// `cls_logits_ptr` and `box_regs_ptr` must be valid for `cls_len` and `box_len`
+/// `f32` elements respectively; `opts_ptr` must be valid for `opts_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn prose_decode_regions_json(
+    cls_logits_ptr: *const f32,
+    cls_len: usize,
+    box_regs_ptr: *const f32,
+    box_len: usize,
+    num_classes: usize,
+    grid_h: usize,
+    grid_w: usize,
+    opts_ptr: *const u8,
+    opts_len: usize,
+) -> usize {
+    ffi_catch(0, || {
+        let cls_logits = match read_f32_slice(cls_logits_ptr, cls_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let box_regs = match read_f32_slice(box_regs_ptr, box_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let opts_json = match read_utf8_arg(opts_ptr, opts_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        match ocr_regions::decode_prose_regions_json(
+            cls_logits,
+            box_regs,
+            num_classes,
+            grid_h,
+            grid_w,
+            opts_json,
+        ) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(e),
+        }
+    })
+}
+
+/// Decode `ProseLayoutHead` heatmap logits, box regressions, and optional orientation
+/// logits into JSON `Vec<ProseRegion>`.
+/// Returns JSON byte length on success, or `0` on error.
+///
+/// # Safety
+/// `cls_logits_ptr`, `box_regs_ptr`, and `orient_logits_ptr` must be valid for
+/// `cls_len`, `box_len`, and `orient_len` `f32` elements respectively; `opts_ptr`
+/// must be valid for `opts_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn prose_decode_regions_with_orient_json(
+    cls_logits_ptr: *const f32,
+    cls_len: usize,
+    box_regs_ptr: *const f32,
+    box_len: usize,
+    orient_logits_ptr: *const f32,
+    orient_len: usize,
+    num_classes: usize,
+    grid_h: usize,
+    grid_w: usize,
+    opts_ptr: *const u8,
+    opts_len: usize,
+) -> usize {
+    ffi_catch(0, || {
+        let cls_logits = match read_f32_slice(cls_logits_ptr, cls_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let box_regs = match read_f32_slice(box_regs_ptr, box_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let orient_logits = match read_f32_slice(orient_logits_ptr, orient_len) {
+            Ok([]) => None,
+            Ok(s) => Some(s),
+            Err(e) => return set_error(e),
+        };
+        let opts_json = match read_utf8_arg(opts_ptr, opts_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let trimmed = opts_json.trim();
+        let opts: ocr_regions::DecodeProseOptions = if trimmed.is_empty() {
+            ocr_regions::DecodeProseOptions::default()
+        } else {
+            match serde_json::from_str(trimmed) {
+                Ok(o) => o,
+                Err(e) => return set_error(format!("invalid DecodeProseOptions JSON: {e}")),
+            }
+        };
+        if let Some(ref pct) = opts.per_class_thresh {
+            if pct.len() != num_classes {
+                return set_error(format!(
+                    "Expected per_class_thresh of length {num_classes}, got {}",
+                    pct.len()
+                ));
+            }
+        }
+        let regions = ocr_regions::decode_prose_heatmap_boxes_with_orient(
+            cls_logits,
+            box_regs,
+            orient_logits,
+            num_classes,
+            grid_h,
+            grid_w,
+            &opts,
+        );
+        match serde_json::to_string(&regions) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(format!("failed to serialize ProseRegion JSON: {e}")),
+        }
+    })
+}
+
+/// Plan page geometry (Gear-1/Gear-2 trigger, Mode-A/Mode-B bands, tile grid) from
+/// JSON [`geometry::PageGeometryRequest`].
+/// Returns serialized [`geometry::PageGeometryPlan`] JSON byte length, or `0` on error.
+///
+/// # Safety
+/// `req_ptr` must be valid for `req_len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn geom_plan_page_geometry_json(req_ptr: *const u8, req_len: usize) -> usize {
+    ffi_catch(0, || {
+        let req_json = match read_utf8_arg(req_ptr, req_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        match geometry::plan_page_geometry_json(req_json) {
+            Ok(json) => set_result(json.into_bytes()),
+            Err(e) => set_error(e),
+        }
+    })
 }
 
 /// Pointer to the most recent successful output buffer.
@@ -2142,9 +4193,8 @@ mod tests {
             bekern_to_mscz_and_musicxml(bekern.as_ptr(), bekern.len(), title.as_ptr(), title.len())
         };
         assert!(total_len > 4);
-        let framed = unsafe {
-            slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec()
-        };
+        let framed =
+            unsafe { slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec() };
         assert_eq!(framed.len(), total_len);
         let mscz_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
         assert!(mscz_len > 0 && 4 + mscz_len < framed.len());
@@ -2153,8 +4203,14 @@ mod tests {
 
         assert!(!has_errors(&validate_mscz(mscz_bytes)));
         assert!(!has_errors(&validate_musicxml(xml)));
-        assert_eq!(mscz_bytes, compile_bekern_to_mscz(bekern, Some(title)).unwrap());
-        assert_eq!(xml, compile_bekern_to_musicxml(bekern, Some(title)).unwrap());
+        assert_eq!(
+            mscz_bytes,
+            compile_bekern_to_mscz(bekern, Some(title)).unwrap()
+        );
+        assert_eq!(
+            xml,
+            compile_bekern_to_musicxml(bekern, Some(title)).unwrap()
+        );
     }
 
     #[test]
@@ -2177,17 +4233,17 @@ mod tests {
     #[test]
     fn wasm_bekern_to_mscz_with_meta_resolves_transposition_and_concert_hint() {
         let bekern = "clef-G-2 key+1 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar-light-heavy";
-        let mscz_tr = compile_bekern_to_mscz_with_meta(
-            bekern,
-            Some("Alto Solo"),
-            Some("Alto Sax 1"),
-            None,
-        )
-        .unwrap();
+        let mscz_tr =
+            compile_bekern_to_mscz_with_meta(bekern, Some("Alto Solo"), Some("Alto Sax 1"), None)
+                .unwrap();
         let contents_tr = crate::read_mscz(&mscz_tr).unwrap();
         assert!(contents_tr.mscx.contains("<shortName>A. Sax.</shortName>"));
-        assert!(contents_tr.mscx.contains("<transposeDiatonic>-5</transposeDiatonic>"));
-        assert!(contents_tr.mscx.contains("<transposeChromatic>-9</transposeChromatic>"));
+        assert!(contents_tr
+            .mscx
+            .contains("<transposeDiatonic>-5</transposeDiatonic>"));
+        assert!(contents_tr
+            .mscx
+            .contains("<transposeChromatic>-9</transposeChromatic>"));
         assert!(contents_tr.mscx.contains("<program value=\"65\"/>"));
 
         let mscz_c = compile_bekern_to_mscz_with_meta(
@@ -2207,11 +4263,23 @@ mod tests {
         let raw = "<bos> <schema:full> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole C 5 <staff> voice-1 whole D 4 bar <sys> <group> bracket <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+2 <transpose> -1 -2 voice-1 whole E 5 <staff> voice-1 whole F 4 bar-light-heavy <eos>";
         let stitched = stitch_uni_bekern(raw);
         // Courtesy structural headers, per-staff keys, and opening transpose on system 2 are deduplicated.
-        assert_eq!(stitched.matches("<group>").count(), 1, "stitched: {stitched}");
-        assert_eq!(stitched.matches("<part>").count(), 2, "stitched: {stitched}");
+        assert_eq!(
+            stitched.matches("<group>").count(),
+            1,
+            "stitched: {stitched}"
+        );
+        assert_eq!(
+            stitched.matches("<part>").count(),
+            2,
+            "stitched: {stitched}"
+        );
         assert_eq!(stitched.matches("key+0").count(), 1, "stitched: {stitched}");
         assert_eq!(stitched.matches("key+2").count(), 1, "stitched: {stitched}");
-        assert_eq!(stitched.matches("<transpose>").count(), 1, "stitched: {stitched}");
+        assert_eq!(
+            stitched.matches("<transpose>").count(),
+            1,
+            "stitched: {stitched}"
+        );
         let (mscz, xml) = compile_bekern_to_mscz_and_musicxml(raw, Some("Full Multi")).unwrap();
         assert!(!has_errors(&validate_mscz(&mscz)));
         assert!(!has_errors(&validate_musicxml(&xml)));
@@ -2223,10 +4291,14 @@ mod tests {
         let mscz = compile_bekern_to_mscz(bekern, Some("Abstained")).unwrap();
         let contents = crate::read_mscz(&mscz).unwrap();
         assert!(contents.mscx.contains("<museScore"));
-        assert!(contents.mscx.contains("<metaTag name=\"workTitle\">Abstained</metaTag>"));
-        let mscz_meta = compile_bekern_to_mscz_with_meta(bekern, Some("Abstained"), None, None).unwrap();
+        assert!(contents
+            .mscx
+            .contains("<metaTag name=\"workTitle\">Abstained</metaTag>"));
+        let mscz_meta =
+            compile_bekern_to_mscz_with_meta(bekern, Some("Abstained"), None, None).unwrap();
         assert_eq!(crate::read_mscz(&mscz_meta).unwrap().mscx, contents.mscx);
-        let (mscz_f, xml_f) = compile_bekern_to_mscz_and_musicxml(bekern, Some("Abstained")).unwrap();
+        let (mscz_f, xml_f) =
+            compile_bekern_to_mscz_and_musicxml(bekern, Some("Abstained")).unwrap();
         assert_eq!(crate::read_mscz(&mscz_f).unwrap().mscx, contents.mscx);
         assert!(xml_f.contains("<work-title>Abstained</work-title>"));
         assert!(validate_bekern_syntax_str(bekern).is_ok());
@@ -2333,7 +4405,10 @@ mod tests {
 </score-partwise>"#;
         let bytes = compile_musicxml_to_mscz(xml, Some("My Combined Score"))
             .expect("compile_musicxml_to_mscz should succeed");
-        assert!(bytes.len() > 100 && &bytes[0..2] == b"PK", "expected valid ZIP/.mscz");
+        assert!(
+            bytes.len() > 100 && &bytes[0..2] == b"PK",
+            "expected valid ZIP/.mscz"
+        );
         let issues = crate::validate_mscz(&bytes);
         assert!(issues.is_empty(), "unexpected mscz issues: {issues:?}");
     }
@@ -2391,9 +4466,8 @@ mod tests {
             )
         };
         assert!(framed_len > 4);
-        let framed = unsafe {
-            std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec()
-        };
+        let framed =
+            unsafe { std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec() };
         let mscz_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
         let mscz_bytes = &framed[4..4 + mscz_len];
         let xml = std::str::from_utf8(&framed[4 + mscz_len..]).expect("utf-8 musicxml");
@@ -2410,15 +4484,31 @@ mod tests {
         assert!(xml.contains("<credit-words>7</credit-words>"));
 
         let contents = crate::read_mscz(mscz_bytes).expect("read_mscz");
-        assert!(contents.mscx.contains("<metaTag name=\"workTitle\">Autumn Leaves &amp; &lt;Stars&gt;</metaTag>"));
-        assert!(contents.mscx.contains("<metaTag name=\"subtitle\">Op. 12 &quot;Nocturne&quot;</metaTag>"));
-        assert!(contents.mscx.contains("<metaTag name=\"composer\">J. Doe</metaTag>"));
-        assert!(contents.mscx.contains("<metaTag name=\"lyricist\">A. Poet</metaTag>"));
-        assert!(contents.mscx.contains("<metaTag name=\"arranger\">B. Arranger</metaTag>"));
-        assert!(contents.mscx.contains("<metaTag name=\"copyright\">© 2026 Public Domain</metaTag>"));
-        assert!(contents.mscx.contains("<metaTag name=\"pageNumber\">7</metaTag>"));
+        assert!(contents
+            .mscx
+            .contains("<metaTag name=\"workTitle\">Autumn Leaves &amp; &lt;Stars&gt;</metaTag>"));
+        assert!(contents
+            .mscx
+            .contains("<metaTag name=\"subtitle\">Op. 12 &quot;Nocturne&quot;</metaTag>"));
+        assert!(contents
+            .mscx
+            .contains("<metaTag name=\"composer\">J. Doe</metaTag>"));
+        assert!(contents
+            .mscx
+            .contains("<metaTag name=\"lyricist\">A. Poet</metaTag>"));
+        assert!(contents
+            .mscx
+            .contains("<metaTag name=\"arranger\">B. Arranger</metaTag>"));
+        assert!(contents
+            .mscx
+            .contains("<metaTag name=\"copyright\">© 2026 Public Domain</metaTag>"));
+        assert!(contents
+            .mscx
+            .contains("<metaTag name=\"pageNumber\">7</metaTag>"));
         assert!(contents.mscx.contains("<oddFooterC>$C</oddFooterC>"));
-        assert!(contents.mscx.contains("<pageNumberOffset>6</pageNumberOffset>"));
+        assert!(contents
+            .mscx
+            .contains("<pageNumberOffset>6</pageNumberOffset>"));
         wasm_clear();
     }
 
@@ -2445,9 +4535,8 @@ mod tests {
             )
         };
         assert!(framed_len > 8);
-        let framed = unsafe {
-            std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec()
-        };
+        let framed =
+            unsafe { std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec() };
         assert_eq!(framed.len(), framed_len);
         let mscz_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
         let xml_len = u32::from_le_bytes([framed[4], framed[5], framed[6], framed[7]]) as usize;
@@ -2456,8 +4545,8 @@ mod tests {
         let mscz_bytes = &framed[8..8 + mscz_len];
         let xml = std::str::from_utf8(&framed[8 + mscz_len..8 + mscz_len + xml_len])
             .expect("utf-8 musicxml");
-        let meta_json = std::str::from_utf8(&framed[8 + mscz_len + xml_len..])
-            .expect("utf-8 meta json");
+        let meta_json =
+            std::str::from_utf8(&framed[8 + mscz_len + xml_len..]).expect("utf-8 meta json");
 
         assert!(!has_errors(&validate_mscz(mscz_bytes)));
         assert!(!has_errors(&validate_musicxml(xml)));
@@ -2477,7 +4566,9 @@ mod tests {
         let meta: serde_json::Value = serde_json::from_str(meta_json).expect("valid meta json");
         assert_eq!(meta["used_lenient"], true);
         assert_eq!(meta["staff_to_xml_part"], serde_json::json!([0, 0, 1]));
-        let map = meta["measure_index_map"].as_array().expect("measure_index_map array");
+        let map = meta["measure_index_map"]
+            .as_array()
+            .expect("measure_index_map array");
         assert_eq!(map.len(), 12, "4 bars * 3 staves = 12 entries: {map:?}");
         // Leading empty `<sys>` after `<schema:full> <score_meta>...</score_meta>` must stay sys=1.
         assert_eq!(map[0]["sys"], 1);
@@ -2488,10 +4579,14 @@ mod tests {
         // Bar 3 is multirest-4 starting at measure_list_index=2; bar 4 jumps to slot 6!
         let bar3: Vec<_> = map.iter().filter(|e| e["bekern_bar_index"] == 2).collect();
         assert_eq!(bar3.len(), 3);
-        assert!(bar3.iter().all(|e| e["measure_list_index"] == 2 && e["xml_measure_1based"] == 3));
+        assert!(bar3
+            .iter()
+            .all(|e| e["measure_list_index"] == 2 && e["xml_measure_1based"] == 3));
         let bar4: Vec<_> = map.iter().filter(|e| e["bekern_bar_index"] == 3).collect();
         assert_eq!(bar4.len(), 3);
-        assert!(bar4.iter().all(|e| e["measure_list_index"] == 6 && e["xml_measure_1based"] == 7));
+        assert!(bar4
+            .iter()
+            .all(|e| e["measure_list_index"] == 6 && e["xml_measure_1based"] == 7));
         wasm_clear();
     }
 
@@ -2508,9 +4603,8 @@ mod tests {
             )
         };
         assert!(framed_len > 8);
-        let framed = unsafe {
-            std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec()
-        };
+        let framed =
+            unsafe { std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec() };
         let mscz_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
         let xml_len = u32::from_le_bytes([framed[4], framed[5], framed[6], framed[7]]) as usize;
         let meta_json = std::str::from_utf8(&framed[8 + mscz_len + xml_len..]).unwrap();
@@ -2530,13 +4624,15 @@ mod tests {
             )
         };
         assert!(e_len > 8);
-        let e_framed = unsafe {
-            std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec()
-        };
-        let e_mscz = u32::from_le_bytes([e_framed[0], e_framed[1], e_framed[2], e_framed[3]]) as usize;
-        let e_xml = u32::from_le_bytes([e_framed[4], e_framed[5], e_framed[6], e_framed[7]]) as usize;
+        let e_framed =
+            unsafe { std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec() };
+        let e_mscz =
+            u32::from_le_bytes([e_framed[0], e_framed[1], e_framed[2], e_framed[3]]) as usize;
+        let e_xml =
+            u32::from_le_bytes([e_framed[4], e_framed[5], e_framed[6], e_framed[7]]) as usize;
         let e_meta: serde_json::Value =
-            serde_json::from_str(std::str::from_utf8(&e_framed[8 + e_mscz + e_xml..]).unwrap()).unwrap();
+            serde_json::from_str(std::str::from_utf8(&e_framed[8 + e_mscz + e_xml..]).unwrap())
+                .unwrap();
         assert_eq!(e_meta["used_lenient"], false);
         assert_eq!(e_meta["staff_to_xml_part"], serde_json::json!([]));
         assert_eq!(e_meta["measure_index_map"], serde_json::json!([]));
@@ -2635,14 +4731,21 @@ mod tests {
         let ann_bytes =
             unsafe { slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()).to_vec() };
         let issues = validate_mscz(&ann_bytes);
-        assert!(!has_errors(&issues), "annotated mscz validation failed: {issues:?}");
+        assert!(
+            !has_errors(&issues),
+            "annotated mscz validation failed: {issues:?}"
+        );
 
         let ann_mscx = crate::read_mscz(&ann_bytes).expect("read annotated").mscx;
         // Split top-level `<Score> ... <Staff id="1"> ... <Staff id="2"> ... <Staff id="3">`.
         let score_body = ann_mscx.split("<VBox>").nth(1).unwrap_or(&ann_mscx);
         let staff_chunks: Vec<&str> = ann_mscx.split("\n    <Staff id=\"").skip(1).collect();
         // Skip Part-definition `<Staff id="` (indented 6 spaces, not 4); take only Score's 4-space `<Staff id="`.
-        assert_eq!(staff_chunks.len(), 3, "expected 3 score staves (Piano RH, Piano LH, Trumpet): {score_body}");
+        assert_eq!(
+            staff_chunks.len(),
+            3,
+            "expected 3 score staves (Piano RH, Piano LH, Trumpet): {score_body}"
+        );
         let s1_measures: Vec<&str> = staff_chunks[0].split("<Measure>").skip(1).collect();
         let s2_measures: Vec<&str> = staff_chunks[1].split("<Measure>").skip(1).collect();
         let s3_measures: Vec<&str> = staff_chunks[2].split("<Measure>").skip(1).collect();
@@ -2669,7 +4772,10 @@ mod tests {
             if body.contains("<visible>0</visible>") {
                 assert!(!body.contains("<color "), "hidden rest colored: {body}");
             } else {
-                assert!(body.contains("<color r=\"217\" g=\"119\" b=\"6\" a=\"255\"/>"), "visible rest uncolored: {body}");
+                assert!(
+                    body.contains("<color r=\"217\" g=\"119\" b=\"6\" a=\"255\"/>"),
+                    "visible rest uncolored: {body}"
+                );
             }
         }
 
@@ -2698,7 +4804,10 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert!(err_msg.contains("unsupported level"), "unexpected error: {err_msg}");
+        assert!(
+            err_msg.contains("unsupported level"),
+            "unexpected error: {err_msg}"
+        );
         wasm_clear();
     }
 
@@ -2750,9 +4859,545 @@ mod tests {
         assert_eq!(ov.annotations[0].label.as_deref(), Some("F#4 → G4"));
         assert_eq!(ov.annotations[0].measure_list_index, 2);
 
-        assert!(parse_uncertainty_overlay_json(r#"[{"part_index":-1,"measure_list_index":0,"level":"amber"}]"#).is_err());
-        assert!(parse_uncertainty_overlay_json(r#"[{"part_index":0,"measure_list_index":0.5,"level":"amber"}]"#).is_err());
-        assert!(parse_uncertainty_overlay_json(r#"[{"part_index":0,"measure_list_index":0}]"#).is_err());
+        assert!(parse_uncertainty_overlay_json(
+            r#"[{"part_index":-1,"measure_list_index":0,"level":"amber"}]"#
+        )
+        .is_err());
+        assert!(parse_uncertainty_overlay_json(
+            r#"[{"part_index":0,"measure_list_index":0.5,"level":"amber"}]"#
+        )
+        .is_err());
+        assert!(
+            parse_uncertainty_overlay_json(r#"[{"part_index":0,"measure_list_index":0}]"#).is_err()
+        );
         assert!(parse_uncertainty_overlay_json(r#"[] trailing"#).is_err());
+    }
+
+    unsafe fn read_last_result_str() -> String {
+        let bytes = slice::from_raw_parts(wasm_result_ptr(), wasm_result_len());
+        std::str::from_utf8(bytes).unwrap().to_string()
+    }
+
+    unsafe fn read_last_error_str() -> String {
+        let bytes = slice::from_raw_parts(wasm_error_ptr(), wasm_error_len());
+        std::str::from_utf8(bytes).unwrap().to_string()
+    }
+
+    #[test]
+    fn c_abi_abi_version_and_fsa_lifecycle() {
+        assert_eq!(mscz_abi_version(), 2);
+
+        let vocab = [
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<sys>",
+            "<schema:full>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "whole",
+            "C",
+            "4",
+            "bar",
+            "bar-light-heavy",
+        ];
+        let vocab_json = serde_json::to_string(&vocab).unwrap();
+        let opts_json = r#"{"strict":true}"#;
+        let h1 = unsafe {
+            fsa_new(
+                vocab_json.as_ptr(),
+                vocab_json.len(),
+                opts_json.as_ptr(),
+                opts_json.len(),
+            )
+        };
+        assert_ne!(h1, 0, "fsa_new failed: {}", unsafe {
+            read_last_error_str()
+        });
+
+        // Second fsa_new hits content-hashed VocabIndex cache cleanly
+        let h_cached =
+            unsafe { fsa_new(vocab_json.as_ptr(), vocab_json.len(), std::ptr::null(), 0) };
+        assert_ne!(h_cached, 0);
+        assert_eq!(fsa_free(h_cached), 1);
+
+        // Step through a valid 4/4 measure
+        let schema_id = 4u32;
+        assert_eq!(fsa_step(h1, schema_id), 1);
+        for tok in ["clef-G-2", "key+0", "time-4-4", "whole", "C", "4"] {
+            assert_eq!(
+                unsafe { fsa_step_token(h1, tok.as_ptr(), tok.len()) },
+                1,
+                "failed on {tok}: {}",
+                unsafe { read_last_error_str() }
+            );
+        }
+
+        // Query mask & select next token
+        let mut mask = vec![0u8; vocab.len()];
+        let eos_allowed =
+            unsafe { fsa_allow_mask(h1, mask.as_mut_ptr(), mask.len(), std::ptr::null(), 0) };
+        assert!(eos_allowed >= 0);
+        assert_eq!(mask[11], 1, "bar should be legal after full 4/4 measure");
+
+        let mut logits = vec![-10.0f32; vocab.len()];
+        logits[11] = 8.5; // bar
+        logits[12] = 4.0; // bar-light-heavy
+        let best = unsafe {
+            fsa_select_next_token(h1, logits.as_ptr(), logits.len(), std::ptr::null(), 0)
+        };
+        assert_eq!(best, 11);
+
+        let stat_len = unsafe {
+            fsa_select_next_token_with_stats(
+                h1,
+                logits.as_ptr(),
+                logits.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert!(stat_len > 0);
+        let stat_json: serde_json::Value =
+            serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+        assert_eq!(stat_json["best_id"], 11);
+        assert!(stat_json["margin"].as_f64().unwrap() > 4.0);
+
+        // Step bar and clone handle
+        assert_eq!(fsa_step(h1, 11), 1);
+        assert_eq!(fsa_can_emit_eos(h1, -1, -1), 1);
+        let _sys_ok = fsa_can_emit_sys(h1);
+
+        let mut summary = FsaStateSummary::default();
+        let q_len = unsafe { fsa_query_state(h1, &mut summary as *mut FsaStateSummary) };
+        assert!(q_len > 0);
+        assert!(summary.pos >= 8);
+        assert_eq!(summary.can_emit_eos, 1);
+        let q_json: serde_json::Value =
+            serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+        assert_eq!(q_json["pos"], summary.pos);
+
+        let h2 = fsa_clone(h1);
+        assert_ne!(h2, 0);
+        assert_ne!(h2, h1);
+
+        assert_eq!(fsa_reset_system(h2), 1);
+        assert_eq!(fsa_reset(h2), 1);
+        let mut reset_summary = FsaStateSummary::default();
+        assert!(unsafe { fsa_query_state(h2, &mut reset_summary as *mut FsaStateSummary) } > 0);
+        assert_eq!(reset_summary.pos, 0);
+
+        // Free and verify stale handle rejection
+        assert_eq!(fsa_free(h1), 1);
+        assert_eq!(fsa_free(h2), 1);
+        assert_eq!(fsa_free(h1), 0);
+        assert!(!unsafe { read_last_error_str() }.is_empty());
+        wasm_clear();
+    }
+
+    #[test]
+    fn c_abi_ocr_metadata_and_classifiers() {
+        let dirty = "  <dir> Ma\u{0308}ßig @3 </text_span>  ";
+        let san_len = unsafe { ocr_sanitize_text(dirty.as_ptr(), dirty.len()) };
+        assert!(san_len > 0);
+        assert_eq!(unsafe { read_last_result_str() }, "Mäßig");
+
+        let tempo = "Allegro moderato";
+        assert_eq!(
+            unsafe { ocr_is_musical_tempo_marking(tempo.as_ptr(), tempo.len()) },
+            1
+        );
+        let dir = "pizz.";
+        assert_eq!(
+            unsafe { ocr_is_in_score_directive(dir.as_ptr(), dir.len()) },
+            1
+        );
+        let score_lbl = "Full Score";
+        assert_eq!(
+            unsafe { ocr_is_score_type_label(score_lbl.as_ptr(), score_lbl.len()) },
+            1
+        );
+        let part_lbl = "Clarinet in Bb";
+        assert_eq!(
+            unsafe { ocr_is_part_or_score_type_label(part_lbl.as_ptr(), part_lbl.len()) },
+            1
+        );
+        let grade = "Grade 3";
+        assert_eq!(
+            unsafe { ocr_is_grade_or_duration(grade.as_ptr(), grade.len()) },
+            1
+        );
+        let copy = "Copyright © 2024";
+        assert_eq!(
+            unsafe { ocr_is_copyright_text(copy.as_ptr(), copy.len()) },
+            1
+        );
+        let comp = "by J. S. Bach";
+        assert_eq!(unsafe { ocr_is_by_composer(comp.as_ptr(), comp.len()) }, 1);
+        let margin = "RLRR";
+        assert_eq!(
+            unsafe { ocr_is_non_metadata_margin_noise(margin.as_ptr(), margin.len()) },
+            1
+        );
+
+        let tag = "<harm>";
+        let chord = "Cmaj7";
+        assert_eq!(
+            unsafe {
+                ocr_validate_text_for_tag(tag.as_ptr(), tag.len(), chord.as_ptr(), chord.len(), 0)
+            },
+            1
+        );
+
+        let multi = "Am7 D7 Gmaj7";
+        let split_len = unsafe { ocr_split_multi_chord_tokens(multi.as_ptr(), multi.len(), 0) };
+        assert!(split_len > 0);
+        let split_vec: Vec<String> =
+            serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+        assert_eq!(split_vec, vec!["Am7", "D7", "Gmaj7"]);
+
+        let req = r#"{
+            "mode": "browser",
+            "prose_regions": [
+                {"cls": "title", "score": 0.95, "bbox_norm": [0.2, 0.05, 0.8, 0.12], "text": "Moonlight Sonata"},
+                {"cls": "composer", "score": 0.92, "bbox_norm": [0.65, 0.12, 0.95, 0.18], "text": "L. van Beethoven"}
+            ]
+        }"#;
+        let meta_len = unsafe { ocr_extract_page_metadata_json(req.as_ptr(), req.len()) };
+        assert!(meta_len > 0, "extract failed: {}", unsafe {
+            read_last_error_str()
+        });
+        let meta_json = unsafe { read_last_result_str() };
+        let parsed_meta: serde_json::Value = serde_json::from_str(&meta_json).unwrap();
+        assert_eq!(parsed_meta["title"], "Moonlight Sonata");
+        assert_eq!(parsed_meta["composer"], "L. van Beethoven");
+
+        let pages_json = format!("[{meta_json}]");
+        let merged_len =
+            unsafe { ocr_merge_page_metadata_json(pages_json.as_ptr(), pages_json.len()) };
+        assert!(merged_len > 0);
+        let merged_json = unsafe { read_last_result_str() };
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list><part id="P1"><measure number="1"><note><rest/><duration>4</duration></note></measure></part></score-partwise>"#;
+        let inj_len = unsafe {
+            ocr_inject_metadata_into_musicxml(
+                xml.as_ptr(),
+                xml.len(),
+                merged_json.as_ptr(),
+                merged_json.len(),
+                1,
+            )
+        };
+        assert!(inj_len > 0);
+        let updated_xml = unsafe { read_last_result_str() };
+        assert!(updated_xml.contains("Moonlight Sonata"));
+        assert!(updated_xml.contains("L. van Beethoven"));
+        wasm_clear();
+    }
+
+    #[test]
+    fn c_abi_bekern_sanitize_and_token_class() {
+        let dur_tok = "quarter";
+        assert_ne!(
+            unsafe { bekern_classify_token(dur_tok.as_ptr(), dur_tok.len()) },
+            0
+        );
+
+        let raw = "<bos> <schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar <dir> mf </text_span> <eos>";
+        let san_len = unsafe { bekern_sanitize_for_compile(raw.as_ptr(), raw.len(), 1, 1) };
+        assert!(san_len > 0);
+        let sanitized = unsafe { read_last_result_str() };
+        assert!(!sanitized.contains("<bos>"));
+        assert!(!sanitized.contains("<eos>"));
+        assert!(sanitized.contains("quarter"));
+
+        let cand_len =
+            unsafe { bekern_build_compile_fallback_candidates_json(raw.as_ptr(), raw.len(), 1) };
+        assert!(cand_len > 0);
+        let cands: Vec<String> = serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+        assert!(!cands.is_empty());
+
+        let page1 = "clef-G-2 key-1 time-3-4 quarter F 4 half A 4 bar";
+        let tail_len = unsafe { bekern_extract_page_tail_state_json(page1.as_ptr(), page1.len()) };
+        assert!(tail_len > 0);
+        let tail_json = unsafe { read_last_result_str() };
+        let tail_vec: Vec<String> = serde_json::from_str(&tail_json).unwrap();
+        assert!(tail_vec.contains(&"clef-G-2".to_string()));
+        assert!(tail_vec.contains(&"key-1".to_string()));
+
+        let page2 = "quarter C 5 half F 5 bar-light-heavy";
+        let carry_len = unsafe {
+            bekern_apply_cross_page_header_carryover(
+                page2.as_ptr(),
+                page2.len(),
+                tail_json.as_ptr(),
+                tail_json.len(),
+            )
+        };
+        assert!(carry_len > 0);
+        let carried = unsafe { read_last_result_str() };
+        assert!(carried.contains("clef-G-2"));
+        assert!(carried.contains("key-1"));
+        assert!(carried.contains("time-3-4"));
+        wasm_clear();
+    }
+
+    #[test]
+    fn c_abi_decode_guards_and_monitor() {
+        assert_eq!(guard_compute_dynamic_max_bar_toks(1, -1, -1), 64);
+        assert_eq!(guard_compute_dynamic_max_bar_toks(4, -1, -1), 112);
+        assert_eq!(guard_effective_max_bar_toks(4, 1, 64), 192);
+
+        let eos_req = r#"{"emitted_systems":1,"expected_sys_count":4.0,"n_tokens":80}"#;
+        assert_eq!(
+            unsafe { guard_should_suppress_early_eos_json(eos_req.as_ptr(), eos_req.len()) },
+            1
+        );
+
+        let loop_req = r#"{"tokens":[1,2,3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2,3,4],"window":8,"repeats":4}"#;
+        let loop_len =
+            unsafe { guard_detect_repetition_loop_json(loop_req.as_ptr(), loop_req.len()) };
+        assert!(loop_len > 0);
+        let loop_res: serde_json::Value =
+            serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+        assert_eq!(loop_res["detected"], true);
+        assert_eq!(loop_res["period"], 4);
+
+        let vocab = [
+            "<pad>", "<bos>", "<eos>", "<sys>", "clef-G-2", "key+0", "time-4-4", "whole", "C", "4",
+            "bar", "bar-rest",
+        ];
+        let vocab_json = serde_json::to_string(&vocab).unwrap();
+        let gate_req = serde_json::json!({
+            "failed_tokens": [11, 10],
+            "failed_raw_lp": -2.0,
+            "failed_errs": {"meter_err": 4.0},
+            "candidates": [{
+                "tokens": [7, 8, 9, 10],
+                "raw_lp": -2.4,
+                "errs": {"meter_err": 0.0, "staff_err": 0.0, "max_reg_jump": 0.0, "n_staves": 1}
+            }],
+            "vocab": vocab,
+            "config": {"enabled": true}
+        })
+        .to_string();
+        let gate_len =
+            unsafe { guard_evaluate_rewind_gate_json(gate_req.as_ptr(), gate_req.len()) };
+        assert!(gate_len > 0);
+        let gate_res: serde_json::Value =
+            serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+        assert_eq!(gate_res["accepted"], true);
+        assert_eq!(gate_res["tokens"], serde_json::json!([7, 8, 9, 10]));
+
+        // Monitor lifecycle
+        let mon_cfg = r#"{"enabled":true}"#;
+        let mh = unsafe {
+            monitor_new(
+                vocab_json.as_ptr(),
+                vocab_json.len(),
+                mon_cfg.as_ptr(),
+                mon_cfg.len(),
+            )
+        };
+        assert_ne!(mh, 0);
+        for (idx, tok_id) in [4u32, 5, 6, 7, 8, 9, 10].iter().enumerate() {
+            let step_len = monitor_step_json(mh, *tok_id, idx + 1, (idx + 1) as i32, -0.1, 2.5, 0);
+            assert!(step_len > 0);
+            let step_json: serde_json::Value =
+                serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+            assert_eq!(step_json["action"], "continue");
+        }
+        assert_eq!(monitor_reset(mh), 1);
+        assert_eq!(monitor_free(mh), 1);
+        assert_eq!(monitor_free(mh), 0);
+        wasm_clear();
+    }
+
+    #[test]
+    fn c_abi_prose_decode_regions_json() {
+        let num_classes = 12usize;
+        let grid_h = 4usize;
+        let grid_w = 4usize;
+        let mut cls_logits = vec![-10.0f32; grid_h * grid_w * num_classes];
+        let mut box_regs = vec![0.0f32; grid_h * grid_w * 4];
+        // Cell (1, 2), class 0 ("title") in planar [C, H, W] cls_logits
+        let cell = grid_w + 2;
+        cls_logits[cell] = 5.0;
+        box_regs[cell * 4..cell * 4 + 4].copy_from_slice(&[0.2, 0.05, 0.8, 0.15]);
+
+        let opts = r#"{"score_thresh":0.5,"box_layout":"nhwc","box_decode_mode":"boxes_norm"}"#;
+        let out_len = unsafe {
+            prose_decode_regions_json(
+                cls_logits.as_ptr(),
+                cls_logits.len(),
+                box_regs.as_ptr(),
+                box_regs.len(),
+                num_classes,
+                grid_h,
+                grid_w,
+                opts.as_ptr(),
+                opts.len(),
+            )
+        };
+        assert!(
+            out_len > 0,
+            "prose_decode_regions_json failed: {}",
+            unsafe { read_last_error_str() }
+        );
+        let regions: Vec<serde_json::Value> =
+            serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0]["cls"], "title");
+        wasm_clear();
+    }
+
+    #[test]
+    fn c_abi_geom_plan_page_geometry_json() {
+        let req = r#"{
+            "img_w": 2480,
+            "img_h": 3508,
+            "sp_px": 14.0,
+            "num_staves": 24,
+            "staff_centers_y": [
+                250.0, 350.0, 450.0, 550.0, 650.0, 750.0, 850.0, 950.0, 1050.0, 1150.0, 1250.0, 1350.0,
+                1750.0, 1850.0, 1950.0, 2050.0, 2150.0, 2250.0, 2350.0, 2450.0, 2550.0, 2650.0, 2750.0, 2850.0
+            ],
+            "system_bands_y": [
+                [200.0, 1500.0],
+                [1700.0, 3000.0]
+            ]
+        }"#;
+        let out_len = unsafe { geom_plan_page_geometry_json(req.as_ptr(), req.len()) };
+        assert!(
+            out_len > 0,
+            "geom_plan_page_geometry_json failed: {}",
+            unsafe { read_last_error_str() }
+        );
+        let plan: serde_json::Value =
+            serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+        assert_eq!(plan["needs_gear2"], true);
+        assert!(plan["bands"].as_array().is_some_and(|b| !b.is_empty()));
+        wasm_clear();
+    }
+
+    #[test]
+    fn c_abi_consolidated_round1_fixes_verification() {
+        // 1. stitch_uni_bekern consumes time-open..time-close, key-custom-open..key-custom-close,
+        //    <tuning-custom>..</tuning-custom>, group-none, key-atonal, and <transpose> diat/chrom args.
+        let v4_stream = "<bos> <schema:full> <group> group-none <part> <staff-def> lines-6 <tuning-custom> E 2 A 2 D 3 G 3 B 3 E 4 </tuning-custom> clef-G-2 key-custom-open F 4 a1 key-custom-close time-open 5 / 8 time-close <transpose> diat-1 chrom-2 quarter C 4 bar <sys> <group> group-none <part> <staff-def> lines-6 <tuning-custom> E 2 A 2 D 3 G 3 B 3 E 4 </tuning-custom> clef-G-2 key-custom-open F 4 a1 key-custom-close time-open 5 / 8 time-close <transpose> diat-1 chrom-2 quarter D 4 bar-light-heavy <eos>";
+        let stitched = stitch_uni_bekern(v4_stream);
+        assert!(stitched.contains("<tuning-custom> E 2 A 2 D 3 G 3 B 3 E 4 </tuning-custom>"));
+        assert!(stitched.contains("time-open 5 / 8 time-close"));
+        assert!(stitched.contains("key-custom-open F 4 a1 key-custom-close"));
+        // System 2 unchanged courtesy headers should be stripped cleanly
+        assert_eq!(stitched.matches("time-open").count(), 1);
+        assert_eq!(stitched.matches("key-custom-open").count(), 1);
+
+        // Non-active clef modifiers (clef-cue, clef-after-barline, clef-hidden) and
+        // non-time-sig time-* tokens must not corrupt active_clefs / active_time.
+        let cue_stream = "<bos> clef-G-2 key+0 time-4-4 quarter C 4 clef-cue clef-F-4 clef-hidden time-single bar <sys> clef-G-2 key+0 time-4-4 quarter D 4 bar-light-heavy <eos>";
+        let cue_stitched = stitch_uni_bekern(cue_stream);
+        assert_eq!(
+            cue_stitched,
+            "clef-G-2 key+0 time-4-4 quarter C 4 clef-cue clef-F-4 clef-hidden time-single bar <sys> clef-G-2 quarter D 4 bar-light-heavy"
+        );
+
+        // 2. guard_compute_dynamic_max_bar_toks: -1 uses default per_staff_extra=28; 0 overrides
+        assert_eq!(guard_compute_dynamic_max_bar_toks(14, 150, -1), 392);
+        assert_eq!(guard_compute_dynamic_max_bar_toks(14, 150, 0), 150);
+
+        // 3. fsa_select_next_token_with_stats with all -inf legal logits picks a legal token
+        //    (not <pad>) and emits finite JSON numbers (never JSON null for margin/logits)
+        let vocab = [
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<sys>",
+            "<schema:full>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "whole",
+            "C",
+            "4",
+            "bar",
+        ];
+        let vocab_json = serde_json::to_string(&vocab).unwrap();
+        let h = unsafe { fsa_new(vocab_json.as_ptr(), vocab_json.len(), std::ptr::null(), 0) };
+        assert_ne!(h, 0);
+        assert_eq!(fsa_step(h, 4), 1); // <schema:full> -> next legal tokens are clef-G-2 etc., NOT <pad>
+        let all_neg_inf = vec![f32::NEG_INFINITY; vocab.len()];
+        let picked = unsafe {
+            fsa_select_next_token(
+                h,
+                all_neg_inf.as_ptr(),
+                all_neg_inf.len(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert!(picked > 0, "expected legal token > 0, got {picked}");
+        let stat_len = unsafe {
+            fsa_select_next_token_with_stats(
+                h,
+                all_neg_inf.as_ptr(),
+                all_neg_inf.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert!(stat_len > 0);
+        let stat_str = unsafe { read_last_result_str() };
+        let stat_val: serde_json::Value = serde_json::from_str(&stat_str).unwrap();
+        assert!(stat_val["margin"].is_f64());
+        assert!(stat_val["top1_logit"].is_f64());
+        assert!(stat_val["second_logit"].is_f64());
+        assert_eq!(fsa_free(h), 1);
+
+        // 4. prose_decode_regions_with_orient_json decodes orientation degrees
+        let num_classes = 12usize;
+        let grid_h = 4usize;
+        let grid_w = 4usize;
+        let hw = grid_h * grid_w;
+        let mut cls_logits = vec![-10.0f32; hw * num_classes];
+        let mut box_regs = vec![0.0f32; hw * 4];
+        let mut orient_logits = vec![-2.0f32; hw * 3];
+        let cell = grid_w + 2;
+        cls_logits[cell] = 5.0;
+        box_regs[cell * 4..cell * 4 + 4].copy_from_slice(&[0.2, 0.05, 0.8, 0.15]);
+        orient_logits[cell * 3 + 1] = 4.0; // 90 deg
+        let opts = r#"{"score_thresh":0.5,"box_layout":"nhwc","box_decode_mode":"boxes_norm"}"#;
+        let p_len = unsafe {
+            prose_decode_regions_with_orient_json(
+                cls_logits.as_ptr(),
+                cls_logits.len(),
+                box_regs.as_ptr(),
+                box_regs.len(),
+                orient_logits.as_ptr(),
+                orient_logits.len(),
+                num_classes,
+                grid_h,
+                grid_w,
+                opts.as_ptr(),
+                opts.len(),
+            )
+        };
+        assert!(p_len > 0);
+        let regions: Vec<serde_json::Value> =
+            serde_json::from_str(&unsafe { read_last_result_str() }).unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0]["orientation_deg"], 90);
+
+        // 5. ffi_catch catches panics and populates LAST_ERROR
+        let caught = ffi_catch(0usize, || -> usize { panic!("boom test") });
+        assert_eq!(caught, 0);
+        assert!(unsafe { read_last_error_str() }.contains("boom test"));
+        wasm_clear();
     }
 }

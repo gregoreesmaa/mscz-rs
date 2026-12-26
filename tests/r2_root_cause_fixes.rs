@@ -25,7 +25,10 @@ fn lenient_overfill_isolates_to_wrapped_voice_without_sibling_rest_poisoning() {
     let over_s0 = "voice-1 quarter C 5 quarter D 5 eighth E 5 half A 5 ";
     let sibling_bar = "<staff> voice-1 whole G 4 ".repeat(14);
     let bar1 = format!("{over_s0}{sibling_bar}bar ");
-    let bar2 = format!("voice-1 whole C 5 {}bar-light-heavy", "<staff> voice-1 whole G 4 ".repeat(14));
+    let bar2 = format!(
+        "voice-1 whole C 5 {}bar-light-heavy",
+        "<staff> voice-1 whole G 4 ".repeat(14)
+    );
     let stream = format!("<schema:full> {hdr}{bar1}{bar2}");
 
     let (dec, _) = decode_bekern_unmerged_lenient(&stream).expect("decode 15-staff overfill");
@@ -41,8 +44,16 @@ fn lenient_overfill_isolates_to_wrapped_voice_without_sibling_rest_poisoning() {
     let (score, mut losses) = parse_score(&dec).expect("parse score");
     let wins = score.measure_windows();
     assert_eq!(wins.len(), 2);
-    assert_eq!(wins[0].1 - wins[0].0, 1920, "bar 1 must stay 4/4 (1920 ticks)");
-    assert_eq!(wins[1].1 - wins[1].0, 1920, "bar 2 must stay 4/4 (1920 ticks)");
+    assert_eq!(
+        wins[0].1 - wins[0].0,
+        1920,
+        "bar 1 must stay 4/4 (1920 ticks)"
+    );
+    assert_eq!(
+        wins[1].1 - wins[1].0,
+        1920,
+        "bar 2 must stay 4/4 (1920 ticks)"
+    );
 
     let xml = to_musicxml(&score, &mut losses);
     assert!(!xml.contains("printed_meter_mismatch"));
@@ -66,19 +77,31 @@ fn lenient_overfill_isolates_to_wrapped_voice_without_sibling_rest_poisoning() {
 #[test]
 fn phantom_zero_note_staves_strip_66_to_15_and_multipage_16_to_15_preserving_cutaway() {
     let hdr15 = (0..15)
-        .map(|i| format!("<part> <part_name> Inst{i} </text_span> <staff-def> clef-G-2 key+0 time-4-4"))
+        .map(|i| {
+            format!("<part> <part_name> Inst{i} </text_span> <staff-def> clef-G-2 key+0 time-4-4")
+        })
         .collect::<Vec<_>>()
         .join(" ");
 
     // 1. 1-bar runaway `<staff> bar-rest` loop (15 real + 51 phantom = 66 slots -> 15 parts).
     let real_15 = (0..15)
-        .map(|i| if i == 0 { "voice-1 whole C 5".to_string() } else { "<staff> voice-1 whole G 4".to_string() })
+        .map(|i| {
+            if i == 0 {
+                "voice-1 whole C 5".to_string()
+            } else {
+                "<staff> voice-1 whole G 4".to_string()
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let phantom_51 = " <staff> bar-rest".repeat(51);
     let stream_66 = format!("<schema:full> {hdr15} {real_15}{phantom_51} bar-light-heavy");
     let (dec_66, _) = decode_bekern_unmerged_lenient(&stream_66).expect("decode 66-staff runaway");
-    assert_eq!(dec_66.parts.len(), 15, "66 phantom staves must strip cleanly back to 15");
+    assert_eq!(
+        dec_66.parts.len(),
+        15,
+        "66 phantom staves must strip cleanly back to 15"
+    );
 
     // 2. Multi-page 16-staff runaway bars above a 15-staff header (Page 1 has 15 staves,
     //    Page 2+3 have 16-staff bars with bar-rest on staff 15 -> folds to 15 parts).
@@ -90,22 +113,40 @@ fn phantom_zero_note_staves_strip_66_to_15_and_multipage_16_to_15_preserving_cut
         bar_16_phantom.repeat(3),
         bar_16_phantom.repeat(3)
     );
-    let (dec_mp, _) = decode_bekern_unmerged_lenient(&stream_mp).expect("decode multi-page 16-staff runaway");
-    assert_eq!(dec_mp.parts.len(), 15, "multi-page 16-staff phantom bars must fold to 15");
+    let (dec_mp, _) =
+        decode_bekern_unmerged_lenient(&stream_mp).expect("decode multi-page 16-staff runaway");
+    assert_eq!(
+        dec_mp.parts.len(),
+        15,
+        "multi-page 16-staff phantom bars must fold to 15"
+    );
 
     // 3. Genuine cutaway orchestral expansion (System 2 header explicitly declares 16 staves)
     //    must preserve all 16 parts.
     let hdr16 = (0..16)
-        .map(|i| format!("<part> <part_name> Inst{i} </text_span> <staff-def> clef-G-2 key+0 time-4-4"))
+        .map(|i| {
+            format!("<part> <part_name> Inst{i} </text_span> <staff-def> clef-G-2 key+0 time-4-4")
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let real_16 = (0..16)
-        .map(|i| if i == 0 { "voice-1 whole C 5".to_string() } else { "<staff> voice-1 whole G 4".to_string() })
+        .map(|i| {
+            if i == 0 {
+                "voice-1 whole C 5".to_string()
+            } else {
+                "<staff> voice-1 whole G 4".to_string()
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
-    let cutaway_16 = format!("<schema:full> {hdr15} {bar_15}<sys> {hdr16} {real_16} bar-light-heavy");
+    let cutaway_16 =
+        format!("<schema:full> {hdr15} {bar_15}<sys> {hdr16} {real_16} bar-light-heavy");
     let (dec_cut, _) = decode_bekern_unmerged_lenient(&cutaway_16).expect("decode 15->16 cutaway");
-    assert_eq!(dec_cut.parts.len(), 16, "genuine 15->16 cutaway expansion must keep 16 parts");
+    assert_eq!(
+        dec_cut.parts.len(),
+        16,
+        "genuine 15->16 cutaway expansion must keep 16 parts"
+    );
 }
 
 #[cfg(feature = "wasm")]
@@ -168,32 +209,86 @@ fn compile_musicxml_to_mscz_preserves_harmony_dynamics_repeats_voltas_tuplets_sl
   </part>
 </score-partwise>"#;
 
-    let mscz_bytes = mscz::wasm::compile_musicxml_to_mscz(xml, None)
-        .expect("compile_musicxml_to_mscz succeeds");
+    let mscz_bytes =
+        mscz::wasm::compile_musicxml_to_mscz(xml, None).expect("compile_musicxml_to_mscz succeeds");
     assert!(validate_mscz(&mscz_bytes).is_empty());
     let contents = read_mscz(&mscz_bytes).expect("read_mscz");
-    assert!(contents.mscx.contains("<Harmony>"), "missing <Harmony>:\n{}", contents.mscx);
-    assert!(contents.mscx.contains("<Dynamic>"), "missing <Dynamic>:\n{}", contents.mscx);
-    assert!(contents.mscx.contains("<startRepeat/>"), "missing <startRepeat/>:\n{}", contents.mscx);
-    assert!(contents.mscx.contains("<endRepeat>"), "missing <endRepeat>:\n{}", contents.mscx);
-    assert!(contents.mscx.contains("<Spanner type=\"Volta\">"), "missing Volta:\n{}", contents.mscx);
-    assert!(contents.mscx.contains("<Tuplet>"), "missing <Tuplet>:\n{}", contents.mscx);
-    assert!(contents.mscx.contains("<Spanner type=\"Slur\">"), "missing Slur:\n{}", contents.mscx);
-    assert!(contents.mscx.contains("<acciaccatura/>"), "missing grace note:\n{}", contents.mscx);
-    assert!(contents.mscx.contains("<Lyrics>"), "missing <Lyrics>:\n{}", contents.mscx);
-    assert!(contents.mscx.contains("<concertClefType>F</concertClefType>"), "missing bass clef:\n{}", contents.mscx);
+    assert!(
+        contents.mscx.contains("<Harmony>"),
+        "missing <Harmony>:\n{}",
+        contents.mscx
+    );
+    assert!(
+        contents.mscx.contains("<Dynamic>"),
+        "missing <Dynamic>:\n{}",
+        contents.mscx
+    );
+    assert!(
+        contents.mscx.contains("<startRepeat/>"),
+        "missing <startRepeat/>:\n{}",
+        contents.mscx
+    );
+    assert!(
+        contents.mscx.contains("<endRepeat>"),
+        "missing <endRepeat>:\n{}",
+        contents.mscx
+    );
+    assert!(
+        contents.mscx.contains("<Spanner type=\"Volta\">"),
+        "missing Volta:\n{}",
+        contents.mscx
+    );
+    assert!(
+        contents.mscx.contains("<Tuplet>"),
+        "missing <Tuplet>:\n{}",
+        contents.mscx
+    );
+    assert!(
+        contents.mscx.contains("<Spanner type=\"Slur\">"),
+        "missing Slur:\n{}",
+        contents.mscx
+    );
+    assert!(
+        contents.mscx.contains("<acciaccatura/>"),
+        "missing grace note:\n{}",
+        contents.mscx
+    );
+    assert!(
+        contents.mscx.contains("<Lyrics>"),
+        "missing <Lyrics>:\n{}",
+        contents.mscx
+    );
+    assert!(
+        contents
+            .mscx
+            .contains("<concertClefType>F</concertClefType>"),
+        "missing bass clef:\n{}",
+        contents.mscx
+    );
 }
 
 #[cfg(feature = "bekern")]
 #[test]
-fn ontology_bar_rest_hidden_volta_dash_repeat_both_prev_state_banjo5_grace_slash_slur6_and_carried_time() {
+fn ontology_bar_rest_hidden_volta_dash_repeat_both_prev_state_banjo5_grace_slash_slur6_and_carried_time(
+) {
     // 1. bar-rest-hidden is not a barline and sets measure_rest=true & hidden_rest=true.
     let brh = "<schema:full> <prev_state> clef-F-4 key-3 </prev_state> \
         clef-G-2 key+0 time-4-4 voice-1 bar-rest-hidden bar voice-1 whole C 4 bar-light-heavy";
     let dec_brh = decode_bekern_unmerged(brh).expect("decode bar-rest-hidden + prev_state");
-    assert_eq!(dec_brh.parts[0].clef_sign, Some('G'), "<prev_state> must be skipped cleanly");
-    assert_eq!(dec_brh.parts[0].notes.len(), 2, "bar-rest-hidden must not terminate bar early");
-    let brh_full = dec_brh.parts[0].notes[0].full.as_deref().expect("full ext on bar-rest-hidden");
+    assert_eq!(
+        dec_brh.parts[0].clef_sign,
+        Some('G'),
+        "<prev_state> must be skipped cleanly"
+    );
+    assert_eq!(
+        dec_brh.parts[0].notes.len(),
+        2,
+        "bar-rest-hidden must not terminate bar early"
+    );
+    let brh_full = dec_brh.parts[0].notes[0]
+        .full
+        .as_deref()
+        .expect("full ext on bar-rest-hidden");
     assert!(brh_full.measure_rest && brh_full.hidden_rest);
 
     // 2. volta-open 1 volta-dash 3 volta-close joins into "1-3"; bare volta-dash is excluded
@@ -203,17 +298,30 @@ fn ontology_bar_rest_hidden_volta_dash_repeat_both_prev_state_banjo5_grace_slash
         voice-1 whole D 4 bar-repeat-both";
     let dec_vd = decode_bekern_unmerged(vd).expect("decode volta-dash + bar-repeat-both");
     assert_eq!(dec_vd.measure_attrs[0].volta.as_deref(), Some("1-3"));
-    assert_eq!(dec_vd.measure_attrs[0].barline_right.as_deref(), Some("repeat-both"));
-    assert_eq!(dec_vd.measure_attrs[1].barline_left.as_deref(), Some("repeat-left"));
-    assert_eq!(dec_vd.measure_attrs[1].barline_right.as_deref(), Some("repeat-both"));
+    assert_eq!(
+        dec_vd.measure_attrs[0].barline_right.as_deref(),
+        Some("repeat-both")
+    );
+    assert_eq!(
+        dec_vd.measure_attrs[1].barline_left.as_deref(),
+        Some("repeat-left")
+    );
+    assert_eq!(
+        dec_vd.measure_attrs[1].barline_right.as_deref(),
+        Some("repeat-both")
+    );
     assert!(
         !dec_vd.measure_attrs.iter().any(|a| a.measure == 3),
         "bar-repeat-both at EOF must not create out-of-bounds measure 3: {:?}",
         dec_vd.measure_attrs
     );
     let bare_vd = "<schema:full> clef-G-2 key+0 time-4-4 volta-dash voice-1 whole D 4 bar";
-    assert!(decode_bekern_unmerged(bare_vd).is_err(), "bare volta-dash must not parse as volta=\"dash\"");
-    let (dec_bare_vd, _) = decode_bekern_unmerged_lenient(bare_vd).expect("lenient skips bare volta-dash");
+    assert!(
+        decode_bekern_unmerged(bare_vd).is_err(),
+        "bare volta-dash must not parse as volta=\"dash\""
+    );
+    let (dec_bare_vd, _) =
+        decode_bekern_unmerged_lenient(bare_vd).expect("lenient skips bare volta-dash");
     assert!(
         dec_bare_vd.measure_attrs.iter().all(|a| a.volta.is_none()),
         "bare volta-dash must never set volta: {:?}",
@@ -225,13 +333,38 @@ fn ontology_bar_rest_hidden_volta_dash_repeat_both_prev_state_banjo5_grace_slash
     let tab_and_orn = "<schema:full> <part> <staff-def> lines-5 tuning-banjo-5 clef-T-5 key+0 time-4-4 \
         voice-1 grace-slash eighth C 4 <chord> eighth E 4 quarter G 4 slur-5-open quarter D 4 slur-6-open \
         quarter G 4 str-5 fret-0 slur-6-close slur-5-close 256th A 4 256th A 4 128th A 4 64th A 4 32nd A 4 16th A 4 eighth A 4 bar";
-    let dec_t = decode_bekern_unmerged(tab_and_orn).expect("decode banjo-5 + grace-slash chord + slur-6 + 256th");
-    assert_eq!(dec_t.divisions % 64, 0, "divisions {} must divide 64 for 256th notes", dec_t.divisions);
-    assert!(dec_t.parts[0].notes[0].full.as_deref().is_some_and(|f| f.grace_slash));
-    assert!(dec_t.parts[0].notes[1].full.as_deref().is_some_and(|f| f.grace_slash), "chord tone must inherit grace_slash");
-    assert_eq!(dec_t.parts[0].notes[4].pitch.as_deref(), Some("G4"), "banjo-5 str-5 fret-0 -> G4");
-    assert!(dec_t.parts[0].notes[2].full.as_deref().is_some_and(|f| f.slur_starts == vec![5]));
-    assert!(dec_t.parts[0].notes[3].full.as_deref().is_some_and(|f| f.slur_starts == vec![6]));
+    let dec_t = decode_bekern_unmerged(tab_and_orn)
+        .expect("decode banjo-5 + grace-slash chord + slur-6 + 256th");
+    assert_eq!(
+        dec_t.divisions % 64,
+        0,
+        "divisions {} must divide 64 for 256th notes",
+        dec_t.divisions
+    );
+    assert!(dec_t.parts[0].notes[0]
+        .full
+        .as_deref()
+        .is_some_and(|f| f.grace_slash));
+    assert!(
+        dec_t.parts[0].notes[1]
+            .full
+            .as_deref()
+            .is_some_and(|f| f.grace_slash),
+        "chord tone must inherit grace_slash"
+    );
+    assert_eq!(
+        dec_t.parts[0].notes[4].pitch.as_deref(),
+        Some("G4"),
+        "banjo-5 str-5 fret-0 -> G4"
+    );
+    assert!(dec_t.parts[0].notes[2]
+        .full
+        .as_deref()
+        .is_some_and(|f| f.slur_starts == vec![5]));
+    assert!(dec_t.parts[0].notes[3]
+        .full
+        .as_deref()
+        .is_some_and(|f| f.slur_starts == vec![6]));
 
     // 4. 4-string & 5-string untuned bass TAB pitch reconciliation when pitch wrong/missing.
     let bass4 = "<schema:full> <part> <staff-def> lines-4 clef-T-4 key+0 time-4-4 voice-1 quarter F 2 str-4 fret-0 bar";
@@ -292,7 +425,10 @@ fn musicxml_and_mscx_import_p0_fixes() {
 </score-partwise>"#;
 
     let inp = score_input_from_musicxml(mxml).expect("score_input_from_musicxml");
-    assert!(inp.measure_attrs[0].full.as_deref().is_some_and(|f| f.pickup));
+    assert!(inp.measure_attrs[0]
+        .full
+        .as_deref()
+        .is_some_and(|f| f.pickup));
 
     let evs = bekern_events(mxml).expect("bekern_events");
     let e4_spans = &evs[1].full.as_deref().expect("e4 full").text_spans;
@@ -301,17 +437,33 @@ fn musicxml_and_mscx_import_p0_fixes() {
         "kind=none without root-step must parse as N.C.: {e4_spans:?}"
     );
     // Measure 1 note has duration 2 at divisions=2 -> 1.0 beat (not 2/480).
-    assert!((evs[0].dur_beats - 1.0).abs() < 1e-6, "m1 duration must use m1 divisions=2, got {}", evs[0].dur_beats);
+    assert!(
+        (evs[0].dur_beats - 1.0).abs() < 1e-6,
+        "m1 duration must use m1 divisions=2, got {}",
+        evs[0].dur_beats
+    );
     // Cross-staff chord tone keeps home_staff-1 (0) and carries xstaff=+1.
     let chord_ev = &evs[2];
-    assert_eq!(chord_ev.staff, 0, "cross-staff chord must keep home_staff-1");
+    assert_eq!(
+        chord_ev.staff, 0,
+        "cross-staff chord must keep home_staff-1"
+    );
     assert_eq!(chord_ev.xstaff, Some(1));
     // G7 and "poco" with <offset>960</offset> attach to beat 2.0 (evs[3], D4), not beat 0.0 (evs[1], E4).
     let d4_spans = &evs[3].full.as_deref().expect("d4 full").text_spans;
-    assert!(d4_spans.iter().any(|(k, v)| k == "<harm>" && v == "G7"), "offset=960 harmony missing on beat 2: {d4_spans:?}");
-    assert!(d4_spans.iter().any(|(k, v)| k == "<dir>" && v == "poco"), "offset=960 dir missing on beat 2: {d4_spans:?}");
+    assert!(
+        d4_spans.iter().any(|(k, v)| k == "<harm>" && v == "G7"),
+        "offset=960 harmony missing on beat 2: {d4_spans:?}"
+    );
+    assert!(
+        d4_spans.iter().any(|(k, v)| k == "<dir>" && v == "poco"),
+        "offset=960 dir missing on beat 2: {d4_spans:?}"
+    );
     // Slur number 6 preserved without clamping to 4.
-    assert!(evs[1].full.as_deref().is_some_and(|f| f.numbered_slurs.contains(&"slur-6-open".to_string())));
+    assert!(evs[1]
+        .full
+        .as_deref()
+        .is_some_and(|f| f.numbered_slurs.contains(&"slur-6-open".to_string())));
 
     let hds = staff_headers(mxml).expect("staff_headers");
     let (toks, _) = to_bekern_v4(&evs, &hds).expect("to_bekern_v4");
@@ -360,17 +512,39 @@ fn musicxml_and_mscx_import_p0_fixes() {
 
     let mscx_in = import_mscx(mscx).expect("import_mscx");
     let p0 = &mscx_in.parts[0];
-    assert_eq!(p0.full.as_deref().and_then(|f| f.midi_program), Some(1), "MIDI program 0 must map to 1");
+    assert_eq!(
+        p0.full.as_deref().and_then(|f| f.midi_program),
+        Some(1),
+        "MIDI program 0 must map to 1"
+    );
     assert!(p0.notes[0].articulations.contains(&"tremolo-2".to_string()));
     assert!(p0.notes[1].full.as_deref().is_some_and(|f| f.measure_rest));
     let m1 = p0.measure_attrs.iter().find(|a| a.measure == 1).unwrap();
-    assert!(m1.full.as_deref().is_some_and(|f| f.pickup && (f.pickup_beats.unwrap_or(0.0) - 1.0).abs() < 1e-6));
-    assert!(m1.timed_events.iter().any(|te| te.kind == "reh" && te.value == "A"));
-    assert!(m1.timed_events.iter().any(|te| te.kind == "ottava-15" && te.value == "15ma"));
-    assert!(m1.timed_events.iter().any(|te| te.kind == "pedal" && te.value == "start"));
+    assert!(m1
+        .full
+        .as_deref()
+        .is_some_and(|f| f.pickup && (f.pickup_beats.unwrap_or(0.0) - 1.0).abs() < 1e-6));
+    assert!(m1
+        .timed_events
+        .iter()
+        .any(|te| te.kind == "reh" && te.value == "A"));
+    assert!(m1
+        .timed_events
+        .iter()
+        .any(|te| te.kind == "ottava-15" && te.value == "15ma"));
+    assert!(m1
+        .timed_events
+        .iter()
+        .any(|te| te.kind == "pedal" && te.value == "start"));
     let m2 = p0.measure_attrs.iter().find(|a| a.measure == 2).unwrap();
-    assert!(m2.timed_events.iter().any(|te| te.kind == "ottava-15" && te.value == "stop"));
-    assert!(m2.timed_events.iter().any(|te| te.kind == "pedal" && te.value == "stop"));
+    assert!(m2
+        .timed_events
+        .iter()
+        .any(|te| te.kind == "ottava-15" && te.value == "stop"));
+    assert!(m2
+        .timed_events
+        .iter()
+        .any(|te| te.kind == "pedal" && te.value == "stop"));
 }
 
 #[cfg(feature = "bekern")]
@@ -405,7 +579,10 @@ bar";
     );
     // Extract part P1 measure 0 and verify NO synthetic trailing half rest (960 ticks).
     let p1_start = xml.find("<part id=\"P1\">").expect("P1");
-    let p1_m0_start = xml[p1_start..].find("<measure number=\"0\" implicit=\"yes\">").expect("P1 m0") + p1_start;
+    let p1_m0_start = xml[p1_start..]
+        .find("<measure number=\"0\" implicit=\"yes\">")
+        .expect("P1 m0")
+        + p1_start;
     let p1_m0_end = xml[p1_m0_start..].find("</measure>").expect("P1 m0 end") + p1_m0_start;
     let p1_m0 = &xml[p1_m0_start..p1_m0_end];
     assert!(
@@ -418,7 +595,10 @@ bar";
     );
     // Extract part P2 measure 0 and verify bar-rest snapped to 480 ticks (1 beat), not 1440 (3 beats).
     let p2_start = xml.find("<part id=\"P2\">").expect("P2");
-    let p2_m0_start = xml[p2_start..].find("<measure number=\"0\" implicit=\"yes\">").expect("P2 m0") + p2_start;
+    let p2_m0_start = xml[p2_start..]
+        .find("<measure number=\"0\" implicit=\"yes\">")
+        .expect("P2 m0")
+        + p2_start;
     let p2_m0_end = xml[p2_m0_start..].find("</measure>").expect("P2 m0 end") + p2_m0_start;
     let p2_m0 = &xml[p2_m0_start..p2_m0_end];
     assert!(
@@ -437,7 +617,10 @@ bar";
     let xml2 = to_musicxml(&score2, &mut losses2);
     assert!(!has_errors(&validate_musicxml(&xml2)));
     let p1_s2 = xml2.find("<part id=\"P1\">").expect("P1");
-    let p1_m0_s2 = xml2[p1_s2..].find("<measure number=\"0\" implicit=\"yes\">").expect("P1 m0") + p1_s2;
+    let p1_m0_s2 = xml2[p1_s2..]
+        .find("<measure number=\"0\" implicit=\"yes\">")
+        .expect("P1 m0")
+        + p1_s2;
     let p1_m0_e2 = xml2[p1_m0_s2..].find("</measure>").expect("P1 m0 end") + p1_m0_s2;
     assert!(
         !xml2[p1_m0_s2..p1_m0_e2].contains("<rest"),
@@ -530,7 +713,9 @@ pedal-line-start voice-1 quarter C 3 pedal-line-stop quarter D 3 bar";
     let m2_end = xml[m2_start..].find("</measure>").expect("m2 end") + m2_start;
     let m2 = &xml[m2_start..m2_end];
     let b2_pos = m2.find("<step>B</step>").expect("B2");
-    let ped_pos = m2.find("<pedal type=\"stop\" sign=\"yes\"/>").expect("pedal stop");
+    let ped_pos = m2
+        .find("<pedal type=\"stop\" sign=\"yes\"/>")
+        .expect("pedal stop");
     let a2_pos = m2.find("<step>A</step>").expect("A2");
     assert!(
         b2_pos < ped_pos && ped_pos < a2_pos,
