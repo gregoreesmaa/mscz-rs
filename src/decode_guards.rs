@@ -1973,6 +1973,10 @@ pub struct BarAnchor {
     pub alt_tsig_pair: Option<(f64, f64)>,
     pub alt_parity: usize,
     pub prev_bar_median_midi_by_staff: BTreeMap<usize, i32>,
+    pub cur_sys_bars: usize,
+    pub consec_pure_rest_bars: usize,
+    pub perc_staves: BTreeSet<usize>,
+    pub last_was_time: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2000,6 +2004,7 @@ pub struct BarAnchorMonitor {
     pub in_leading_bar_header: bool,
     pub anchor: Option<BarAnchor>,
     pending_transpose_args: usize,
+    in_score_meta: bool,
     in_part_name_span: bool,
     after_staff_def: bool,
     after_group: bool,
@@ -2089,6 +2094,7 @@ impl BarAnchorMonitor {
             in_leading_bar_header: true,
             anchor: None,
             pending_transpose_args: 0,
+            in_score_meta: false,
             in_part_name_span: false,
             after_staff_def: false,
             after_group: false,
@@ -2225,6 +2231,10 @@ impl BarAnchorMonitor {
             alt_tsig_pair: self.alt_tsig_pair,
             alt_parity: self.alt_parity,
             prev_bar_median_midi_by_staff: self.prev_bar_median_midi_by_staff.clone(),
+            cur_sys_bars: self.cur_sys_bars,
+            consec_pure_rest_bars: self.consec_pure_rest_bars,
+            perc_staves: self.perc_staves.clone(),
+            last_was_time: self.last_was_time,
         }
     }
 
@@ -2237,6 +2247,10 @@ impl BarAnchorMonitor {
         self.alt_tsig_pair = anchor.alt_tsig_pair;
         self.alt_parity = anchor.alt_parity;
         self.prev_bar_median_midi_by_staff = anchor.prev_bar_median_midi_by_staff.clone();
+        self.cur_sys_bars = anchor.cur_sys_bars;
+        self.consec_pure_rest_bars = anchor.consec_pure_rest_bars;
+        self.perc_staves = anchor.perc_staves.clone();
+        self.last_was_time = anchor.last_was_time;
         if self.page_tokens.len() > anchor.out_len {
             self.page_tokens.truncate(anchor.out_len);
         }
@@ -2323,6 +2337,7 @@ impl BarAnchorMonitor {
 
     fn reset_block_states(&mut self) {
         self.pending_transpose_args = 0;
+        self.in_score_meta = false;
         self.in_part_name_span = false;
         self.after_staff_def = false;
         self.after_group = false;
@@ -2419,7 +2434,12 @@ impl BarAnchorMonitor {
 
         let mut should_snapshot_hdr = false;
         if self.in_leading_bar_header {
-            if self.in_hdr_time_expr {
+            if self.in_score_meta {
+                if tok == "</score_meta>" {
+                    self.in_score_meta = false;
+                    should_snapshot_hdr = true;
+                }
+            } else if self.in_hdr_time_expr {
                 if tok == "time-close" {
                     self.in_hdr_time_expr = false;
                     should_snapshot_hdr = true;
@@ -2445,7 +2465,7 @@ impl BarAnchorMonitor {
                     should_snapshot_hdr = true;
                 }
             } else if self.in_part_name_span {
-                if tok == "</text_span>" {
+                if self.meta.is_l3_close(tok_id) {
                     self.in_part_name_span = false;
                     should_snapshot_hdr = true;
                 }
@@ -2457,6 +2477,11 @@ impl BarAnchorMonitor {
                 }
             } else if self.after_capo && parse_ascii_uint(&tok).is_some() {
                 should_snapshot_hdr = true;
+            } else if tok == "<score_meta>" {
+                self.in_score_meta = true;
+                self.after_staff_def = false;
+                self.after_group = false;
+                self.after_capo = false;
             } else if tok == "<part_name>" {
                 self.in_part_name_span = true;
                 self.after_staff_def = false;
@@ -2563,8 +2588,13 @@ impl BarAnchorMonitor {
             }
         }
 
+        if self.in_score_meta {
+            self.record_bar_tok(tok_id, logprob, margin, second_id);
+            return BarUpdateKind::Normal;
+        }
+
         if self.in_text_span {
-            if tok == "</text_span>" {
+            if self.meta.is_l3_close(tok_id) {
                 self.in_text_span = false;
             }
             self.record_bar_tok(tok_id, logprob, margin, second_id);
@@ -3321,7 +3351,7 @@ fn parse_prefix_tuplet(tok: &str) -> Option<(i32, i32)> {
         .strip_prefix("tuplet-start-")
         .or_else(|| tok.strip_prefix("tup-open-"))
         .or_else(|| tok.strip_prefix("tup-"))?;
-    let (a_s, b_s) = rest.split_once('-')?;
+    let (a_s, b_s) = rest.split_once('-').or_else(|| rest.split_once(':'))?;
     let a = parse_ascii_uint(a_s)? as i32;
     let b = parse_ascii_uint(b_s)? as i32;
     if a > 0 && b > 0 {
@@ -4531,5 +4561,184 @@ mod tests {
         assert!(gate.flagged_measures[0].meter_err.is_finite());
         let json_str = serde_json::to_string(&gate.flagged_measures[0]).unwrap();
         assert!(!json_str.contains("null"), "unexpected null in {json_str}");
+    }
+
+    #[test]
+    fn score_meta_preserves_leading_bar_header_and_snapshots_on_close() {
+        let vocab: Vec<String> = [
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<schema:full>",
+            "<score_meta>",
+            "</score_meta>",
+            "Symphony",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "quarter",
+            "C",
+            "4",
+            "bar",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let meta = VocabMeta::from_tokens(&vocab);
+        let id = |tok: &str| -> u32 { vocab.iter().position(|t| t == tok).unwrap() as u32 };
+        let mut mon = BarAnchorMonitor::new(meta, BarRewindConfig::default());
+
+        assert_eq!(
+            mon.step(id("<bos>"), 1, None, 0.0, f64::INFINITY, -1),
+            MonitorStepResult::Continue
+        );
+        assert_eq!(
+            mon.step(id("<schema:full>"), 2, None, 0.0, f64::INFINITY, -1),
+            MonitorStepResult::Continue
+        );
+        assert!(mon.in_leading_bar_header);
+
+        // Entering <score_meta> and consuming arbitrary payload (even pitch/dir tokens)
+        // must keep in_leading_bar_header = true without leaking into cur_bar_pitches.
+        for (i, t) in ["<score_meta>", "Symphony", "C", "4"].iter().enumerate() {
+            assert_eq!(
+                mon.step(id(t), 3 + i, None, 0.0, f64::INFINITY, -1),
+                MonitorStepResult::Continue
+            );
+            assert!(mon.in_leading_bar_header, "cleared early on {t}");
+            assert!(mon.cur_bar_pitches_by_staff.is_empty());
+        }
+
+        // Closing </score_meta> snapshots anchor and stays in_leading_bar_header.
+        assert_eq!(
+            mon.step(id("</score_meta>"), 7, None, 0.0, f64::INFINITY, -1),
+            MonitorStepResult::Continue
+        );
+        assert!(mon.in_leading_bar_header);
+        assert_eq!(mon.anchor.as_ref().unwrap().kv_len, 7);
+
+        // Header clef/key/time remain part of leading header and advance the anchor.
+        for (i, t) in ["<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                mon.step(id(t), 8 + i, None, 0.0, f64::INFINITY, -1),
+                MonitorStepResult::Continue
+            );
+            assert!(mon.in_leading_bar_header);
+        }
+        assert_eq!(mon.anchor.as_ref().unwrap().kv_len, 12);
+
+        // First body event clears in_leading_bar_header.
+        assert_eq!(
+            mon.step(id("quarter"), 13, None, 0.0, f64::INFINITY, -1),
+            MonitorStepResult::Continue
+        );
+        assert!(!mon.in_leading_bar_header);
+    }
+
+    #[test]
+    fn bar_anchor_monitor_l3_close_txt_and_restore_anchor_state() {
+        let vocab: Vec<String> = [
+            "<bos>",
+            "<schema:full>",
+            "<part>",
+            "<part_name>",
+            "<staff-def>",
+            "<dir>",
+            "</txt>",
+            "Flute",
+            "clef-G-2",
+            "clef-p-1",
+            "key+0",
+            "time-3-4",
+            "time-4-4",
+            "bar-rest",
+            "quarter",
+            "C",
+            "4",
+            "bar",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let meta = VocabMeta::from_tokens(&vocab);
+        let id = |tok: &str| -> u32 { vocab.iter().position(|t| t == tok).unwrap() as u32 };
+        let mut mon = BarAnchorMonitor::new(meta, BarRewindConfig::default());
+
+        for (i, t) in [
+            "<bos>",
+            "<schema:full>",
+            "<part>",
+            "<part_name>",
+            "Flute",
+            "</txt>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                mon.step(id(t), i + 1, None, 0.0, f64::INFINITY, -1),
+                MonitorStepResult::Continue
+            );
+        }
+        assert!(mon.in_leading_bar_header);
+
+        // Text span closed with </txt> in body
+        mon.step(id("<dir>"), 11, None, 0.0, f64::INFINITY, -1);
+        assert!(mon.in_text_span);
+        mon.step(id("</txt>"), 12, None, 0.0, f64::INFINITY, -1);
+        assert!(!mon.in_text_span);
+
+        // Bar 1 completes cleanly -> snapshot anchor
+        for (i, t) in [
+            "quarter", "C", "4", "quarter", "C", "4", "quarter", "C", "4", "quarter", "C", "4",
+            "bar",
+        ]
+        .iter()
+        .enumerate()
+        {
+            mon.step(id(t), 13 + i, None, 0.0, f64::INFINITY, -1);
+        }
+        let anchor = mon.anchor.clone().expect("bar close anchor");
+        assert_eq!(anchor.cur_sys_bars, 1);
+        assert_eq!(anchor.consec_pure_rest_bars, 0);
+        assert!(anchor.perc_staves.is_empty());
+        assert!(!anchor.last_was_time);
+
+        // Mutate state in subsequent bars (pure rest bar + perc clef + time-3-4) then restore_anchor
+        mon.step(id("bar-rest"), 26, None, 0.0, f64::INFINITY, -1);
+        mon.step(id("bar"), 27, None, 0.0, f64::INFINITY, -1);
+        mon.step(id("clef-p-1"), 28, None, 0.0, f64::INFINITY, -1);
+        mon.step(id("time-3-4"), 29, None, 0.0, f64::INFINITY, -1);
+        assert_eq!(mon.cur_sys_bars, 2);
+        assert_eq!(mon.consec_pure_rest_bars, 1);
+        assert!(mon.perc_staves.contains(&0));
+        assert!(mon.last_was_time);
+
+        mon.restore_anchor(&anchor);
+        assert_eq!(mon.cur_sys_bars, 1);
+        assert_eq!(mon.consec_pure_rest_bars, 0);
+        assert!(mon.perc_staves.is_empty());
+        assert!(!mon.last_was_time);
+    }
+
+    #[test]
+    fn parse_prefix_tuplet_accepts_dash_and_colon() {
+        assert_eq!(parse_prefix_tuplet("tuplet-start-3-2"), Some((3, 2)));
+        assert_eq!(parse_prefix_tuplet("tuplet-start-3:2"), Some((3, 2)));
+        assert_eq!(parse_prefix_tuplet("tup-open-5:4"), Some((5, 4)));
+        assert_eq!(parse_prefix_tuplet("tup-open-5-4"), Some((5, 4)));
+        assert_eq!(parse_prefix_tuplet("tup-7:4"), Some((7, 4)));
+        assert_eq!(parse_prefix_tuplet("tup-7-4"), Some((7, 4)));
+        assert_eq!(parse_prefix_tuplet("tup-0:2"), None);
+        assert_eq!(parse_prefix_tuplet("tup-open-bad"), None);
     }
 }

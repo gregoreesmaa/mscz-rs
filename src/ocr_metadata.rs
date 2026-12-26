@@ -2660,23 +2660,196 @@ fn is_cc_or_pd_paren_tag(inner: &str) -> bool {
         || low.starts_with("pd ")
 }
 
-/// Like [`is_copyright_text`], except a trailing parenthetical license tag such
-/// as `(CC0-1.0)` or `(CC-BY-4.0)` on a non-empty credit string (e.g.
-/// `"NorthStar Eval-Only Procedural (CC0-1.0)"` in `top_right`) is stripped
-/// before testing, so top-right composer credits are never dropped as copyright.
+fn strip_cc_or_pd_bracketed_tags(clean: &str) -> String {
+    let mut out = String::with_capacity(clean.len());
+    let mut i = 0usize;
+    while i < clean.len() {
+        let ch = clean[i..].chars().next().unwrap();
+        if ch == '(' || ch == '[' {
+            let close = if ch == '(' { ')' } else { ']' };
+            if let Some(rel_end) = clean[i + 1..].find(close) {
+                let inner = &clean[i + 1..i + 1 + rel_end];
+                if is_cc_or_pd_paren_tag(inner) {
+                    i += 1 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_strong_rights_boilerplate(text: &str) -> bool {
+    let clean = sanitize_ocr_text(text);
+    if clean.is_empty() {
+        return false;
+    }
+    if clean.contains('©') {
+        return true;
+    }
+    let lower = clean.to_lowercase();
+    if lower.contains("(c)") {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "copyright",
+        "renewed",
+        "published",
+        "verlag",
+        "edition",
+        "imslp",
+        "schirmer",
+        "peters",
+        "breitkopf",
+        "enoch",
+        "chappell",
+        "boosey",
+        "schott",
+    ];
+    for w in WORDS {
+        if contains_word_ci(&lower, w) {
+            return true;
+        }
+    }
+    const PHRASES: &[&[&str]] = &[
+        &["all", "rights", "reserved"],
+        &["international", "copyright"],
+        &["printed", "in"],
+        &["public", "domain"],
+        &["creative", "commons"],
+        &["music", "sales"],
+        &["hal", "leonard"],
+    ];
+    for ph in PHRASES {
+        if contains_phrase_ci(&lower, ph) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_bare_cc_license(text: &str) -> bool {
+    let mut s = text.trim();
+    if s.starts_with('(') || s.starts_with('[') {
+        s = s[1..].trim_start();
+    }
+    if s.ends_with(')') || s.ends_with(']') {
+        s = s[..s.len() - 1].trim_end();
+    }
+    let low = s.to_lowercase();
+    let mut rest = low.as_str();
+    for pref in [
+        "licensed under",
+        "licenced under",
+        "license under",
+        "licence under",
+        "licensed",
+        "licenced",
+        "license",
+        "licence",
+    ] {
+        if let Some(r) = rest.strip_prefix(pref) {
+            if r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | '-'))
+            {
+                rest = r.trim_start();
+                if let Some(r2) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('-')) {
+                    rest = r2.trim_start();
+                }
+                break;
+            }
+        }
+    }
+    let Some(after_cc) = rest.strip_prefix("cc") else {
+        return false;
+    };
+    if let Some(r) = after_cc.strip_prefix('0') {
+        rest = r;
+    } else {
+        let r = after_cc.trim_start();
+        let r = r
+            .strip_prefix('-')
+            .or_else(|| r.strip_prefix('.'))
+            .unwrap_or(r);
+        let r = r.trim_start();
+        let Some(after_by) = r.strip_prefix("by") else {
+            return false;
+        };
+        rest = after_by
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'));
+    }
+    // Optional trailing version like -1.0 / 4.0 if not already consumed
+    let r_ver = rest.trim_start();
+    let r_ver = r_ver
+        .strip_prefix('-')
+        .or_else(|| r_ver.strip_prefix('.'))
+        .unwrap_or(r_ver)
+        .trim_start();
+    for ver in ["1.0", "2.0", "3.0", "4.0"] {
+        if let Some(after_ver) = r_ver.strip_prefix(ver) {
+            if after_ver.is_empty() || after_ver.starts_with(char::is_whitespace) {
+                rest = after_ver;
+                break;
+            }
+        }
+    }
+    // Optional trailing license words
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            return true;
+        }
+        if trimmed.len() == rest.len() {
+            return false;
+        }
+        let mut matched = false;
+        for kw in [
+            "universal",
+            "public domain",
+            "dedication",
+            "license",
+            "unported",
+            "international",
+        ] {
+            if let Some(after_kw) = trimmed.strip_prefix(kw) {
+                if after_kw.is_empty() || after_kw.starts_with(char::is_whitespace) {
+                    rest = after_kw;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+}
+
+/// Mirror of Python `_is_non_credit_copyright` and TS `isNonCreditCopyrightText`.
+pub fn is_non_credit_copyright(text: &str, is_top_credit: bool) -> bool {
+    if !is_copyright_text(text) {
+        return false;
+    }
+    if !is_top_credit {
+        return true;
+    }
+    is_strong_rights_boilerplate(text) || is_bare_cc_license(text)
+}
+
+/// Like [`is_copyright_text`], except parenthetical/bracketed license tags such
+/// as `(CC0-1.0)` or `(CC-BY-4.0)` on a credit string (e.g.
+/// `"NorthStar Eval-Only Procedural (CC0-1.0)."` in `top_right`) are stripped
+/// (even when followed by trailing text/punctuation) before testing, so
+/// top-right composer credits are never dropped as copyright.
 pub fn is_copyright_excluding_trailing_cc_tag(text: &str) -> bool {
     let clean = sanitize_ocr_text(text);
     if clean.is_empty() {
         return false;
     }
-    if let Some(without_end) = clean.strip_suffix(')') {
-        if let Some(open_idx) = without_end.rfind('(') {
-            let inner = &without_end[open_idx + 1..];
-            let prefix = without_end[..open_idx].trim();
-            if !prefix.is_empty() && is_cc_or_pd_paren_tag(inner) {
-                return is_copyright_text(prefix);
-            }
-        }
+    let stripped = strip_cc_or_pd_bracketed_tags(&clean);
+    if stripped.len() != clean.len() && stripped.chars().any(char::is_alphanumeric) {
+        return is_copyright_text(stripped.trim());
     }
     is_copyright_text(&clean)
 }
@@ -3377,39 +3550,21 @@ pub fn is_valid_harm_chord(s: &str) -> bool {
         }
     }
 
-    // Quality token candidates (ordered longest-first to avoid partial matches)
+    // Quality token candidates matching:
+    // (?:(?:min|m|-)(?:[Mm]aj|ma|M|\u0394|\u2206)|[Mm]aj|min|ma|mi|dim|aug|sus|add|dom|alt|m|M|\u0394|\u2206|\u00b0|\u00f8|\+|-)?
+    // Try every matching quality prefix (including empty quality `pos`) so backtracking
+    // matches regex semantics (e.g. "Cmadd9" falls back from "ma" to "m" + "add9").
     const QUALS: &[&str] = &[
-        "minmaj", "minma", "minM", "minΔ", "min∆", "mmaj", "mma", "mM", "mΔ", "m∆", "-maj", "-ma",
-        "-M", "-Δ", "-∆", "maj", "Maj", "ma", "min", "mi", "dim", "aug", "dom", "alt", "m", "M",
-        "Δ", "∆", "°", "ø", "+", "-",
+        "minMaj", "minmaj", "minma", "minM", "minΔ", "min∆", "mMaj", "mmaj", "mma", "mM", "mΔ",
+        "m∆", "-Maj", "-maj", "-ma", "-M", "-Δ", "-∆", "Maj", "maj", "min", "ma", "mi", "dim",
+        "aug", "sus", "add", "dom", "alt", "m", "M", "Δ", "∆", "°", "ø", "+", "-",
     ];
-    // Try both with optional quality consumed and (if sus/add) as extension
-    let mut cand_positions = Vec::with_capacity(2);
-    let mut matched_qual = false;
     for &q in QUALS {
-        if s[pos..].starts_with(q) {
-            cand_positions.push(pos + q.len());
-            matched_qual = true;
-            break;
-        }
-    }
-    if !matched_qual {
-        if let Some(after) = s[pos..].strip_prefix("sus") {
-            let _ = after;
-            cand_positions.push(pos + 3);
-        } else if let Some(after) = s[pos..].strip_prefix("add") {
-            let _ = after;
-            cand_positions.push(pos + 3);
-        }
-        cand_positions.push(pos);
-    }
-
-    for start_ext in cand_positions {
-        if match_harm_ext_and_tail(s, start_ext) {
+        if s[pos..].starts_with(q) && match_harm_ext_and_tail(s, pos + q.len()) {
             return true;
         }
     }
-    false
+    match_harm_ext_and_tail(s, pos)
 }
 
 fn match_harm_ext_and_tail(s: &str, mut p: usize) -> bool {
@@ -3513,7 +3668,7 @@ fn match_harm_ext_and_tail(s: &str, mut p: usize) -> bool {
 fn strip_volta_prefix(clean: &str) -> &str {
     let b = clean.as_bytes();
     if b.len() >= 3
-        && matches!(b[0], b'1'..=b'9')
+        && matches!(b[0], b'1'..=b'4')
         && b[1] == b'.'
         && clean[2..].chars().next().is_some_and(char::is_whitespace)
     {
@@ -3994,6 +4149,61 @@ fn is_reh_multiword_allow(inner: &str) -> bool {
     false
 }
 
+fn is_top_left_section_header(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_reh_multiword_allow(trimmed) {
+        return true;
+    }
+    let sec_clean = trimmed.trim_matches(|c: char| matches!(c, ' ' | '.' | ':' | '-'));
+    let low = sec_clean.to_lowercase();
+    if matches!(
+        low.as_str(),
+        "intro"
+            | "chorus"
+            | "verse"
+            | "trio"
+            | "refrain"
+            | "bridge"
+            | "outro"
+            | "interlude"
+            | "finale"
+            | "prelude"
+            | "overture"
+            | "coda"
+            | "scherzo"
+            | "menuetto"
+            | "minuet"
+    ) {
+        return true;
+    }
+    if let Some(rest) = low.strip_prefix("verse") {
+        let trimmed_rest = rest.trim_start();
+        if rest.len() > trimmed_rest.len()
+            && !trimmed_rest.is_empty()
+            && trimmed_rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    if let Some(inner) = sec_clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| {
+            sec_clean
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+        })
+    {
+        if (1..=4).contains(&inner.len()) && inner.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_reh_chord_false_positive(s: &str) -> bool {
     if s.is_empty() {
         return false;
@@ -4363,7 +4573,15 @@ pub fn part_name_has_transposition_qualifier(text: &str) -> bool {
         return false;
     }
     for prep in &["in ", "en ", "em "] {
-        if let Some(idx) = lower.find(prep) {
+        for (idx, _) in lower.match_indices(prep) {
+            if idx > 0
+                && lower[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            {
+                continue;
+            }
             let after = lower[idx + prep.len()..].trim_start();
             let tok = after.split_whitespace().next().unwrap_or("");
             let tok_clean = tok.trim_end_matches(['.', ',', ';', ':', ')', ']']);
@@ -4746,7 +4964,8 @@ fn find_attr_cues(clean: &str) -> Vec<(usize, AttrRole)> {
                 if after[ws..].starts_with(':') {
                     let end = idx + stem.len() + ws + 1;
                     let orig_start = *lower_to_clean_byte.get(idx).unwrap_or(&idx);
-                    hits.push((orig_start, end, role));
+                    let orig_end = *lower_to_clean_byte.get(end).unwrap_or(&clean.len());
+                    hits.push((orig_start, orig_end, role));
                 }
             }
         } else if words.len() == 1 {
@@ -4767,12 +4986,14 @@ fn find_attr_cues(clean: &str) -> Vec<(usize, AttrRole)> {
                 };
                 if before_ok && after_ok {
                     let orig_start = *lower_to_clean_byte.get(idx).unwrap_or(&idx);
-                    hits.push((orig_start, end, role));
+                    let orig_end = *lower_to_clean_byte.get(end).unwrap_or(&clean.len());
+                    hits.push((orig_start, orig_end, role));
                 }
             }
         } else if let Some((s, e)) = find_word_phrase_ci(&lower, words) {
             let orig_start = *lower_to_clean_byte.get(s).unwrap_or(&s);
-            hits.push((orig_start, e, role));
+            let orig_end = *lower_to_clean_byte.get(e).unwrap_or(&clean.len());
+            hits.push((orig_start, orig_end, role));
         }
     }
 
@@ -5904,8 +6125,10 @@ fn extract_page_metadata_core(
                 role_assigned = "tempo".to_string();
             }
         } else if cls == "composer" {
+            let is_top_right_credit =
+                cy <= (top_margin_max_y + 0.04).max(0.28) && (bb4[0] >= 0.45 || cx >= 0.55);
             if is_valid_prose_text(&text, 2, 96)
-                && !is_copyright_excluding_trailing_cc_tag(&text)
+                && !is_non_credit_copyright(&text, is_top_right_credit)
                 && parse_page_number(&text).is_none()
                 && !is_in_score_performance_directive(&text)
                 && !is_part_or_score_type_label(&text)
@@ -5944,8 +6167,10 @@ fn extract_page_metadata_core(
                 }
             }
         } else if cls == "lyricist_arranger" {
+            let is_top_right_credit =
+                cy <= (top_margin_max_y + 0.04).max(0.28) && (bb4[0] >= 0.45 || cx >= 0.55);
             if is_valid_prose_text(&text, 2, 96)
-                && !is_copyright_excluding_trailing_cc_tag(&text)
+                && !is_non_credit_copyright(&text, is_top_right_credit)
                 && parse_page_number(&text).is_none()
                 && !is_in_score_performance_directive(&text)
                 && !is_part_or_score_type_label(&text)
@@ -6101,6 +6326,9 @@ fn extract_page_metadata_core(
             || is_grade_or_duration_text(&text)
             || is_explicit_chord_symbol_for_part_filter(&text)
             || is_bare_metronome_fragment(&text)
+            || has_explicit_attribution_cue(&text)
+            || is_by_composer(&text)
+            || is_trad_anon_composer(&text)
         {
             continue;
         }
@@ -6276,11 +6504,14 @@ fn extract_page_metadata_core(
             top_used[i] = true;
             continue;
         }
+        let spans_center = d.bbox[0] < 0.45 && d.bbox[2] > 0.55;
         // Geometry-first top banner copyright guard: top-right credits (x0 >= 0.45 or cx >= 0.55)
         // are NEVER hijacked as copyright_footer even if carrying "(CC0-1.0)".
-        let is_top_right_credit = d.bbox[0] >= 0.45 || d.cx >= 0.55;
-        let is_top_banner_geom =
-            !is_top_right_credit && (d.cx - 0.5).abs() <= 0.16 && d.w >= 0.45 && d.cy <= 0.08;
+        let is_top_right_credit = !spans_center && (d.bbox[0] >= 0.45 || d.cx >= 0.55);
+        let is_top_banner_geom = !(d.bbox[0] >= 0.45 || d.cx >= 0.55)
+            && (d.cx - 0.5).abs() <= 0.16
+            && d.w >= 0.45
+            && d.cy <= 0.08;
         if is_top_banner_geom && is_copyright_text(&d.text) {
             if acc.copyright.is_none() {
                 acc.copyright = Some(d.text.clone());
@@ -6298,7 +6529,9 @@ fn extract_page_metadata_core(
             top_used[i] = true;
             continue;
         }
-        if is_copyright_excluding_trailing_cc_tag(&d.text) {
+        let is_credit_eligible =
+            is_top_right_credit || has_explicit_attribution_cue(&d.text) || is_by_composer(&d.text);
+        if is_non_credit_copyright(&d.text, is_credit_eligible) {
             continue;
         }
         if is_grade_or_duration_text(&d.text) {
@@ -6325,7 +6558,6 @@ fn extract_page_metadata_core(
             continue;
         }
 
-        let spans_center = d.bbox[0] < 0.45 && d.bbox[2] > 0.55;
         let is_centered_zone = spans_center || (d.cx > 0.40 && d.cx < 0.60);
         let is_directive = is_in_score_performance_directive(&d.text);
 
@@ -6373,7 +6605,12 @@ fn extract_page_metadata_core(
             continue;
         }
 
-        if !spans_center && (d.cx >= 0.60 || (d.bbox[2] >= 0.72 && d.cx > 0.52) || d.cx >= 0.55) {
+        if !spans_center
+            && (d.cx >= 0.60
+                || (d.bbox[2] >= 0.72 && d.cx > 0.52)
+                || d.cx >= 0.55
+                || (is_top_right_credit && is_copyright_text(&d.text)))
+        {
             if !is_musical_tempo_marking(&d.text) && !is_opus_or_catalog_label(&d.text) {
                 top_right_attr.push(i);
             }
@@ -6702,6 +6939,7 @@ fn extract_page_metadata_core(
             || is_in_score_performance_directive(&d.text)
             || is_part_or_score_type_label(&d.text)
             || is_grade_or_duration_text(&d.text)
+            || is_top_left_section_header(&d.text)
         {
             continue;
         }
@@ -8285,12 +8523,32 @@ mod tests {
         assert!(!is_copyright_excluding_trailing_cc_tag(
             "NorthStar Eval-Only Procedural (CC0-1.0)"
         ));
+        assert!(!is_copyright_excluding_trailing_cc_tag(
+            "NorthStar Eval-Only Procedural (CC0-1.0)."
+        ));
+        assert!(!is_copyright_excluding_trailing_cc_tag(
+            "NorthStar Eval-Only Procedural (CC0-1.0) / 2026"
+        ));
+        assert!(!is_copyright_excluding_trailing_cc_tag(
+            "NorthStar Eval-Only Procedural [CC-BY-4.0], ed. Smith"
+        ));
+        assert!(is_copyright_excluding_trailing_cc_tag("(CC0-1.0)."));
         assert!(is_copyright_excluding_trailing_cc_tag(
             "CC0 1.0 Universal Public Domain Dedication"
         ));
         assert!(is_copyright_excluding_trailing_cc_tag(
             "© 2020 Music Publishers (CC0-1.0)"
         ));
+        assert!(!is_non_credit_copyright(
+            "NorthStar Eval-Only Procedural CC0-1.0",
+            true
+        ));
+        assert!(is_non_credit_copyright(
+            "NorthStar Eval-Only Procedural CC0-1.0",
+            false
+        ));
+        assert!(is_non_credit_copyright("CC0-1.0", true));
+        assert!(is_non_credit_copyright("© 2020 Author (CC0-1.0)", true));
     }
 
     #[test]
@@ -8366,7 +8624,11 @@ mod tests {
     #[test]
     fn tag_validators_and_multi_chord_splitters() {
         assert!(validate_ocr_text_for_tag("<harm>", "Cm7(b9)/G"));
+        assert!(validate_ocr_text_for_tag("<harm>", "Cmadd9"));
+        assert!(validate_ocr_text_for_tag("<harm>", "A-Maj7"));
+        assert!(validate_ocr_text_for_tag("<harm>", "CmMaj7"));
         assert!(validate_ocr_text_for_tag("<harm>", "1. B7"));
+        assert!(!validate_ocr_text_for_tag("<harm>", "5. B7"));
         assert!(validate_ocr_text_for_tag("<harm>", "Bb 6"));
         assert!(validate_ocr_text_for_tag("<harm>", "N.C."));
         assert!(!validate_ocr_text_for_tag("<harm>", "CONCEPTION"));
@@ -8770,6 +9032,12 @@ mod tests {
         assert!(part_name_has_transposition_qualifier("Alto Saxophone"));
         assert!(!part_name_has_transposition_qualifier("Trumpet in C"));
         assert!(!part_name_has_transposition_qualifier("Flute (Concert)"));
+        assert!(!part_name_has_transposition_qualifier("Violin A"));
+        assert!(!part_name_has_transposition_qualifier("Violin_in A"));
+        assert!(part_name_has_transposition_qualifier("Klarinetten in A"));
+        assert!(part_name_has_transposition_qualifier("Klarinetten en Bb"));
+        assert!(part_name_has_transposition_qualifier("Violin in A"));
+        assert!(part_name_has_transposition_qualifier("in Bb"));
 
         assert_eq!(
             normalize_part_name_for_cmp("1st B♭ Trumpet!"),
@@ -8894,5 +9162,120 @@ mod tests {
                 .unwrap();
         assert_eq!(out_spirit.matches("<words>").count(), 2);
         assert!(out_spirit.contains("<words>rit</words>"));
+    }
+
+    #[test]
+    fn find_attr_cues_maps_end_offsets_across_multibyte_utf8() {
+        let s = "Sõnad ja viis: Jaan Tamm, Arr. by Mari";
+        let cues = find_attr_cues(s);
+        assert_eq!(cues.len(), 2, "expected 2 cues, got {cues:?}");
+        assert_eq!(cues[0], (0, AttrRole::ComposerAndLyricist));
+        assert!(s.is_char_boundary(cues[1].0));
+        assert_eq!(&s[cues[1].0..], "Arr. by Mari");
+        assert_eq!(cues[1].1, AttrRole::Arranger);
+
+        // Ensure `ß -> ss` expansion before a cue does not cause overlap false positive
+        let s2 = "Straße words by Max";
+        let cues2 = find_attr_cues(s2);
+        assert_eq!(cues2.len(), 1);
+        assert!(s2.is_char_boundary(cues2[0].0));
+        assert_eq!(&s2[cues2[0].0..], "words by Max");
+    }
+
+    #[test]
+    fn wave3_ocr_metadata_cc_top_right_tempo_prose_and_top_left_section_headers() {
+        // 1. Top-right composer/lyricist credits with CC0 tags & trailing text/punctuation
+        //    are preserved in both Phase 1 (composer) and Phase 2b (margin_ocr), while
+        //    bare CC0 and strong boilerplate remain blocked.
+        let cc_phase1 = r#"{
+            "mode": "python",
+            "prose_regions": [
+                { "cls": "composer", "bbox": [0.60, 0.06, 0.94, 0.10], "conf": 0.96, "text": "NorthStar Eval (CC0-1.0)." },
+                { "cls": "lyricist_arranger", "bbox": [0.60, 0.11, 0.94, 0.14], "conf": 0.95, "text": "Words by Jane Doe CC-BY-4.0" }
+            ],
+            "ocr_detections": [],
+            "system_bands": [[0.20, 0.45]]
+        }"#;
+        let r_p1: PythonPageMetadata =
+            serde_json::from_str(&extract_page_metadata_json(cc_phase1).unwrap()).unwrap();
+        assert_eq!(r_p1.composer.as_deref(), Some("NorthStar Eval (CC0-1.0)."));
+        assert_eq!(
+            r_p1.lyricist.as_deref(),
+            Some("Words by Jane Doe CC-BY-4.0")
+        );
+
+        let cc_phase2 = r#"{
+            "mode": "browser",
+            "ocr_detections": [
+                { "bbox": [0.30, 0.04, 0.70, 0.08], "text": "My Piece", "conf": 0.99 },
+                { "bbox": [0.46, 0.09, 0.60, 0.11], "text": "Eval Composer (CC0-1.0) / 2026", "conf": 0.96 }
+            ],
+            "system_bands": [[0.20, 0.45]]
+        }"#;
+        let r_p2: BrowserPageMetadata =
+            serde_json::from_str(&extract_page_metadata_json(cc_phase2).unwrap()).unwrap();
+        assert_eq!(
+            r_p2.composer.as_deref(),
+            Some("Eval Composer (CC0-1.0) / 2026")
+        );
+
+        // 2. tempo_prose rejects attribution cues, by_composer, and trad/anon
+        let tempo_attr = r#"{
+            "mode": "python",
+            "prose_regions": [
+                { "cls": "tempo_prose", "bbox": [0.08, 0.10, 0.35, 0.13], "conf": 0.95, "text": "By George Shearing" },
+                { "cls": "tempo_prose", "bbox": [0.08, 0.14, 0.35, 0.17], "conf": 0.95, "text": "Words by Ira Gershwin" },
+                { "cls": "tempo_prose", "bbox": [0.08, 0.18, 0.35, 0.21], "conf": 0.95, "text": "Traditional" },
+                { "cls": "tempo_prose", "bbox": [0.08, 0.22, 0.35, 0.25], "conf": 0.95, "text": "Allegro moderato" }
+            ],
+            "ocr_detections": [],
+            "system_bands": [[0.28, 0.50]]
+        }"#;
+        let r_tp: PythonPageMetadata =
+            serde_json::from_str(&extract_page_metadata_json(tempo_attr).unwrap()).unwrap();
+        assert_eq!(r_tp.tempo.as_deref(), Some("Allegro moderato"));
+
+        // 3. Top-left section headers are filtered before assigning lyricist
+        for sec in [
+            "Chorus",
+            "Intro",
+            "Verse 1",
+            "Bridge",
+            "Guitar Solo",
+            "Coda",
+            "Menuetto",
+            "Verse 2:",
+        ] {
+            let tl_sec = serde_json::json!({
+                "mode": "browser",
+                "ocr_detections": [
+                    { "bbox": [0.30, 0.04, 0.70, 0.08], "text": "Song Title", "conf": 0.99 },
+                    { "bbox": [0.65, 0.09, 0.94, 0.12], "text": "Jane Composer", "conf": 0.96 },
+                    { "bbox": [0.06, 0.10, 0.24, 0.13], "text": sec, "conf": 0.95 }
+                ],
+                "system_bands": [[0.20, 0.45]]
+            })
+            .to_string();
+            let r_sec: BrowserPageMetadata =
+                serde_json::from_str(&extract_page_metadata_json(&tl_sec).unwrap()).unwrap();
+            assert_eq!(
+                r_sec.lyricist, None,
+                "section header {sec:?} must not become lyricist"
+            );
+        }
+
+        // Genuine top-left lyricist name still passes
+        let tl_lyr = r#"{
+            "mode": "browser",
+            "ocr_detections": [
+                { "bbox": [0.30, 0.04, 0.70, 0.08], "text": "Song Title", "conf": 0.99 },
+                { "bbox": [0.65, 0.09, 0.94, 0.12], "text": "George Gershwin", "conf": 0.96 },
+                { "bbox": [0.06, 0.10, 0.26, 0.13], "text": "Ira Gershwin", "conf": 0.95 }
+            ],
+            "system_bands": [[0.20, 0.45]]
+        }"#;
+        let r_lyr: BrowserPageMetadata =
+            serde_json::from_str(&extract_page_metadata_json(tl_lyr).unwrap()).unwrap();
+        assert_eq!(r_lyr.lyricist.as_deref(), Some("Ira Gershwin"));
     }
 }

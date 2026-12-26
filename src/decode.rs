@@ -3194,31 +3194,90 @@ fn unstack_merged_double_systems<'a>(
     let active = &body[..eos_pos];
     let tail = &body[eos_pos..];
 
-    // Split active tokens into systems by `<sys>` / `<page>` (ignoring tokens inside `<txt>..</txt>`).
-    let mut systems: Vec<(bool, &[&'a str])> = Vec::new();
-    let mut sys_start = 0usize;
-    let mut sys_is_page = false;
-    let mut in_txt = false;
-    for (idx, &t) in active.iter().enumerate() {
-        if in_txt {
-            if matches!(t, "</txt>" | "</text_span>") {
-                in_txt = false;
-            }
-            continue;
-        }
-        if matches!(
+    let is_l3_open = |t: &str| {
+        matches!(
             t,
             "<txt>"
                 | "<lyr>"
                 | "<sys_lyr>"
+                | "<sys_lyr"
                 | "<harm>"
                 | "<tempo>"
                 | "<dir>"
                 | "<reh>"
                 | "<fb>"
+                | "<numeral>"
                 | "<part_name>"
-        ) {
+        ) || t.starts_with("<sys_lyr:")
+    };
+    let span_has_closer = |slice: &[&'a str], start: usize| -> bool {
+        for &tk in &slice[start..] {
+            if matches!(tk, "</txt>" | "</text_span>") {
+                return true;
+            }
+            if is_l3_open(tk)
+                || matches!(
+                    tk,
+                    "<sys>"
+                        | "<page>"
+                        | "<eos>"
+                        | "<staff>"
+                        | "<part>"
+                        | "<staff-def>"
+                        | "<group>"
+                        | "<brest>"
+                        | "<transpose>"
+                        | "<schema:full>"
+                        | "<schema:v1>"
+                        | "<schema:v2a>"
+                )
+            {
+                return false;
+            }
+        }
+        false
+    };
+
+    // Split active tokens into systems by `<sys>` / `<page>` (ignoring tokens inside closed L3 spans).
+    let mut systems: Vec<(bool, &[&'a str])> = Vec::new();
+    let mut sys_start = 0usize;
+    let mut sys_is_page = false;
+    let mut in_txt = false;
+    let mut in_txt_has_closer = false;
+    for (idx, &t) in active.iter().enumerate() {
+        if in_txt {
+            if matches!(t, "</txt>" | "</text_span>") {
+                in_txt = false;
+                in_txt_has_closer = false;
+                continue;
+            }
+            if !in_txt_has_closer
+                && (is_l3_open(t)
+                    || is_barline_token(t)
+                    || matches!(
+                        t,
+                        "<sys>"
+                            | "<page>"
+                            | "<eos>"
+                            | "<staff>"
+                            | "<part>"
+                            | "<staff-def>"
+                            | "<group>"
+                            | "<brest>"
+                            | "<transpose>"
+                            | "<schema:full>"
+                            | "<schema:v1>"
+                            | "<schema:v2a>"
+                    ))
+            {
+                in_txt = false;
+            } else {
+                continue;
+            }
+        }
+        if is_l3_open(t) {
             in_txt = true;
+            in_txt_has_closer = span_has_closer(active, idx + 1);
             continue;
         }
         if t == "<sys>" || t == "<page>" {
@@ -3234,27 +3293,41 @@ fn unstack_merged_double_systems<'a>(
         let mut bars: Vec<(Vec<Vec<&'a str>>, Option<&'a str>)> = Vec::new();
         let mut cur_staves: Vec<Vec<&'a str>> = vec![Vec::new()];
         let mut txt = false;
-        for &t in sys {
+        let mut txt_has_closer = false;
+        for (idx, &t) in sys.iter().enumerate() {
             if txt {
-                cur_staves.last_mut().unwrap().push(t);
                 if matches!(t, "</txt>" | "</text_span>") {
+                    cur_staves.last_mut().unwrap().push(t);
                     txt = false;
+                    txt_has_closer = false;
+                    continue;
                 }
-                continue;
+                if !txt_has_closer
+                    && (is_l3_open(t)
+                        || t == "<staff>"
+                        || t == "bar"
+                        || barline_right_of(t).is_some()
+                        || matches!(
+                            t,
+                            "<part>"
+                                | "<staff-def>"
+                                | "<group>"
+                                | "<brest>"
+                                | "<transpose>"
+                                | "<schema:full>"
+                                | "<schema:v1>"
+                                | "<schema:v2a>"
+                        ))
+                {
+                    txt = false;
+                } else {
+                    cur_staves.last_mut().unwrap().push(t);
+                    continue;
+                }
             }
-            if matches!(
-                t,
-                "<txt>"
-                    | "<lyr>"
-                    | "<sys_lyr>"
-                    | "<harm>"
-                    | "<tempo>"
-                    | "<dir>"
-                    | "<reh>"
-                    | "<fb>"
-                    | "<part_name>"
-            ) {
+            if is_l3_open(t) {
                 txt = true;
+                txt_has_closer = span_has_closer(sys, idx + 1);
                 cur_staves.last_mut().unwrap().push(t);
                 continue;
             }
@@ -3923,20 +3996,6 @@ fn decode_inner(
                 let p = toks[i];
                 i += 1;
                 if p == "</score_meta>" {
-                    break;
-                }
-            }
-            continue;
-        }
-        if t == "<prev_state>" {
-            i += 1;
-            while i < toks.len() {
-                let p = toks[i];
-                if p == "<eos>" {
-                    break;
-                }
-                i += 1;
-                if p == "</prev_state>" {
                     break;
                 }
             }
@@ -5090,6 +5149,7 @@ fn decode_inner(
                 }
             }
             if let Some(mr) = cur_measure_multirest.take() {
+                let mr = mr.min(crate::Score::MAX_MEASURES as u32);
                 if mr >= 2 && !cur_measure_has_any_event {
                     // Disambiguated collapsed W3C `[<multirest>] multirest-N <closing_barline>`:
                     // expand `N` backing whole-measure rest bars across `0..n_staves`.
@@ -5515,7 +5575,7 @@ fn decode_inner(
                 kind: "bar-mid".to_string(),
                 value: style,
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -5587,7 +5647,8 @@ fn decode_inner(
             let n_opt = toks
                 .get(i + 1)
                 .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&n| n >= 1);
+                .filter(|&n| n >= 1)
+                .map(|n| n.min(256));
             let Some(n_run) = n_opt else {
                 if lenient {
                     warnings.skipped_tokens += 1;
@@ -5862,6 +5923,7 @@ fn decode_inner(
                 .and_then(|s| s.strip_prefix("multirest-"))
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|&n| n >= 1)
+                .map(|n| n.min(crate::Score::MAX_MEASURES as u32))
             {
                 cur_measure_multirest = Some(n);
                 attr_for(&mut measure_attrs, measure + 1)
@@ -5882,6 +5944,7 @@ fn decode_inner(
             .strip_prefix("multirest-")
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| n >= 1)
+            .map(|n| n.min(crate::Score::MAX_MEASURES as u32))
         {
             cur_measure_multirest = Some(n);
             attr_for(&mut measure_attrs, measure + 1)
@@ -6100,20 +6163,6 @@ fn decode_inner(
                 let p = toks[i];
                 i += 1;
                 if p == "</score_meta>" {
-                    break;
-                }
-            }
-            continue;
-        }
-        if t == "<prev_state>" {
-            i += 1;
-            while i < toks.len() {
-                let p = toks[i];
-                if p == "<eos>" {
-                    break;
-                }
-                i += 1;
-                if p == "</prev_state>" {
                     break;
                 }
             }
@@ -7339,7 +7388,7 @@ fn decode_inner(
                 kind: "clef-mod".to_string(),
                 value: val.to_string(),
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -7389,7 +7438,7 @@ fn decode_inner(
                 kind: "caut".to_string(),
                 value: caut_toks.join(" "),
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -7562,7 +7611,7 @@ fn decode_inner(
                 kind: kind.to_string(),
                 value: inner.join(" "),
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -7617,7 +7666,7 @@ fn decode_inner(
                 kind: "harp-pedal".to_string(),
                 value: slots,
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -7675,7 +7724,7 @@ fn decode_inner(
                 kind: "key-custom".to_string(),
                 value: pairs.join(","),
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -7705,7 +7754,7 @@ fn decode_inner(
                 kind: kind.to_string(),
                 value: val.to_string(),
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -7887,7 +7936,7 @@ fn decode_inner(
                 kind: "tuplet-attr".to_string(),
                 value: format!("norm-{val_str}"),
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -8447,7 +8496,7 @@ fn decode_inner(
                 kind: "ottava".to_string(),
                 value: val.to_string(),
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -8479,7 +8528,7 @@ fn decode_inner(
                 kind: "ottava-15".to_string(),
                 value: val.to_string(),
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -8511,7 +8560,7 @@ fn decode_inner(
                 kind: kind.to_string(),
                 value: val.to_string(),
             };
-            if te.kind == "rep-count" || !is_multistaff_stream {
+            if !is_multistaff_stream {
                 attr_for(&mut measure_attrs, measure + 1)
                     .timed_events
                     .push(te);
@@ -8630,8 +8679,8 @@ fn decode_inner(
         }
         if t == "tup-open" {
             let raw_a = toks.get(i + 1).and_then(|s| s.parse::<u32>().ok());
-            let has_colon = toks.get(i + 2) == Some(&":");
-            let n_offset = if has_colon { 3 } else { 2 };
+            let has_sep = matches!(toks.get(i + 2).copied(), Some(":" | "/"));
+            let n_offset = if has_sep { 3 } else { 2 };
             let raw_n = toks.get(i + n_offset).and_then(|s| s.parse::<u32>().ok());
             let a = raw_a.filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v));
             let n = raw_n.filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v));
@@ -17578,5 +17627,104 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["C5", "F5", "G5"]
         );
+    }
+
+    #[test]
+    fn wave2_brest_multirest_caps_and_unstack_unclosed_sys_lyr_numeral() {
+        // 1. <brest> capped at 256 staves without OOM (2 consistent bars with trailing pitched note)
+        let brest_stream =
+            "clef-G-2 key+0 time-4-4 <brest> 999999 whole C 4 bar <brest> 999999 whole D 4 bar";
+        let sc_br = super::decode_bekern(brest_stream).expect("decode capped brest");
+        assert_eq!(sc_br.parts.len(), 2);
+        assert_eq!(sc_br.parts[1].name, "Staff 257");
+
+        // 2. multirest-N capped at Score::MAX_MEASURES without OOM
+        let mr_stream = format!(
+            "clef-G-2 key+0 time-4-4 <multirest> multirest-{} bar",
+            (crate::Score::MAX_MEASURES as u64) + 50_000
+        );
+        let (sc_mr, _) = super::decode_bekern_lenient(&mr_stream).expect("decode capped multirest");
+        assert_eq!(
+            sc_mr.measure_attrs[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.multirest),
+            Some(crate::Score::MAX_MEASURES as u32)
+        );
+        assert_eq!(sc_mr.parts[0].notes.len(), crate::Score::MAX_MEASURES);
+
+        // 3. unstack_merged_double_systems handles unclosed spans and <sys_lyr:v1> / <numeral>
+        let toks: Vec<&str> = [
+            "whole",
+            "C",
+            "4",
+            "<numeral>",
+            "I",
+            "<staff>",
+            "whole",
+            "C",
+            "3",
+            "<sys_lyr:v1>",
+            "@0",
+            "la",
+            "<staff>",
+            "whole",
+            "D",
+            "4",
+            "<staff>",
+            "whole",
+            "D",
+            "3",
+            "bar",
+            "whole",
+            "E",
+            "4",
+            "<staff>",
+            "whole",
+            "E",
+            "3",
+            "<staff>",
+            "whole",
+            "F",
+            "4",
+            "<staff>",
+            "whole",
+            "F",
+            "3",
+            "bar",
+            "<sys>",
+            "whole",
+            "G",
+            "4",
+            "<staff>",
+            "whole",
+            "G",
+            "3",
+            "bar",
+        ]
+        .to_vec();
+        let (unstacked, _) =
+            super::unstack_merged_double_systems(&toks, 2).expect("unstack should split");
+        assert_eq!(
+            unstacked.iter().filter(|&&t| t == "<sys>").count(),
+            2,
+            "unclosed <numeral>/<sys_lyr:v1> must not swallow <staff> or <sys>: {unstacked:?}"
+        );
+    }
+
+    #[test]
+    fn tup_open_accepts_colon_and_slash_separators() {
+        for sep in ["", " :", " /"] {
+            let stream = format!(
+                "clef-G-2 key+0 time-4-4 voice-1 tup-open 3{sep} 2 eighth C 4 eighth D 4 eighth E 4 tup-close half F 4 dot bar"
+            );
+            let strict = super::decode_bekern(&stream).expect("strict decode succeeds");
+            assert_eq!(strict.parts[0].notes.len(), 4);
+            let (score, w) =
+                super::decode_bekern_lenient(&stream).expect("compositional tuplet decodes");
+            assert!(w.is_empty(), "unexpected warnings for {stream:?}: {w:?}");
+            assert_eq!(score.parts[0].notes.len(), 4);
+            assert_eq!(score.parts[0].notes[0].tuplet, Some((3, 2)));
+        }
     }
 }

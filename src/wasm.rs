@@ -38,7 +38,7 @@ use crate::{
     geometry,
     instrument::{apply_part_names, resolve_score_instruments},
     is_empty_score_input, ocr_metadata, ocr_regions, pack_mscz, pack_mscz_for_title, parse_score,
-    sanitize, to_empty_mscx, to_empty_musicxml, to_mscx, to_musicxml,
+    sanitize, to_empty_mscx_with_meta, to_empty_musicxml_with_meta, to_mscx, to_musicxml,
     token_class::{
         self, is_bar_token, is_clef_token, is_group_symbol_or_none, is_header_start, is_key_token,
         is_time_token, is_transpose_arg,
@@ -859,9 +859,9 @@ fn compile_decoded_to_mscz_and_musicxml(
     resolve_named_instruments(&mut decoded);
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
-        let mscx = to_empty_mscx(title_str);
+        let mscx = to_empty_mscx_with_meta(title_str, &decoded);
         let mscz = pack_mscz_for_title(title_str, &mscx)?;
-        let xml = to_empty_musicxml(title_str);
+        let xml = to_empty_musicxml_with_meta(title_str, &decoded);
         return Ok((mscz, xml));
     }
     let (score, mut losses) = parse_score(&decoded)?;
@@ -963,7 +963,7 @@ pub fn compile_bekern_to_mscz(bekern_text: &str, title: Option<&str>) -> Result<
     resolve_named_instruments(&mut decoded);
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
-        let mscx = to_empty_mscx(title_str);
+        let mscx = to_empty_mscx_with_meta(title_str, &decoded);
         return pack_mscz_for_title(title_str, &mscx);
     }
     let (score, mut losses) = parse_score(&decoded)?;
@@ -1004,7 +1004,7 @@ pub fn compile_bekern_to_mscz_with_meta(
     }
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
-        let mscx = to_empty_mscx(title_str);
+        let mscx = to_empty_mscx_with_meta(title_str, &decoded);
         return pack_mscz_for_title(title_str, &mscx);
     }
     let (score, mut losses) = parse_score(&decoded)?;
@@ -1028,9 +1028,8 @@ pub fn compile_bekern_to_musicxml(
     }
     resolve_named_instruments(&mut decoded);
     if is_empty_score_input(&decoded) {
-        return Ok(to_empty_musicxml(
-            decoded.title.as_deref().unwrap_or("Untitled"),
-        ));
+        let title_str = decoded.title.as_deref().unwrap_or("Untitled");
+        return Ok(to_empty_musicxml_with_meta(title_str, &decoded));
     }
     let (score, mut losses) = parse_score(&decoded)?;
     Ok(to_musicxml(&score, &mut losses))
@@ -1055,6 +1054,9 @@ unsafe fn read_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<&'a str, Strin
     }
     if ptr.is_null() {
         return Err("null input pointer".to_string());
+    }
+    if len > (isize::MAX as usize) / std::mem::size_of::<u8>() {
+        return Err("input byte length exceeds isize::MAX".to_string());
     }
     let bytes = slice::from_raw_parts(ptr, len);
     std::str::from_utf8(bytes).map_err(|e| format!("invalid utf-8 input: {e}"))
@@ -1095,6 +1097,7 @@ pub extern "C" fn wasm_clear() {
     ffi_catch((), || {
         LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
         LAST_ERROR.with(|e| *e.borrow_mut() = Vec::new());
+        clear_vocab_caches();
     });
 }
 
@@ -1369,9 +1372,9 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2(
     resolve_named_instruments(&mut decoded);
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
-        let mscx = to_empty_mscx(title_str);
+        let mscx = to_empty_mscx_with_meta(title_str, &decoded);
         let mscz = pack_mscz_for_title(title_str, &mscx)?;
-        let xml = to_empty_musicxml(title_str);
+        let xml = to_empty_musicxml_with_meta(title_str, &decoded);
         let meta_json = format_measure_map_meta_json(lenient, &[], &[]);
         return Ok((mscz, xml, meta_json));
     }
@@ -1495,455 +1498,11 @@ pub unsafe extern "C" fn stitch_pages_bekern(pages_ptr: *const u8, pages_len: us
     })
 }
 
-/// Zero-dependency recursive-descent parser for opt-in `overlay_json`.
-/// Accepts either `[ { ... }, ... ]` or `{ "annotations": [ { ... }, ... ] }`.
-struct OverlayJsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> OverlayJsonParser<'a> {
-    fn new(s: &'a str) -> Self {
-        Self {
-            bytes: s.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn expect_byte(&mut self, b: u8) -> Result<(), String> {
-        self.skip_ws();
-        if self.peek() == Some(b) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(format!(
-                "invalid overlay JSON: expected '{}' at byte {}",
-                b as char, self.pos
-            ))
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.skip_ws();
-        if self.peek() != Some(b'"') {
-            return Err(format!(
-                "invalid overlay JSON: expected string at byte {}",
-                self.pos
-            ));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or_else(|| "invalid overlay JSON: unterminated escape".to_string())?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    let combined = 0x10000
-                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                    if let Some(ch) = char::from_u32(combined) {
-                                        out.push(ch);
-                                    }
-                                } else {
-                                    return Err(
-                                        "invalid overlay JSON: invalid low surrogate".to_string()
-                                    );
-                                }
-                            } else {
-                                return Err(
-                                    "invalid overlay JSON: unpaired high surrogate".to_string()
-                                );
-                            }
-                        } else if let Some(ch) = char::from_u32(code as u32) {
-                            out.push(ch);
-                        } else {
-                            return Err("invalid overlay JSON: invalid unicode scalar".to_string());
-                        }
-                    }
-                    _ => {
-                        return Err(format!(
-                            "invalid overlay JSON: unsupported escape '\\{}'",
-                            esc as char
-                        ));
-                    }
-                }
-            } else if b < 0x20 {
-                return Err("invalid overlay JSON: unescaped control character".to_string());
-            } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|e| format!("invalid overlay JSON utf-8: {e}"))?;
-                let ch = rest.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8();
-            }
-        }
-        Err("invalid overlay JSON: unterminated string".to_string())
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| "invalid overlay JSON: truncated \\u escape".to_string())?;
-        let s = std::str::from_utf8(slice)
-            .map_err(|_| "invalid overlay JSON: non-ascii \\u escape".to_string())?;
-        let val = u16::from_str_radix(s, 16)
-            .map_err(|_| "invalid overlay JSON: invalid hex in \\u escape".to_string())?;
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn parse_usize(&mut self) -> Result<usize, String> {
-        self.skip_ws();
-        let start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-            self.pos += 1;
-        }
-        if self.pos == start {
-            return Err(format!(
-                "invalid overlay JSON: expected non-negative integer at byte {}",
-                self.pos
-            ));
-        }
-        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
-            return Err(format!(
-                "invalid overlay JSON: expected integer, found float at byte {}",
-                self.pos
-            ));
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
-        s.parse::<usize>()
-            .map_err(|_| format!("invalid overlay JSON: integer out of range {s:?}"))
-    }
-
-    fn consume_literal(&mut self, lit: &[u8]) -> bool {
-        self.skip_ws();
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn skip_value(&mut self) -> Result<(), String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'"') => {
-                let _ = self.parse_string()?;
-                Ok(())
-            }
-            Some(b'{') => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    let _ = self.parse_string()?;
-                    self.expect_byte(b':')?;
-                    self.skip_value()?;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => {
-                            return Err(format!(
-                                "invalid overlay JSON: expected ',' or '}}' at byte {}",
-                                self.pos
-                            ));
-                        }
-                    }
-                }
-            }
-            Some(b'[') => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value()?;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => {
-                            return Err(format!(
-                                "invalid overlay JSON: expected ',' or ']' at byte {}",
-                                self.pos
-                            ));
-                        }
-                    }
-                }
-            }
-            Some(b't') if self.consume_literal(b"true") => Ok(()),
-            Some(b'f') if self.consume_literal(b"false") => Ok(()),
-            Some(b'n') if self.consume_literal(b"null") => Ok(()),
-            Some(b'-' | b'0'..=b'9') => {
-                let start = self.pos;
-                if self.peek() == Some(b'-') {
-                    self.pos += 1;
-                }
-                let digits_start = self.pos;
-                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                    self.pos += 1;
-                }
-                if self.pos == digits_start {
-                    return Err(format!(
-                        "invalid overlay JSON: malformed number at byte {start}"
-                    ));
-                }
-                if self.peek() == Some(b'.') {
-                    self.pos += 1;
-                    let frac_start = self.pos;
-                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                        self.pos += 1;
-                    }
-                    if self.pos == frac_start {
-                        return Err(format!(
-                            "invalid overlay JSON: malformed fraction at byte {start}"
-                        ));
-                    }
-                }
-                if matches!(self.peek(), Some(b'e' | b'E')) {
-                    self.pos += 1;
-                    if matches!(self.peek(), Some(b'+' | b'-')) {
-                        self.pos += 1;
-                    }
-                    let exp_start = self.pos;
-                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                        self.pos += 1;
-                    }
-                    if self.pos == exp_start {
-                        return Err(format!(
-                            "invalid overlay JSON: malformed exponent at byte {start}"
-                        ));
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(format!(
-                "invalid overlay JSON: unexpected token at byte {}",
-                self.pos
-            )),
-        }
-    }
-
-    fn parse_string_array(&mut self) -> Result<Vec<String>, String> {
-        self.expect_byte(b'[')?;
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(items);
-        }
-        loop {
-            items.push(self.parse_string()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(items);
-                }
-                _ => {
-                    return Err(format!(
-                        "invalid overlay JSON: expected ',' or ']' in note_hints at byte {}",
-                        self.pos
-                    ));
-                }
-            }
-        }
-    }
-
-    fn parse_annotation(&mut self) -> Result<crate::MeasureUncertaintyAnnotation, String> {
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        let mut part_index: Option<usize> = None;
-        let mut measure_list_index: Option<usize> = None;
-        let mut level: Option<String> = None;
-        let mut label: Option<String> = None;
-        let mut note_hints: Vec<String> = Vec::new();
-        if self.peek() != Some(b'}') {
-            loop {
-                let key = self.parse_string()?;
-                self.expect_byte(b':')?;
-                match key.as_str() {
-                    "part_index" => part_index = Some(self.parse_usize()?),
-                    "measure_list_index" => measure_list_index = Some(self.parse_usize()?),
-                    "level" => level = Some(self.parse_string()?),
-                    "label" => {
-                        if self.consume_literal(b"null") {
-                            label = None;
-                        } else {
-                            label = Some(self.parse_string()?);
-                        }
-                    }
-                    "note_hints" => {
-                        if self.consume_literal(b"null") {
-                            note_hints.clear();
-                        } else {
-                            note_hints = self.parse_string_array()?;
-                        }
-                    }
-                    _ => self.skip_value()?,
-                }
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => self.pos += 1,
-                    Some(b'}') => break,
-                    _ => {
-                        return Err(format!(
-                            "invalid overlay JSON: expected ',' or '}}' in annotation at byte {}",
-                            self.pos
-                        ));
-                    }
-                }
-            }
-        }
-        self.expect_byte(b'}')?;
-        let part_index =
-            part_index.ok_or_else(|| "invalid overlay JSON: missing part_index".to_string())?;
-        let measure_list_index = measure_list_index
-            .ok_or_else(|| "invalid overlay JSON: missing measure_list_index".to_string())?;
-        let level = level.ok_or_else(|| "invalid overlay JSON: missing level".to_string())?;
-        if crate::UncertaintyLevel::parse(&level).is_none() {
-            return Err(format!(
-                "invalid overlay JSON: unsupported level {level:?} (expected \"amber\" or \"red\")"
-            ));
-        }
-        Ok(crate::MeasureUncertaintyAnnotation {
-            part_index,
-            measure_list_index,
-            level,
-            label,
-            note_hints,
-        })
-    }
-
-    fn parse_annotation_array(
-        &mut self,
-    ) -> Result<Vec<crate::MeasureUncertaintyAnnotation>, String> {
-        self.expect_byte(b'[')?;
-        self.skip_ws();
-        let mut anns = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(anns);
-        }
-        loop {
-            anns.push(self.parse_annotation()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(anns);
-                }
-                _ => {
-                    return Err(format!(
-                        "invalid overlay JSON: expected ',' or ']' at byte {}",
-                        self.pos
-                    ));
-                }
-            }
-        }
-    }
-
-    fn parse_overlay(&mut self) -> Result<crate::UncertaintyOverlay, String> {
-        self.skip_ws();
-        let annotations = match self.peek() {
-            None => Vec::new(),
-            Some(b'[') => self.parse_annotation_array()?,
-            Some(b'{') => {
-                self.pos += 1;
-                self.skip_ws();
-                let mut anns = Vec::new();
-                if self.peek() != Some(b'}') {
-                    loop {
-                        let key = self.parse_string()?;
-                        self.expect_byte(b':')?;
-                        if key == "annotations" {
-                            anns = self.parse_annotation_array()?;
-                        } else {
-                            self.skip_value()?;
-                        }
-                        self.skip_ws();
-                        match self.peek() {
-                            Some(b',') => self.pos += 1,
-                            Some(b'}') => break,
-                            _ => {
-                                return Err(format!(
-                                    "invalid overlay JSON: expected ',' or '}}' at byte {}",
-                                    self.pos
-                                ));
-                            }
-                        }
-                    }
-                }
-                self.expect_byte(b'}')?;
-                anns
-            }
-            _ => {
-                return Err(format!(
-                    "invalid overlay JSON: expected '[' or '{{' at byte {}",
-                    self.pos
-                ));
-            }
-        };
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(format!(
-                "invalid overlay JSON: trailing bytes at byte {}",
-                self.pos
-            ));
-        }
-        Ok(crate::UncertaintyOverlay { annotations })
-    }
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OverlayInput {
+    Array(Vec<crate::MeasureUncertaintyAnnotation>),
+    Wrapped(crate::UncertaintyOverlay),
 }
 
 /// Parse an opt-in uncertainty overlay JSON string (array of annotations or
@@ -1952,7 +1511,21 @@ pub fn parse_uncertainty_overlay_json(json: &str) -> Result<crate::UncertaintyOv
     if json.trim().is_empty() {
         return Ok(crate::UncertaintyOverlay::default());
     }
-    OverlayJsonParser::new(json).parse_overlay()
+    let annotations = match serde_json::from_str::<OverlayInput>(json)
+        .map_err(|e| format!("invalid overlay JSON: {e}"))?
+    {
+        OverlayInput::Array(anns) => anns,
+        OverlayInput::Wrapped(ov) => ov.annotations,
+    };
+    for ann in &annotations {
+        if crate::UncertaintyLevel::parse(&ann.level).is_none() {
+            return Err(format!(
+                "invalid overlay JSON: unsupported level {:?} (expected \"amber\" or \"red\")",
+                ann.level
+            ));
+        }
+    }
+    Ok(crate::UncertaintyOverlay { annotations })
 }
 
 fn expand_overlay_to_staves(
@@ -2086,7 +1659,7 @@ pub fn compile_musicxml_to_mscz(xml: &str, title: Option<&str>) -> Result<Vec<u8
     }
     if is_empty_score_input(&input) {
         let t = input.title.as_deref().unwrap_or("Untitled");
-        let mscx = to_empty_mscx(t);
+        let mscx = to_empty_mscx_with_meta(t, &input);
         return pack_mscz_for_title(t, &mscx);
     }
     let (score, _warnings) = parse_score(&input)?;
@@ -2117,7 +1690,7 @@ pub fn compile_musicxml_to_mscz_annotated(
     metadata.apply_to(&mut input);
     if is_empty_score_input(&input) {
         let t = input.title.as_deref().unwrap_or("Untitled");
-        let mscx = to_empty_mscx(t);
+        let mscx = to_empty_mscx_with_meta(t, &input);
         return pack_mscz_for_title(t, &mscx);
     }
     let (score, _warnings) = parse_score(&input)?;
@@ -2293,6 +1866,56 @@ fn with_monitor_arena<R>(f: impl FnOnce(&mut MonitorArena) -> R) -> R {
     }
 }
 
+const MAX_VOCAB_CACHE_ENTRIES: usize = 8;
+
+fn with_vocab_index_cache<R>(f: impl FnOnce(&mut HashMap<u64, Vec<Arc<VocabIndex>>>) -> R) -> R {
+    #[cfg(target_arch = "wasm32")]
+    {
+        VOCAB_INDEX_CACHE.with(|c| f(&mut c.borrow_mut()))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let m = VOCAB_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}
+
+fn with_vocab_meta_cache<R>(f: impl FnOnce(&mut HashMap<u64, Vec<Arc<VocabMeta>>>) -> R) -> R {
+    #[cfg(target_arch = "wasm32")]
+    {
+        VOCAB_META_CACHE.with(|c| f(&mut c.borrow_mut()))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let m = VOCAB_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}
+
+fn clear_vocab_caches() {
+    with_vocab_index_cache(|map| map.clear());
+    with_vocab_meta_cache(|map| map.clear());
+}
+
+fn insert_bounded_cache_entry<T>(
+    map: &mut HashMap<u64, Vec<Arc<T>>>,
+    h: u64,
+    built: &Arc<T>,
+    matches: impl Fn(&T) -> bool,
+) {
+    let already_cached = map
+        .get(&h)
+        .is_some_and(|bucket| bucket.iter().any(|v| matches(v)));
+    if !already_cached {
+        if map.values().map(Vec::len).sum::<usize>() >= MAX_VOCAB_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.entry(h).or_default().push(Arc::clone(built));
+    }
+}
+
 fn get_or_build_vocab_index(tokens: &[String]) -> Result<Arc<VocabIndex>, String> {
     let h = hash_vocab_tokens(tokens);
     let find_cached = |map: &HashMap<u64, Vec<Arc<VocabIndex>>>| -> Option<Arc<VocabIndex>> {
@@ -2303,38 +1926,15 @@ fn get_or_build_vocab_index(tokens: &[String]) -> Result<Arc<VocabIndex>, String
                 .cloned()
         })
     };
-    #[cfg(target_arch = "wasm32")]
-    if let Some(hit) = VOCAB_INDEX_CACHE.with(|c| find_cached(&c.borrow())) {
-        return Ok(hit);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(hit) = {
-        let m = VOCAB_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let guard = m.lock().unwrap_or_else(|e| e.into_inner());
-        find_cached(&guard)
-    } {
+    if let Some(hit) = with_vocab_index_cache(|map| find_cached(map)) {
         return Ok(hit);
     }
 
     let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let built = VocabIndex::from_tokens(&refs)?;
-    #[cfg(target_arch = "wasm32")]
-    VOCAB_INDEX_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        let bucket = map.entry(h).or_default();
-        if !bucket.iter().any(|v| vocab_index_matches(v, tokens)) {
-            bucket.push(Arc::clone(&built));
-        }
+    with_vocab_index_cache(|map| {
+        insert_bounded_cache_entry(map, h, &built, |v| vocab_index_matches(v, tokens));
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let m = VOCAB_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut map = m.lock().unwrap_or_else(|e| e.into_inner());
-        let bucket = map.entry(h).or_default();
-        if !bucket.iter().any(|v| vocab_index_matches(v, tokens)) {
-            bucket.push(Arc::clone(&built));
-        }
-    }
     Ok(built)
 }
 
@@ -2348,37 +1948,14 @@ fn get_or_build_vocab_meta(tokens: &[String]) -> Arc<VocabMeta> {
                 .cloned()
         })
     };
-    #[cfg(target_arch = "wasm32")]
-    if let Some(hit) = VOCAB_META_CACHE.with(|c| find_cached(&c.borrow())) {
-        return hit;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(hit) = {
-        let m = VOCAB_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let guard = m.lock().unwrap_or_else(|e| e.into_inner());
-        find_cached(&guard)
-    } {
+    if let Some(hit) = with_vocab_meta_cache(|map| find_cached(map)) {
         return hit;
     }
 
     let built = Arc::new(VocabMeta::from_tokens(tokens));
-    #[cfg(target_arch = "wasm32")]
-    VOCAB_META_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        let bucket = map.entry(h).or_default();
-        if !bucket.iter().any(|v| vocab_meta_matches(v, tokens)) {
-            bucket.push(Arc::clone(&built));
-        }
+    with_vocab_meta_cache(|map| {
+        insert_bounded_cache_entry(map, h, &built, |v| vocab_meta_matches(v, tokens));
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let m = VOCAB_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut map = m.lock().unwrap_or_else(|e| e.into_inner());
-        let bucket = map.entry(h).or_default();
-        if !bucket.iter().any(|v| vocab_meta_matches(v, tokens)) {
-            bucket.push(Arc::clone(&built));
-        }
-    }
     built
 }
 
@@ -2392,6 +1969,9 @@ unsafe fn read_f32_slice<'a>(ptr: *const f32, len: usize) -> Result<&'a [f32], S
     if !(ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
         return Err("unaligned f32 input pointer".to_string());
     }
+    if len > (isize::MAX as usize) / std::mem::size_of::<f32>() {
+        return Err("f32 slice byte length exceeds isize::MAX".to_string());
+    }
     Ok(slice::from_raw_parts(ptr, len))
 }
 
@@ -2401,6 +1981,9 @@ unsafe fn read_u8_mut_slice<'a>(ptr: *mut u8, len: usize) -> Result<&'a mut [u8]
     }
     if ptr.is_null() {
         return Err("null mutable output pointer".to_string());
+    }
+    if len > (isize::MAX as usize) / std::mem::size_of::<u8>() {
+        return Err("mutable output byte length exceeds isize::MAX".to_string());
     }
     Ok(slice::from_raw_parts_mut(ptr, len))
 }
@@ -5399,5 +4982,102 @@ mod tests {
         assert_eq!(caught, 0);
         assert!(unsafe { read_last_error_str() }.contains("boom test"));
         wasm_clear();
+    }
+
+    #[test]
+    fn ffi_slice_readers_reject_lengths_exceeding_isize_max() {
+        let dummy_u8 = 1u8;
+        let dummy_f32 = 1.0f32;
+        let mut dummy_mut = 0u8;
+        let bad_u8_len = (isize::MAX as usize) + 1;
+        let bad_f32_len = (isize::MAX as usize) / std::mem::size_of::<f32>() + 1;
+
+        assert!(unsafe { read_utf8_arg(&dummy_u8 as *const u8, bad_u8_len) }.is_err());
+        assert!(unsafe { read_f32_slice(&dummy_f32 as *const f32, bad_f32_len) }.is_err());
+        assert!(unsafe { read_u8_mut_slice(&mut dummy_mut as *mut u8, bad_u8_len) }.is_err());
+    }
+
+    #[test]
+    fn vocab_caches_cap_at_8_entries_and_wasm_clear_empties_them() {
+        let mut map: HashMap<u64, Vec<Arc<usize>>> = HashMap::new();
+        for i in 0..8u64 {
+            let item = Arc::new(i as usize);
+            insert_bounded_cache_entry(&mut map, i, &item, |v| *v == i as usize);
+        }
+        assert_eq!(map.values().map(Vec::len).sum::<usize>(), 8);
+        // 9th distinct entry triggers clear-on-capacity before insert.
+        let ninth = Arc::new(99usize);
+        insert_bounded_cache_entry(&mut map, 99, &ninth, |v| *v == 99);
+        assert_eq!(map.values().map(Vec::len).sum::<usize>(), 1);
+
+        // End-to-end cache population + wasm_clear() clears both global caches.
+        let toks: Vec<String> = vec!["<pad>", "<bos>", "<eos>", "quarter", "C", "4", "bar"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let _ = get_or_build_vocab_index(&toks).unwrap();
+        let _ = get_or_build_vocab_meta(&toks);
+        wasm_clear();
+        assert_eq!(with_vocab_index_cache(|m| m.len()), 0);
+        assert_eq!(with_vocab_meta_cache(|m| m.len()), 0);
+    }
+
+    #[test]
+    fn empty_score_compilation_preserves_full_score_metadata() {
+        let meta = ScoreMetadata {
+            title: Some("Abstained Work".to_string()),
+            subtitle: Some("Op. 9".to_string()),
+            composer: Some("A. Composer".to_string()),
+            lyricist: Some("B. Lyricist".to_string()),
+            arranger: Some("C. Arranger".to_string()),
+            copyright: Some("Copyright 2026".to_string()),
+            page_number: Some("4".to_string()),
+        };
+        let (mscz, xml) = compile_bekern_to_mscz_and_musicxml_with_metadata(
+            "clef-G-2 key+0 time-4-4",
+            &meta,
+            false,
+        )
+        .unwrap();
+        let mscx = crate::read_mscz(&mscz).unwrap().mscx;
+        for needle in [
+            "<metaTag name=\"workTitle\">Abstained Work</metaTag>",
+            "<metaTag name=\"subtitle\">Op. 9</metaTag>",
+            "<metaTag name=\"composer\">A. Composer</metaTag>",
+            "<metaTag name=\"lyricist\">B. Lyricist</metaTag>",
+            "<metaTag name=\"arranger\">C. Arranger</metaTag>",
+            "<metaTag name=\"copyright\">Copyright 2026</metaTag>",
+            "<metaTag name=\"pageNumber\">4</metaTag>",
+        ] {
+            assert!(mscx.contains(needle), "missing {needle} in:\n{mscx}");
+        }
+        for needle in [
+            "<work-title>Abstained Work</work-title>",
+            "<creator type=\"composer\">A. Composer</creator>",
+            "<creator type=\"lyricist\">B. Lyricist</creator>",
+            "<creator type=\"arranger\">C. Arranger</creator>",
+            "<rights>Copyright 2026</rights>",
+            "<credit-type>subtitle</credit-type>",
+            "<credit-type>page number</credit-type>",
+        ] {
+            assert!(xml.contains(needle), "missing {needle} in:\n{xml}");
+        }
+    }
+
+    #[test]
+    fn parse_uncertainty_overlay_json_accepts_wrapped_and_empty_object() {
+        let wrapped = r#"{"annotations":[{"part_index":0,"measure_list_index":1,"level":"AMBER","label":null}]}"#;
+        let ov = parse_uncertainty_overlay_json(wrapped).unwrap();
+        assert_eq!(ov.annotations.len(), 1);
+        assert_eq!(ov.annotations[0].label, None);
+
+        let empty_obj = parse_uncertainty_overlay_json("{}").unwrap();
+        assert!(empty_obj.annotations.is_empty());
+
+        let bad_level =
+            r#"{"annotations":[{"part_index":0,"measure_list_index":0,"level":"blue"}]}"#;
+        assert!(parse_uncertainty_overlay_json(bad_level)
+            .unwrap_err()
+            .contains("unsupported level"));
     }
 }

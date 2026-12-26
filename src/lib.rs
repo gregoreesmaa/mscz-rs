@@ -4921,6 +4921,10 @@ fn push_voice_with_timed_events(
             {
                 *active_clef_sign = sign;
             }
+        } else if timed[ti].1.kind == "key" {
+            if let Ok(k) = timed[ti].1.value.parse::<i32>() {
+                acc_state.set_key(k);
+            }
         }
         ti += 1;
     }
@@ -5064,17 +5068,172 @@ pub fn to_musicxml(score: &Score, losses: &mut LossTable) -> String {
     to_musicxml_version(score, MusicXmlVersion::V31, losses)
 }
 
+struct DocMeta<'a> {
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    composer: Option<&'a str>,
+    lyricist: Option<&'a str>,
+    arranger: Option<&'a str>,
+    copyright: Option<&'a str>,
+    page_number: Option<&'a str>,
+}
+
+impl<'a> DocMeta<'a> {
+    fn from_fields(
+        title: &'a str,
+        subtitle: &'a Option<String>,
+        composer: &'a Option<String>,
+        lyricist: &'a Option<String>,
+        arranger: &'a Option<String>,
+        copyright: &'a Option<String>,
+        page_number: &'a Option<String>,
+    ) -> Self {
+        Self {
+            title,
+            subtitle: non_empty_meta(subtitle),
+            composer: non_empty_meta(composer),
+            lyricist: non_empty_meta(lyricist),
+            arranger: non_empty_meta(arranger),
+            copyright: non_empty_meta(copyright),
+            page_number: non_empty_meta(page_number),
+        }
+    }
+}
+
+fn write_musicxml_doc_metadata(out: &mut String, meta: &DocMeta<'_>) {
+    out.push_str("  <work><work-title>");
+    write_escaped_xml(out, meta.title);
+    out.push_str("</work-title></work>\n");
+    let has_explicit_title = !meta.title.trim().is_empty() && meta.title != "Untitled";
+    if has_explicit_title {
+        out.push_str("  <movement-title>");
+        write_escaped_xml(out, meta.title);
+        out.push_str("</movement-title>\n");
+    }
+    if meta.composer.is_some()
+        || meta.lyricist.is_some()
+        || meta.arranger.is_some()
+        || meta.copyright.is_some()
+    {
+        out.push_str("  <identification>\n");
+        if let Some(c) = meta.composer {
+            out.push_str("    <creator type=\"composer\">");
+            write_escaped_xml(out, c);
+            out.push_str("</creator>\n");
+        }
+        if let Some(l) = meta.lyricist {
+            out.push_str("    <creator type=\"lyricist\">");
+            write_escaped_xml(out, l);
+            out.push_str("</creator>\n");
+        }
+        if let Some(a) = meta.arranger {
+            out.push_str("    <creator type=\"arranger\">");
+            write_escaped_xml(out, a);
+            out.push_str("</creator>\n");
+        }
+        if let Some(r) = meta.copyright {
+            out.push_str("    <rights>");
+            write_escaped_xml(out, r);
+            out.push_str("</rights>\n");
+        }
+        out.push_str("  </identification>\n");
+    }
+    if has_explicit_title {
+        write_musicxml_credit(out, 1, "title", meta.title);
+    }
+    if let Some(sub) = meta.subtitle {
+        write_musicxml_credit(out, 1, "subtitle", sub);
+    }
+    if let Some(c) = meta.composer {
+        write_musicxml_credit(out, 1, "composer", c);
+    }
+    if let Some(l) = meta.lyricist {
+        write_musicxml_credit(out, 1, "lyricist", l);
+    }
+    if let Some(a) = meta.arranger {
+        write_musicxml_credit(out, 1, "arranger", a);
+    }
+    if let Some(r) = meta.copyright {
+        write_musicxml_credit(out, 1, "rights", r);
+    }
+    if let Some(pn) = meta.page_number {
+        write_musicxml_credit(out, 1, "page number", pn);
+    }
+}
+
+fn write_mscx_style_block(out: &mut String, copyright: Option<&str>, page_number: Option<&str>) {
+    if copyright.is_some() || page_number.is_some() {
+        out.push_str("    <Style>\n");
+        if copyright.is_some() {
+            out.push_str("      <showFooter>1</showFooter>\n");
+            out.push_str("      <oddFooterC>$C</oddFooterC>\n");
+            out.push_str("      <evenFooterC>$C</evenFooterC>\n");
+        }
+        if let Some(pn) = page_number {
+            out.push_str("      <showHeader>1</showHeader>\n");
+            if let Some(n) = pn.trim().parse::<u32>().ok().filter(|&n| n >= 1) {
+                let _ = writeln!(out, "      <pageNumberOffset>{}</pageNumberOffset>", n - 1);
+                out.push_str("      <oddHeaderR>$p</oddHeaderR>\n");
+                out.push_str("      <evenHeaderL>$p</evenHeaderL>\n");
+            } else {
+                out.push_str("      <oddHeaderR>");
+                write_escaped_xml(out, pn);
+                out.push_str("</oddHeaderR>\n");
+                out.push_str("      <evenHeaderL>");
+                write_escaped_xml(out, pn);
+                out.push_str("</evenHeaderL>\n");
+            }
+        }
+        out.push_str("      </Style>\n");
+    }
+}
+
+fn write_mscx_meta_tags(out: &mut String, meta: &DocMeta<'_>) {
+    write_mscx_meta_tag(out, "workTitle", meta.title);
+    if let Some(sub) = meta.subtitle {
+        write_mscx_meta_tag(out, "subtitle", sub);
+    }
+    if let Some(c) = meta.composer {
+        write_mscx_meta_tag(out, "composer", c);
+    }
+    if let Some(l) = meta.lyricist {
+        write_mscx_meta_tag(out, "lyricist", l);
+    }
+    if let Some(a) = meta.arranger {
+        write_mscx_meta_tag(out, "arranger", a);
+    }
+    if let Some(r) = meta.copyright {
+        write_mscx_meta_tag(out, "copyright", r);
+    }
+    if let Some(pn) = meta.page_number {
+        write_mscx_meta_tag(out, "pageNumber", pn);
+    }
+}
+
 /// Render a clean empty 0-measure MusicXML 3.1 `<score-partwise>` document
 /// (used when a page has 0 pitched notes and abstains, e.g. blank-staff or
 /// text-only negative controls).
 pub fn to_empty_musicxml(title: &str) -> String {
+    to_empty_musicxml_with_meta(title, &ScoreInput::default())
+}
+
+/// Render a clean empty 0-measure MusicXML 3.1 `<score-partwise>` document
+/// preserving all bibliographic metadata fields from `meta`.
+pub fn to_empty_musicxml_with_meta(title: &str, meta: &ScoreInput) -> String {
     let mut out = String::with_capacity(512);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<!DOCTYPE score-partwise PUBLIC \"-//Recordare//DTD MusicXML 3.1 Partwise//EN\" \"http://www.musicxml.org/dtds/partwise.dtd\">\n");
     out.push_str("<score-partwise version=\"3.1\">\n");
-    out.push_str("  <work><work-title>");
-    write_escaped_xml(&mut out, title);
-    out.push_str("</work-title></work>\n");
+    let doc_meta = DocMeta::from_fields(
+        title,
+        &meta.subtitle,
+        &meta.composer,
+        &meta.lyricist,
+        &meta.arranger,
+        &meta.copyright,
+        &meta.page_number,
+    );
+    write_musicxml_doc_metadata(&mut out, &doc_meta);
     out.push_str("  <part-list>\n");
     out.push_str("    <score-part id=\"P1\"><part-name>Part 1</part-name></score-part>\n");
     out.push_str("  </part-list>\n");
@@ -5087,15 +5246,29 @@ pub fn to_empty_musicxml(title: &str) -> String {
 /// Render a clean empty 0-measure MuseScore 4 `.mscx` document for abstained
 /// zero-note pages.
 pub fn to_empty_mscx(title: &str) -> String {
+    to_empty_mscx_with_meta(title, &ScoreInput::default())
+}
+
+/// Render a clean empty 0-measure MuseScore 4 `.mscx` document preserving all
+/// bibliographic metadata fields from `meta`.
+pub fn to_empty_mscx_with_meta(title: &str, meta: &ScoreInput) -> String {
     let mut out = String::with_capacity(512);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<museScore version=\"4.20\">\n");
     out.push_str("  <programVersion>4.2.0</programVersion>\n");
     out.push_str("  <Score>\n");
     let _ = writeln!(out, "    <Division>{SCORE_DIVISIONS}</Division>");
-    out.push_str("    <metaTag name=\"workTitle\">");
-    write_escaped_xml(&mut out, title);
-    out.push_str("</metaTag>\n");
+    let doc_meta = DocMeta::from_fields(
+        title,
+        &meta.subtitle,
+        &meta.composer,
+        &meta.lyricist,
+        &meta.arranger,
+        &meta.copyright,
+        &meta.page_number,
+    );
+    write_mscx_style_block(&mut out, doc_meta.copyright, doc_meta.page_number);
+    write_mscx_meta_tags(&mut out, &doc_meta);
     out.push_str("    <Part id=\"1\">\n");
     out.push_str("      <Staff>\n");
     out.push_str("        <StaffType group=\"pitched\">\n");
@@ -5283,64 +5456,16 @@ pub fn to_musicxml_version(
         "<!DOCTYPE score-partwise PUBLIC \"-//Recordare//DTD MusicXML {ver_str} Partwise//EN\" \"http://www.musicxml.org/dtds/partwise.dtd\">"
     );
     let _ = writeln!(out, "<score-partwise version=\"{ver_str}\">");
-    out.push_str("  <work><work-title>");
-    write_escaped_xml(&mut out, &score.title);
-    out.push_str("</work-title></work>\n");
-    let has_explicit_title = !score.title.trim().is_empty() && score.title != "Untitled";
-    if has_explicit_title {
-        out.push_str("  <movement-title>");
-        write_escaped_xml(&mut out, &score.title);
-        out.push_str("</movement-title>\n");
-    }
-    let composer = non_empty_meta(&score.composer);
-    let lyricist = non_empty_meta(&score.lyricist);
-    let arranger = non_empty_meta(&score.arranger);
-    let copyright = non_empty_meta(&score.copyright);
-    if composer.is_some() || lyricist.is_some() || arranger.is_some() || copyright.is_some() {
-        out.push_str("  <identification>\n");
-        if let Some(c) = composer {
-            out.push_str("    <creator type=\"composer\">");
-            write_escaped_xml(&mut out, c);
-            out.push_str("</creator>\n");
-        }
-        if let Some(l) = lyricist {
-            out.push_str("    <creator type=\"lyricist\">");
-            write_escaped_xml(&mut out, l);
-            out.push_str("</creator>\n");
-        }
-        if let Some(a) = arranger {
-            out.push_str("    <creator type=\"arranger\">");
-            write_escaped_xml(&mut out, a);
-            out.push_str("</creator>\n");
-        }
-        if let Some(r) = copyright {
-            out.push_str("    <rights>");
-            write_escaped_xml(&mut out, r);
-            out.push_str("</rights>\n");
-        }
-        out.push_str("  </identification>\n");
-    }
-    if has_explicit_title {
-        write_musicxml_credit(&mut out, 1, "title", &score.title);
-    }
-    if let Some(sub) = non_empty_meta(&score.subtitle) {
-        write_musicxml_credit(&mut out, 1, "subtitle", sub);
-    }
-    if let Some(c) = composer {
-        write_musicxml_credit(&mut out, 1, "composer", c);
-    }
-    if let Some(l) = lyricist {
-        write_musicxml_credit(&mut out, 1, "lyricist", l);
-    }
-    if let Some(a) = arranger {
-        write_musicxml_credit(&mut out, 1, "arranger", a);
-    }
-    if let Some(r) = copyright {
-        write_musicxml_credit(&mut out, 1, "rights", r);
-    }
-    if let Some(pn) = non_empty_meta(&score.page_number) {
-        write_musicxml_credit(&mut out, 1, "page number", pn);
-    }
+    let doc_meta = DocMeta::from_fields(
+        &score.title,
+        &score.subtitle,
+        &score.composer,
+        &score.lyricist,
+        &score.arranger,
+        &score.copyright,
+        &score.page_number,
+    );
+    write_musicxml_doc_metadata(&mut out, &doc_meta);
 
     let part_groups = group_musicxml_parts(&score.parts);
 
@@ -5676,6 +5801,7 @@ pub fn to_musicxml_version(
                 }
                 let m0 = windows.get(m).map(|&(a, _)| a).unwrap_or(0);
                 let measure_start_clef = active_clef_sign;
+                let measure_start_key = active_key;
                 if voices.is_empty() {
                     let is_perc_staff_lines =
                         part.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
@@ -5692,6 +5818,10 @@ pub fn to_musicxml_version(
                             {
                                 active_clef_sign = sign;
                             }
+                        } else if te.kind == "key" {
+                            if let Ok(k) = te.value.parse::<i32>() {
+                                active_key = k;
+                            }
                         }
                     }
                 } else {
@@ -5700,6 +5830,7 @@ pub fn to_musicxml_version(
                             let _ =
                                 writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
                             let mut tremolo_2n_open = false;
+                            let mut voice_acc = MeasureAccState::new(measure_start_key);
                             let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
                             for (si, s) in segs.iter().enumerate() {
                                 if s.forward {
@@ -5716,7 +5847,7 @@ pub fn to_musicxml_version(
                                         &mut tremolo_2n_open,
                                         tuplet_edges[si],
                                         is_percussion_clef(measure_start_clef),
-                                        &mut acc_state,
+                                        &mut voice_acc,
                                     );
                                 }
                             }
@@ -5733,6 +5864,7 @@ pub fn to_musicxml_version(
                                 &mut active_clef_sign,
                                 &mut acc_state,
                             );
+                            active_key = acc_state.key_fifths;
                         }
                     }
                 }
@@ -6066,8 +6198,14 @@ pub fn to_musicxml_version(
                         write_navigation_xml(&mut out, nav);
                     }
                 }
-                let barline_left = s_attrs.and_then(|a| a.barline_left.as_deref());
-                let volta = s_attrs.and_then(|a| a.volta.as_deref());
+                let barline_left = p1_attrs
+                    .and_then(|a| a.barline_left.as_deref())
+                    .or_else(|| p2_attrs.and_then(|a| a.barline_left.as_deref()))
+                    .or_else(|| s_attrs.and_then(|a| a.barline_left.as_deref()));
+                let volta = p1_attrs
+                    .and_then(|a| a.volta.as_deref())
+                    .or_else(|| p2_attrs.and_then(|a| a.volta.as_deref()))
+                    .or_else(|| s_attrs.and_then(|a| a.volta.as_deref()));
                 if let Some(v) = volta {
                     open_volta = Some(v.to_string());
                 }
@@ -6108,6 +6246,7 @@ pub fn to_musicxml_version(
                 }
                 let voices1 = layout_hi.get(m).map(Vec::as_slice).unwrap_or(&[]);
                 let measure_start_clef_hi = active_clef_hi;
+                let measure_start_key_hi = active_key_hi;
                 if voices1.is_empty() {
                     let is_perc_hi_lines =
                         part_hi.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
@@ -6124,6 +6263,10 @@ pub fn to_musicxml_version(
                             {
                                 active_clef_hi = sign;
                             }
+                        } else if te.kind == "key" {
+                            if let Ok(k) = te.value.parse::<i32>() {
+                                active_key_hi = k;
+                            }
                         }
                     }
                 } else {
@@ -6132,6 +6275,7 @@ pub fn to_musicxml_version(
                             let _ =
                                 writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
                             let mut tremolo_2n_open = false;
+                            let mut voice_acc = MeasureAccState::new(measure_start_key_hi);
                             let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
                             for (si, s) in segs.iter().enumerate() {
                                 if s.forward {
@@ -6148,7 +6292,7 @@ pub fn to_musicxml_version(
                                         &mut tremolo_2n_open,
                                         tuplet_edges[si],
                                         is_percussion_clef(measure_start_clef_hi),
-                                        &mut acc_state_hi,
+                                        &mut voice_acc,
                                     );
                                 }
                             }
@@ -6165,6 +6309,7 @@ pub fn to_musicxml_version(
                                 &mut active_clef_hi,
                                 &mut acc_state_hi,
                             );
+                            active_key_hi = acc_state_hi.key_fifths;
                         }
                     }
                 }
@@ -6193,6 +6338,7 @@ pub fn to_musicxml_version(
                     }
                 }
                 let measure_start_clef_lo = active_clef_lo;
+                let measure_start_key_lo = active_key_lo;
                 if voices2.is_empty() {
                     let is_perc_lo_lines =
                         part_lo.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
@@ -6209,6 +6355,10 @@ pub fn to_musicxml_version(
                             {
                                 active_clef_lo = sign;
                             }
+                        } else if te.kind == "key" {
+                            if let Ok(k) = te.value.parse::<i32>() {
+                                active_key_lo = k;
+                            }
                         }
                     }
                 } else {
@@ -6217,6 +6367,7 @@ pub fn to_musicxml_version(
                             let _ =
                                 writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
                             let mut tremolo_2n_open = false;
+                            let mut voice_acc = MeasureAccState::new(measure_start_key_lo);
                             let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
                             for (si, s) in segs.iter().enumerate() {
                                 if s.forward {
@@ -6233,7 +6384,7 @@ pub fn to_musicxml_version(
                                         &mut tremolo_2n_open,
                                         tuplet_edges[si],
                                         is_percussion_clef(measure_start_clef_lo),
-                                        &mut acc_state_lo,
+                                        &mut voice_acc,
                                     );
                                 }
                             }
@@ -6250,14 +6401,22 @@ pub fn to_musicxml_version(
                                 &mut active_clef_lo,
                                 &mut acc_state_lo,
                             );
+                            active_key_lo = acc_state_lo.key_fifths;
                         }
                     }
                 }
-                let barline_right = s_attrs.and_then(|a| a.barline_right.as_deref());
+                let barline_right = p1_attrs
+                    .and_then(|a| a.barline_right.as_deref())
+                    .or_else(|| p2_attrs.and_then(|a| a.barline_right.as_deref()))
+                    .or_else(|| s_attrs.and_then(|a| a.barline_right.as_deref()));
                 let next_has_volta = if m + 1 < n_measures {
                     let nm1 = (m + 2) as u32;
-                    measure_attr(score, nm1)
+                    part_measure_attr(part_hi, nm1)
                         .and_then(|a| a.volta.as_deref())
+                        .or_else(|| {
+                            part_measure_attr(part_lo, nm1).and_then(|a| a.volta.as_deref())
+                        })
+                        .or_else(|| measure_attr(score, nm1).and_then(|a| a.volta.as_deref()))
                         .is_some()
                 } else {
                     false
@@ -6367,13 +6526,15 @@ pub fn to_musicxml_version(
                     }
                 }
                 if m == 0 {
+                    let key = group_parts
+                        .iter()
+                        .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.key_fifths))
+                        .or_else(|| group_parts.iter().find_map(|sp| sp.key_fifths))
+                        .or_else(|| s_attrs.and_then(|a| a.key_fifths))
+                        .unwrap_or(active_keys[0]);
                     out.push_str("      <attributes>\n");
                     let _ = writeln!(out, "        <divisions>{}</divisions>", score.divisions);
-                    let _ = writeln!(
-                        out,
-                        "        <key><fifths>{}</fifths></key>",
-                        active_keys[0]
-                    );
+                    let _ = writeln!(out, "        <key><fifths>{key}</fifths></key>");
                     let (beats, beat_type) = group_parts
                         .iter()
                         .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.time))
@@ -6612,6 +6773,7 @@ pub fn to_musicxml_version(
                             }
                         }
                     }
+                    let measure_start_key_si = active_keys[si];
                     if voices.is_empty() {
                         let is_perc_si_lines =
                             sp.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
@@ -6628,6 +6790,10 @@ pub fn to_musicxml_version(
                                 {
                                     active_clefs[si] = sign;
                                 }
+                            } else if te.kind == "key" {
+                                if let Ok(k) = te.value.parse::<i32>() {
+                                    active_keys[si] = k;
+                                }
                             }
                         }
                         continue;
@@ -6639,6 +6805,7 @@ pub fn to_musicxml_version(
                             let _ =
                                 writeln!(out, "      <backup><duration>{mlen}</duration></backup>");
                             let mut tremolo_2n_open = false;
+                            let mut voice_acc = MeasureAccState::new(measure_start_key_si);
                             let tuplet_edges = compute_tuplet_edges(segs, score.divisions);
                             for (s_i, s) in segs.iter().enumerate() {
                                 if s.forward {
@@ -6660,7 +6827,7 @@ pub fn to_musicxml_version(
                                         &mut tremolo_2n_open,
                                         tuplet_edges[s_i],
                                         is_percussion_clef(measure_start_clef_si),
-                                        &mut acc_states[si],
+                                        &mut voice_acc,
                                     );
                                 }
                             }
@@ -6677,6 +6844,7 @@ pub fn to_musicxml_version(
                                 &mut active_clefs[si],
                                 &mut acc_states[si],
                             );
+                            active_keys[si] = acc_states[si].key_fifths;
                         }
                     }
                 }
@@ -7056,6 +7224,7 @@ fn plan_mscx_tuplets(
             continue;
         }
         let mut acc_frac = MscxFrac::ZERO;
+        let mut min_note_frac: Option<MscxFrac> = None;
         let mut count = 0usize;
         let mut matched: Option<(usize, &'static str, MscxFrac)> = None;
         for (j, next_item) in items.iter().enumerate().skip(ii) {
@@ -7071,17 +7240,23 @@ fn plan_mscx_tuplets(
             }
             let (_, _, wf) = mscx_clamp_dots_grid(nn_name, nn_dots);
             acc_frac = acc_frac.add(wf);
+            min_note_frac = Some(match min_note_frac {
+                Some(m) if wf >= m => m,
+                _ => wf,
+            });
             count += 1;
             let cand_unit = acc_frac.div_u32(actual);
             if let Some(base_name) = mscx_undotted_base_from_frac(cand_unit) {
                 let actual_frac = cand_unit.mul_u32(normal);
                 if actual_frac.is_dyadic_le_128() && actual_frac.is_positive() {
-                    if count >= 2 {
+                    let is_subdivision_only =
+                        count < actual as usize && min_note_frac.is_some_and(|m| cand_unit < m);
+                    if count >= 2 && !is_subdivision_only {
                         matched = Some((j, base_name, actual_frac));
                         break;
-                    } else if count == 1 {
-                        // Keep scanning in case a multi-note group follows,
-                        // but record the valid 1-item exact span as fallback.
+                    } else {
+                        // Keep scanning in case a full multi-note tuplet follows
+                        // (e.g. 4:3, 6:4, 8:6), while retaining this valid span as fallback.
                         matched = Some((j, base_name, actual_frac));
                     }
                 }
@@ -7997,55 +8172,21 @@ fn to_mscx_inner(
     out.push_str("  <programVersion>4.2.0</programVersion>\n");
     out.push_str("  <Score>\n");
     let _ = writeln!(out, "    <Division>{}</Division>", score.divisions);
-    let copyright = non_empty_meta(&score.copyright);
-    let page_number = non_empty_meta(&score.page_number);
-    if copyright.is_some() || page_number.is_some() {
-        out.push_str("    <Style>\n");
-        if copyright.is_some() {
-            out.push_str("      <showFooter>1</showFooter>\n");
-            out.push_str("      <oddFooterC>$C</oddFooterC>\n");
-            out.push_str("      <evenFooterC>$C</evenFooterC>\n");
-        }
-        if let Some(pn) = page_number {
-            out.push_str("      <showHeader>1</showHeader>\n");
-            if let Some(n) = pn.trim().parse::<u32>().ok().filter(|&n| n >= 1) {
-                let _ = writeln!(out, "      <pageNumberOffset>{}</pageNumberOffset>", n - 1);
-                out.push_str("      <oddHeaderR>$p</oddHeaderR>\n");
-                out.push_str("      <evenHeaderL>$p</evenHeaderL>\n");
-            } else {
-                out.push_str("      <oddHeaderR>");
-                write_escaped_xml(&mut out, pn);
-                out.push_str("</oddHeaderR>\n");
-                out.push_str("      <evenHeaderL>");
-                write_escaped_xml(&mut out, pn);
-                out.push_str("</evenHeaderL>\n");
-            }
-        }
-        out.push_str("      </Style>\n");
-    }
+    let doc_meta = DocMeta::from_fields(
+        &score.title,
+        &score.subtitle,
+        &score.composer,
+        &score.lyricist,
+        &score.arranger,
+        &score.copyright,
+        &score.page_number,
+    );
+    write_mscx_style_block(&mut out, doc_meta.copyright, doc_meta.page_number);
     out.push_str("    <showInvisible>1</showInvisible>\n");
     out.push_str("    <showUnprintable>1</showUnprintable>\n");
     out.push_str("    <showFrames>1</showFrames>\n");
     out.push_str("    <showMargins>0</showMargins>\n");
-    write_mscx_meta_tag(&mut out, "workTitle", &score.title);
-    if let Some(sub) = non_empty_meta(&score.subtitle) {
-        write_mscx_meta_tag(&mut out, "subtitle", sub);
-    }
-    if let Some(c) = non_empty_meta(&score.composer) {
-        write_mscx_meta_tag(&mut out, "composer", c);
-    }
-    if let Some(l) = non_empty_meta(&score.lyricist) {
-        write_mscx_meta_tag(&mut out, "lyricist", l);
-    }
-    if let Some(a) = non_empty_meta(&score.arranger) {
-        write_mscx_meta_tag(&mut out, "arranger", a);
-    }
-    if let Some(r) = copyright {
-        write_mscx_meta_tag(&mut out, "copyright", r);
-    }
-    if let Some(pn) = page_number {
-        write_mscx_meta_tag(&mut out, "pageNumber", pn);
-    }
+    write_mscx_meta_tags(&mut out, &doc_meta);
     let part_groups = group_musicxml_parts(&score.parts);
     let mut staff_group_start = vec![0usize; score.parts.len()];
     let mut staff_group_idx = vec![0usize; score.parts.len()];
@@ -10523,6 +10664,32 @@ fn find_open_tag(s: &str, tag: &str) -> Option<usize> {
     None
 }
 
+fn is_valid_xml_entity_or_char_ref(tail: &str) -> bool {
+    if tail.starts_with("&amp;")
+        || tail.starts_with("&lt;")
+        || tail.starts_with("&gt;")
+        || tail.starts_with("&quot;")
+        || tail.starts_with("&apos;")
+    {
+        return true;
+    }
+    let Some(rest) = tail.strip_prefix("&#") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    if let Some((&first, after_prefix)) = bytes.split_first() {
+        if first == b'x' || first == b'X' {
+            let n = after_prefix
+                .iter()
+                .take_while(|b| b.is_ascii_hexdigit())
+                .count();
+            return n > 0 && after_prefix.get(n) == Some(&b';');
+        }
+    }
+    let n = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    n > 0 && bytes.get(n) == Some(&b';')
+}
+
 /// Validate a MusicXML document (ours or foreign):
 /// declaration, `score-partwise version="3.1"` or `"4.0"`, per-measure
 /// duration sums honouring `<backup>`/`<forward>`, positive durations, pitched
@@ -10555,22 +10722,13 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
             }
         }
     }
-    // Crude unescaped-& scan: every '&' must start a known entity.
+    // Unescaped-& scan: every '&' must start a predefined XML entity or numeric character reference.
     let bytes = xml.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&' {
-            let tail_end = floor_char_boundary(xml, i + 8);
-            let tail = &xml[i..tail_end];
-            if !(tail.starts_with("&amp;")
-                || tail.starts_with("&lt;")
-                || tail.starts_with("&gt;")
-                || tail.starts_with("&quot;")
-                || tail.starts_with("&apos;"))
-            {
-                out.push(error("xml-escape", format!("unescaped '&' at byte {i}")));
-                break;
-            }
+        if bytes[i] == b'&' && !is_valid_xml_entity_or_char_ref(&xml[i..]) {
+            out.push(error("xml-escape", format!("unescaped '&' at byte {i}")));
+            break;
         }
         i += 1;
     }
@@ -14317,6 +14475,345 @@ mod tests {
         assert!(
             check_mscx_structure(&bad_neg).is_err(),
             "negative g must fail"
+        );
+    }
+
+    #[test]
+    fn validate_musicxml_accepts_numeric_char_refs_and_rejects_malformed_entities() {
+        let mk_xml = |title: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<score-partwise version=\"3.1\">\n\
+  <work><work-title>{title}</work-title></work>\n\
+  <part-list><score-part id=\"P1\"><part-name>P1</part-name></score-part></part-list>\n\
+  <part id=\"P1\"><measure number=\"1\">\n\
+    <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>\n\
+    <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration></note>\n\
+  </measure></part>\n\
+</score-partwise>"
+            )
+        };
+        for ok_title in ["A &#65; B", "Clef &#119070;", "Hex &#x1D11E; &#X0aF9;"] {
+            let issues = validate_musicxml(&mk_xml(ok_title));
+            assert!(
+                !has_errors(&issues),
+                "numeric char ref {ok_title:?} rejected: {issues:?}"
+            );
+        }
+        for bad_title in ["&#;", "&#x;", "&#12a;", "&#12", "&bogus;"] {
+            let issues = validate_musicxml(&mk_xml(bad_title));
+            assert!(
+                issues.iter().any(|i| i.code == "xml-escape"),
+                "malformed entity {bad_title:?} was not rejected: {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn to_empty_with_meta_preserves_all_score_metadata() {
+        let meta = ScoreInput {
+            title: Some("Empty Title".to_string()),
+            subtitle: Some("Sub".to_string()),
+            composer: Some("Comp".to_string()),
+            lyricist: Some("Lyr".to_string()),
+            arranger: Some("Arr".to_string()),
+            copyright: Some("© 2026".to_string()),
+            page_number: Some("7".to_string()),
+            ..Default::default()
+        };
+        let xml = to_empty_musicxml_with_meta("Empty Title", &meta);
+        let issues = validate_musicxml(&xml);
+        let xml_errors: Vec<&str> = issues
+            .iter()
+            .filter(|i| i.severity == "error")
+            .map(|i| i.code.as_str())
+            .collect();
+        assert_eq!(xml_errors, vec!["xml-nomeasures"]);
+        for needle in [
+            "<work-title>Empty Title</work-title>",
+            "<movement-title>Empty Title</movement-title>",
+            "<creator type=\"composer\">Comp</creator>",
+            "<creator type=\"lyricist\">Lyr</creator>",
+            "<creator type=\"arranger\">Arr</creator>",
+            "<rights>© 2026</rights>",
+            "<credit-type>subtitle</credit-type>",
+            "<credit-type>page number</credit-type>",
+        ] {
+            assert!(xml.contains(needle), "missing {needle} in:\n{xml}");
+        }
+
+        let mscx = to_empty_mscx_with_meta("Empty Title", &meta);
+        for needle in [
+            "<metaTag name=\"workTitle\">Empty Title</metaTag>",
+            "<metaTag name=\"subtitle\">Sub</metaTag>",
+            "<metaTag name=\"composer\">Comp</metaTag>",
+            "<metaTag name=\"lyricist\">Lyr</metaTag>",
+            "<metaTag name=\"arranger\">Arr</metaTag>",
+            "<metaTag name=\"copyright\">© 2026</metaTag>",
+            "<metaTag name=\"pageNumber\">7</metaTag>",
+            "<pageNumberOffset>6</pageNumberOffset>",
+            "<showFooter>1</showFooter>",
+        ] {
+            assert!(mscx.contains(needle), "missing {needle} in:\n{mscx}");
+        }
+    }
+
+    #[test]
+    fn wave2_plan_mscx_tuplets_4_3_6_4_8_6_does_not_break_early() {
+        // 4:3 quadruplet of four 8th notes (written 1/8 each -> base=eighth, normal=3 -> 3/8)
+        let mk_tuplet_score = |actual: u32, normal: u32, count: usize, dur: f64| -> String {
+            let mut notes = Vec::new();
+            let scaled = dur * (normal as f64) / (actual as f64);
+            for i in 0..count {
+                notes.push(NoteInput {
+                    pitch: Some("C4".to_string()),
+                    onset: i as f64 * scaled,
+                    dur: scaled,
+                    voice: 1,
+                    tuplet: Some((actual, normal)),
+                    ..Default::default()
+                });
+            }
+            let si = ScoreInput {
+                divisions: 480,
+                time: Some(TimeSig {
+                    beats: 3,
+                    beat_type: 4,
+                }),
+                parts: vec![PartInput {
+                    name: "P".to_string(),
+                    notes,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let (sc, mut losses) = parse_score(&si).expect("parse tuplet score");
+            to_mscx(&sc, &mut losses)
+        };
+
+        // 4:3 of four 8th notes: single <Tuplet> with actualNotes=4, normalNotes=3, baseNote=eighth
+        let mscx_4_3 = mk_tuplet_score(4, 3, 4, 0.5);
+        assert_eq!(
+            mscx_4_3.matches("<Tuplet>").count(),
+            1,
+            "4:3 must not split into two 2-note tuplets:\n{mscx_4_3}"
+        );
+        assert!(mscx_4_3.contains("<actualNotes>4</actualNotes>"));
+        assert!(mscx_4_3.contains("<normalNotes>3</normalNotes>"));
+        assert!(mscx_4_3.contains("<baseNote>eighth</baseNote>"));
+
+        // 6:4 of six 8th notes: single <Tuplet> with baseNote=eighth
+        let mscx_6_4 = mk_tuplet_score(6, 4, 6, 0.5);
+        assert_eq!(
+            mscx_6_4.matches("<Tuplet>").count(),
+            1,
+            "6:4 must not split:\n{mscx_6_4}"
+        );
+        assert!(mscx_6_4.contains("<baseNote>eighth</baseNote>"));
+
+        // 8:6 of eight 16th notes: single <Tuplet> with baseNote=16th
+        let mscx_8_6 = mk_tuplet_score(8, 6, 8, 0.25);
+        assert_eq!(
+            mscx_8_6.matches("<Tuplet>").count(),
+            1,
+            "8:6 must not split:\n{mscx_8_6}"
+        );
+        assert!(mscx_8_6.contains("<baseNote>16th</baseNote>"));
+    }
+
+    #[test]
+    fn wave2_musicxml_midbar_key_propagation_voice_acc_isolation_and_part_attrs() {
+        // 1. Mid-bar key change propagates to subsequent measure AND voice 2 starts from measure-start key / isolated acc state
+        let si_voice_key = ScoreInput {
+            divisions: 4,
+            key_fifths: 0,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Lead".to_string(),
+                notes: vec![
+                    // Measure 1, voice 1: F#4 at beat 0 (before key change), then mid-bar key=+1 at beat 2, then F#4 at beat 2
+                    NoteInput {
+                        pitch: Some("F#4".to_string()),
+                        onset: 0.0,
+                        dur: 2.0,
+                        voice: 1,
+                        ..Default::default()
+                    },
+                    NoteInput {
+                        pitch: Some("F#4".to_string()),
+                        onset: 2.0,
+                        dur: 2.0,
+                        voice: 1,
+                        ..Default::default()
+                    },
+                    // Measure 1, voice 2: F#4 at beat 0 must still emit <accidental>sharp</accidental> because at beat 0 key is 0 sharps!
+                    NoteInput {
+                        pitch: Some("F#4".to_string()),
+                        onset: 0.0,
+                        dur: 4.0,
+                        voice: 2,
+                        ..Default::default()
+                    },
+                    // Measure 2, voice 1: F#4 must NOT emit <accidental> because key=+1 carried over from bar 1!
+                    NoteInput {
+                        pitch: Some("F#4".to_string()),
+                        onset: 4.0,
+                        dur: 4.0,
+                        voice: 1,
+                        ..Default::default()
+                    },
+                ],
+                measure_attrs: vec![MeasureAttr {
+                    measure: 1,
+                    timed_events: vec![TimedEvent {
+                        onset_beats: 2.0,
+                        kind: "key".to_string(),
+                        value: "1".to_string(),
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc1, mut l1) = parse_score(&si_voice_key).expect("parse voice/key score");
+        let xml1 = to_musicxml(&sc1, &mut l1);
+        let m1_slice = xml1.split("<measure number=\"2\">").next().unwrap();
+        assert_eq!(
+            m1_slice.matches("<accidental>sharp</accidental>").count(),
+            2,
+            "voice 1 beat 0 and voice 2 beat 0 must both emit sharp before mid-bar key=+1:\n{m1_slice}"
+        );
+        let m2_slice = xml1.split("<measure number=\"2\">").nth(1).unwrap();
+        assert!(
+            !m2_slice.contains("<accidental>"),
+            "measure 2 must inherit key=+1 from measure 1 mid-bar key change:\n{m2_slice}"
+        );
+
+        // 2. len == 2 resolves barline_left/barline_right/volta/next_has_volta from p1_attrs/p2_attrs
+        let si_len2 = ScoreInput {
+            divisions: 4,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![
+                PartInput {
+                    name: "Piano".to_string(),
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        group_symbol: Some("brace".to_string()),
+                        ..Default::default()
+                    })),
+                    notes: vec![
+                        NoteInput {
+                            pitch: Some("C5".to_string()),
+                            onset: 0.0,
+                            dur: 4.0,
+                            voice: 1,
+                            ..Default::default()
+                        },
+                        NoteInput {
+                            pitch: Some("D5".to_string()),
+                            onset: 4.0,
+                            dur: 4.0,
+                            voice: 1,
+                            ..Default::default()
+                        },
+                    ],
+                    measure_attrs: vec![
+                        MeasureAttr {
+                            measure: 1,
+                            barline_left: Some("repeat-left".to_string()),
+                            volta: Some("1".to_string()),
+                            barline_right: Some("repeat-right".to_string()),
+                            ..Default::default()
+                        },
+                        MeasureAttr {
+                            measure: 2,
+                            volta: Some("2".to_string()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Piano".to_string(),
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    notes: vec![
+                        NoteInput {
+                            pitch: Some("C3".to_string()),
+                            onset: 0.0,
+                            dur: 4.0,
+                            voice: 1,
+                            ..Default::default()
+                        },
+                        NoteInput {
+                            pitch: Some("G2".to_string()),
+                            onset: 4.0,
+                            dur: 4.0,
+                            voice: 1,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (sc2, mut l2) = parse_score(&si_len2).expect("parse len==2 score");
+        let xml2 = to_musicxml(&sc2, &mut l2);
+        assert!(xml2.contains("<repeat direction=\"forward\"/>"));
+        assert!(xml2.contains("<ending number=\"1\" type=\"start\"/>"));
+        assert!(xml2.contains("<ending number=\"1\" type=\"stop\"/>"));
+        assert!(xml2.contains("<ending number=\"2\" type=\"start\"/>"));
+
+        // 3. len >= 3 m == 0 reads key_fifths from measure_attrs before emitting <key>
+        let mk_group_part = |pitch: &str, m1_key: Option<i32>| PartInput {
+            name: "Organ".to_string(),
+            full: Some(Box::new(FullPartExt {
+                part_index: Some(0),
+                group_symbol: Some("brace".to_string()),
+                ..Default::default()
+            })),
+            notes: vec![NoteInput {
+                pitch: Some(pitch.to_string()),
+                onset: 0.0,
+                dur: 4.0,
+                voice: 1,
+                ..Default::default()
+            }],
+            measure_attrs: m1_key
+                .map(|k| {
+                    vec![MeasureAttr {
+                        measure: 1,
+                        key_fifths: Some(k),
+                        ..Default::default()
+                    }]
+                })
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        let si_len3 = ScoreInput {
+            divisions: 4,
+            parts: vec![
+                mk_group_part("C5", Some(-3)),
+                mk_group_part("C4", None),
+                mk_group_part("C3", None),
+            ],
+            ..Default::default()
+        };
+        let (sc3, mut l3) = parse_score(&si_len3).expect("parse len==3 score");
+        let xml3 = to_musicxml(&sc3, &mut l3);
+        assert!(
+            xml3.contains("<key><fifths>-3</fifths></key>"),
+            "len >= 3 m==0 must read m1 key_fifths:\n{xml3}"
         );
     }
 }

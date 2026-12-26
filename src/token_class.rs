@@ -218,7 +218,7 @@ pub fn is_clef_token(tok: &str) -> bool {
     if parts.next().is_some() {
         return false;
     }
-    if sign.len() != 1 || !sign.is_ascii() {
+    if sign != "TAB" && (sign.len() != 1 || !sign.is_ascii()) {
         return false;
     }
     if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
@@ -503,6 +503,7 @@ pub fn is_v4_header_mod(tok: &str) -> bool {
             | "time-open"
             | "time-single"
             | "time-denom-note"
+            | "time-denom-dotted-note"
             | "time-rel-paren"
             | "time-rel-bracket"
             | "time-rel-equals"
@@ -901,6 +902,7 @@ pub fn is_mod_token(tok: &str) -> bool {
             | "acc-edit"
             | "stem-none"
             | "stem-sprech"
+            | "stem-double"
             | "beam-break-1"
             | "beam-break-2"
             | "beam-feather-accel"
@@ -1182,7 +1184,7 @@ pub fn classify_bekern_token(tok: &str) -> u32 {
     if tok == "rest" || tok == "rest-hidden" {
         return CLS_REST;
     }
-    if tok == "bar-rest" {
+    if tok == "bar-rest" || tok == "bar-rest-hidden" {
         return CLS_BAR_REST;
     }
     if is_step_token(tok) {
@@ -1452,6 +1454,11 @@ mod tests {
         assert_eq!(classify_bekern_token("256th"), CLS_DUR);
         assert_eq!(classify_bekern_token("rest-hidden"), CLS_REST);
         assert_eq!(classify_bekern_token("bar-rest"), CLS_BAR_REST);
+        assert_eq!(classify_bekern_token("bar-rest-hidden"), CLS_BAR_REST);
+        assert_eq!(classify_bekern_token("stem-double"), CLS_MOD);
+        assert_eq!(classify_bekern_token("time-denom-dotted-note"), CLS_HEADER);
+        assert!(is_mod_token("stem-double"));
+        assert!(is_v4_header_mod("time-denom-dotted-note"));
         assert_eq!(classify_bekern_token("C"), CLS_STEP);
         assert_eq!(classify_bekern_token("-1"), CLS_OCT);
         assert_eq!(classify_bekern_token("4"), CLS_OCT | CLS_DIGIT);
@@ -1467,5 +1474,17 @@ mod tests {
         assert!(is_v5_tempo_token("<tempo-open>"));
         assert!(is_v5_tempo_token("tempo-allegro"));
         assert!(!is_v5_tempo_token("tempo-span-open"));
+    }
+
+    #[test]
+    fn is_clef_token_accepts_tab_sign() {
+        assert!(is_clef_token("clef-TAB-2"));
+        assert!(is_clef_token("clef-TAB-4"));
+        assert!(is_clef_token("clef-TAB-5"));
+        assert!(is_clef_token("clef-TAB-6"));
+        assert!(is_clef_token("clef-G-2"));
+        assert!(is_clef_token("clef-F-4-8vb"));
+        assert!(!is_clef_token("clef-FOO-2"));
+        assert!(!is_clef_token("clef-TAB"));
     }
 }

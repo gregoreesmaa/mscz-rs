@@ -1364,24 +1364,35 @@ pub fn plan_page_geometry(req: &PageGeometryRequest) -> PageGeometryPlan {
     };
     let mult = req.patch_mult.max(1);
 
-    let boxes_y: Vec<(f64, f64)> = if let Some(ref sb) = req.staff_boxes_y {
-        sb.clone()
+    let h_f = req.img_h as f64;
+    let mut boxes_y: Vec<(f64, f64)> = if let Some(ref sb) = req.staff_boxes_y {
+        sb.iter()
+            .copied()
+            .filter(|&(a, b)| {
+                if !a.is_finite() || !b.is_finite() {
+                    return false;
+                }
+                let cy = 0.5 * (a + b);
+                cy >= 0.0 && cy < h_f
+            })
+            .collect()
     } else if let Some(ref sc) = req.staff_centers_y {
         sc.iter()
-            .filter(|&&y| y.is_finite())
-            .map(|&y| (y - 2.0 * sp, y + 2.0 * sp))
+            .copied()
+            .filter(|&y| y.is_finite() && y >= 0.0 && y < h_f)
+            .map(|y| (y - 2.0 * sp, y + 2.0 * sp))
             .collect()
     } else {
         Vec::new()
     };
+    boxes_y.sort_by(|&(a0, b0), &(a1, b1)| (0.5 * (a0 + b0)).total_cmp(&(0.5 * (a1 + b1))));
     let mut centers_y: Vec<f64> = if let Some(ref sc) = req.staff_centers_y {
-        sc.iter().copied().filter(|y| y.is_finite()).collect()
-    } else {
-        boxes_y
-            .iter()
-            .filter(|&&(a, b)| a.is_finite() && b.is_finite())
-            .map(|&(a, b)| 0.5 * (a + b))
+        sc.iter()
+            .copied()
+            .filter(|&y| y.is_finite() && y >= 0.0 && y < h_f)
             .collect()
+    } else {
+        boxes_y.iter().map(|&(a, b)| 0.5 * (a + b)).collect()
     };
     centers_y.sort_by(|a, b| a.total_cmp(b));
 
@@ -2006,5 +2017,60 @@ mod tests {
 
         // Invalid JSON returns Err
         assert!(plan_page_geometry_json("{bad json").is_err());
+    }
+
+    #[test]
+    fn plan_page_geometry_sorts_unsorted_staff_boxes_y_before_mode_a_slicing() {
+        // 24 staves supplied in reversed (bottom-to-top) order -> must still slice top-to-bottom.
+        let mut boxes: Vec<(f64, f64)> = (0..24)
+            .map(|i| {
+                let c = 180.0 + i as f64 * 130.0;
+                (c - 28.0, c + 28.0)
+            })
+            .collect();
+        boxes.reverse();
+        let req = PageGeometryRequest {
+            img_w: 2480,
+            img_h: 3508,
+            sp_px: 14.0,
+            staff_boxes_y: Some(boxes),
+            ..Default::default()
+        };
+        let plan = plan_page_geometry(&req);
+        assert!(plan.needs_gear2);
+        assert_eq!(plan.systems.len(), 1);
+        assert_eq!(plan.systems[0].mode, BandMode::ModeA);
+        assert!(plan.bands.len() >= 3);
+        for w in plan.bands.windows(2) {
+            assert!(
+                w[0].y0 <= w[1].y0 && w[0].y1 <= w[1].y1,
+                "Mode-A bands out of order: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn plan_page_geometry_filters_out_of_bounds_boxes_and_centers_consistently() {
+        let mut boxes: Vec<(f64, f64)> = vec![(-40.0, -10.0)];
+        for i in 0..24 {
+            let c = 180.0 + i as f64 * 130.0;
+            boxes.push((c - 28.0, c + 28.0));
+        }
+        boxes.push((3520.0, 3560.0));
+        let req = PageGeometryRequest {
+            img_w: 2480,
+            img_h: 3508,
+            sp_px: 14.0,
+            staff_boxes_y: Some(boxes),
+            ..Default::default()
+        };
+        let plan = plan_page_geometry(&req);
+        assert_eq!(plan.systems.len(), 1);
+        assert_eq!(plan.systems[0].staff_start, 0);
+        assert_eq!(plan.systems[0].staff_end, 24);
+        assert!(plan.bands.iter().all(|b| b.y0 < b.y1 && b.y1 <= 3508));
+        assert!(plan.bands.iter().all(|b| b.staff_end <= 24));
     }
 }

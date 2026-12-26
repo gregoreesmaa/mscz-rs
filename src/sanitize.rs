@@ -2650,6 +2650,17 @@ pub fn apply_cross_page_header_carryover(page_bekern: &str, prev_tail_state: &[&
                     }
                     continue;
                 }
+                if t == "<transpose>" {
+                    block_lead.push(t.to_string());
+                    pos += 1;
+                    let mut n_args = 0usize;
+                    while n_args < 3 && pos < toks.len() && is_transpose_arg(toks[pos]) {
+                        block_lead.push(toks[pos].to_string());
+                        pos += 1;
+                        n_args += 1;
+                    }
+                    continue;
+                }
                 if is_header_struct(t)
                     || is_staff_lines_token(t)
                     || t.starts_with("tuning-")
@@ -4056,6 +4067,31 @@ mod tests {
         assert_eq!(
             stripped,
             vec!["<sys_lyr>", "v=1", "@0", "lyr-single", "</text_span>"]
+        );
+    }
+
+    #[test]
+    fn apply_cross_page_header_carryover_consumes_transpose_args_in_block_lead() {
+        let prev_tail = [
+            "<schema:full>",
+            "<group>",
+            "brace",
+            "<part>",
+            "<staff-def>",
+            "lines-5",
+            "<transpose>",
+            "-2",
+            "-2",
+            "-1",
+            "clef-G-2",
+            "key-2",
+            "time-3-4",
+        ];
+        let next_page = "<schema:full> <sys> <group> brace <part> <staff-def> lines-5 <transpose> -2 -2 -1 quarter C 4 bar";
+        let out = apply_cross_page_header_carryover(next_page, &prev_tail);
+        assert_eq!(
+            out,
+            "<schema:full> <sys> <group> brace <part> <staff-def> lines-5 <transpose> -2 -2 -1 clef-G-2 key-2 time-3-4 quarter C 4 bar"
         );
     }
 }

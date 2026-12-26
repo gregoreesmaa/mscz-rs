@@ -1076,7 +1076,7 @@ pub fn canonicalize_harmony_to_v5(raw: &str, offset_beats: f64) -> Option<Parsed
     };
 
     let mid = mid_raw.trim();
-    let (mut qual, mut ext, mut rem, initial_mods) = parse_harm_prefix(mid)?;
+    let (mut qual, mut ext, rem, initial_mods) = parse_harm_prefix(mid)?;
 
     let mut mods = initial_mods;
     let mut s = rem;
@@ -1341,9 +1341,6 @@ pub fn canonicalize_harmony_to_v5(raw: &str, offset_beats: f64) -> Option<Parsed
     }
 
     mods.truncate(4);
-
-    // Keep unused `rem` warning clean.
-    let _ = &mut rem;
 
     Some(ParsedHarmV5 {
         offset_beats: off,

@@ -316,7 +316,8 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
     type PartMetaEntry = (String, Option<String>, Option<String>, Option<u8>);
     let mut part_meta: HashMap<String, PartMetaEntry> = HashMap::new();
     for sp in elements(xml, "score-part") {
-        if let Some(id) = attr_value(sp, "id") {
+        let open_end = sp.find('>').unwrap_or(sp.len());
+        if let Some(id) = attr_value(&sp[..open_end], "id") {
             let name = tag_text(sp, "part-name").unwrap_or_else(|| "Part".to_string());
             let short_name = tag_text(sp, "part-abbreviation").filter(|s| !s.is_empty());
             let instrument_sound = tag_text(sp, "instrument-sound").filter(|s| !s.is_empty());
@@ -402,7 +403,8 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
         std::collections::BTreeMap::new();
     let mut first_header = true;
     for part in elements(xml, "part") {
-        let id = attr_value(part, "id").unwrap_or_default();
+        let open_end = part.find('>').unwrap_or(part.len());
+        let id = attr_value(&part[..open_end], "id").unwrap_or_default();
         let (name, short_name, instrument_sound, midi_program) = part_meta
             .remove(&id)
             .unwrap_or_else(|| ("Part".to_string(), None, None, None));
@@ -1138,7 +1140,8 @@ fn parse_part_list_meta(xml: &str) -> Vec<PartListMetaRow> {
                 .map(|q| q + "</score-part>".len())
                 .unwrap_or(rest.len());
             let blk = &rest[..e];
-            let id = attr_value(blk, "id");
+            let open_end = blk.find('>').unwrap_or(blk.len());
+            let id = attr_value(&blk[..open_end], "id");
             let name = tag_text(blk, "part-name");
             out.push((id, name, pending_group.take(), false));
             rest = &rest[e..];
@@ -2699,6 +2702,9 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
             // empty content or rest-only events (zero vocab change!).
             if active_slash {
                 let n_beats = cur_time.map(|(b, _)| b.max(1) as usize).unwrap_or(4);
+                let beat_dur = cur_time
+                    .map(|(_, bt)| 4.0 / bt.max(1) as f64)
+                    .unwrap_or(1.0);
                 let meas_slice = &out[meas_start_len..];
                 let only_rests_or_empty =
                     meas_slice.is_empty() || meas_slice.iter().all(|e| e.pitch.is_none());
@@ -2780,12 +2786,15 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             f_ext.slash_use_stems = carry_slash_use_stems;
                         }
                         for (tag, txt, abs_beats) in &carry_text_spans {
-                            let target_b =
-                                abs_beats.floor().clamp(0.0, (n_beats - 1) as f64) as usize;
+                            let target_b = (abs_beats / beat_dur)
+                                .floor()
+                                .clamp(0.0, (n_beats - 1) as f64)
+                                as usize;
                             if target_b == beat_idx {
                                 let sp_i = f_ext.text_spans.len();
                                 f_ext.text_spans.push((tag.clone(), txt.clone()));
-                                let resid = round3((abs_beats - beat_idx as f64).max(0.0));
+                                let resid =
+                                    round3((abs_beats - beat_idx as f64 * beat_dur).max(0.0));
                                 if tag == "<harm>" && resid > 1e-3 {
                                     f_ext.harm_offsets.push((sp_i, resid));
                                 }
@@ -2793,9 +2802,9 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         }
                         out.push(BekernNote {
                             measure,
-                            onset: round3(beat_idx as f64),
+                            onset: round3(beat_idx as f64 * beat_dur),
                             pitch: Some(('B', 4, 0)),
-                            dur_beats: 1.0,
+                            dur_beats: beat_dur,
                             voice: 1,
                             staff: target_staff,
                             tie_start: false,
@@ -9592,5 +9601,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave2_slash_beat_dur_non_quarter_and_opening_tag_id_slice() {
+        // 1. <slash> in 6/8 and 3/2 emits beat_dur = 4.0 / beat_type so total duration matches measure
+        let xml_6_8 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Rhythm</part-name><midi-instrument id="P1-I1"><midi-program>1</midi-program></midi-instrument></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>2</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>6</beats><beat-type>8</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <measure-style><slash type="start"/></measure-style>
+      </attributes>
+      <note><rest measure="yes"/><duration>6</duration><voice>1</voice></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let evs_6_8 = super::bekern_events(xml_6_8).expect("bekern_events 6/8 slash");
+        assert_eq!(evs_6_8.len(), 6);
+        let sum_6_8: f64 = evs_6_8.iter().map(|n| n.dur_beats).sum();
+        assert!((sum_6_8 - 3.0).abs() < 1e-6, "6/8 slash sum = {sum_6_8}");
+        assert!((evs_6_8[5].onset - 2.5).abs() < 1e-6);
+
+        let doc_6_8 = super::parse_document(xml_6_8).expect("parse 6/8 slash");
+        assert_eq!(doc_6_8.parts[0].name, "Rhythm");
+
+        // 2. <part> without id attribute must not pick up inner element's id="..."
+        let xml_inner_id = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Lead</part-name></score-part></part-list>
+  <part>
+    <measure number="1" id="P1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let doc_inner = super::parse_document(xml_inner_id).expect("parse missing part id");
+        assert_eq!(doc_inner.parts[0].name, "Part");
     }
 }

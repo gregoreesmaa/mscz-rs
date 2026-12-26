@@ -710,7 +710,8 @@ fn is_perc_tab_delegate(tok: &str) -> bool {
 fn is_tab_clef(tok: &str) -> bool {
     matches!(
         tok,
-        "clef-TAB-5"
+        "clef-TAB-2"
+            | "clef-TAB-5"
             | "clef-TAB-4"
             | "clef-TAB-6"
             | "clef-T-2"
@@ -819,17 +820,9 @@ fn parse_hairpin_close(tok: &str) -> u8 {
     }
 }
 
+#[inline]
 fn is_transpose_arg(tok: &str) -> bool {
-    if let Some(rest) = tok.strip_prefix('+') {
-        if let Ok(v) = rest.parse::<i32>() {
-            return (1..=12).contains(&v);
-        }
-        return false;
-    }
-    if let Ok(v) = tok.parse::<i32>() {
-        return (-24..=24).contains(&v);
-    }
-    false
+    crate::token_class::is_transpose_arg(tok)
 }
 
 fn is_ext_music_passthrough(tok: &str) -> bool {
@@ -2663,10 +2656,11 @@ impl MusicState {
 
     #[inline]
     fn is_safe_span_mode(&self) -> bool {
-        matches!(
-            self.mode,
-            MusicMode::Bound | MusicMode::PitchTail | MusicMode::TieStart | MusicMode::RestTail
-        )
+        self.comp_mode == CompMode::None
+            && matches!(
+                self.mode,
+                MusicMode::Bound | MusicMode::PitchTail | MusicMode::TieStart | MusicMode::RestTail
+            )
     }
 
     fn reset_event_guards(&mut self) {
@@ -3965,6 +3959,40 @@ impl FsaState {
             self.ms
                 .pending_tsig_rat_by_staff
                 .extend(snap.pending_tsig_rat_by_staff);
+        }
+        if snap.pending_alt_tsig_pair.is_some() && self.ms.pending_alt_tsig_pair.is_none() {
+            self.ms.pending_alt_tsig_pair = snap.pending_alt_tsig_pair;
+        }
+        if snap.alt_tsig_pair.is_some() {
+            if at_bar_start {
+                self.ms.alt_tsig_pair = snap.alt_tsig_pair;
+                self.ms.alt_parity = snap.alt_parity;
+            } else if self.ms.pending_alt_tsig_pair.is_none() {
+                self.ms.pending_alt_tsig_pair = snap.alt_tsig_pair;
+            }
+        }
+        if !snap.pending_alt_tsig_pair_by_staff.is_empty() {
+            for (s_idx, pair) in snap.pending_alt_tsig_pair_by_staff {
+                self.ms
+                    .pending_alt_tsig_pair_by_staff
+                    .entry(s_idx)
+                    .or_insert(pair);
+            }
+        }
+        if !snap.alt_tsig_pair_by_staff.is_empty() {
+            if at_bar_start {
+                self.ms
+                    .alt_tsig_pair_by_staff
+                    .extend(snap.alt_tsig_pair_by_staff);
+                self.ms.alt_parity_by_staff.extend(snap.alt_parity_by_staff);
+            } else {
+                for (s_idx, pair) in snap.alt_tsig_pair_by_staff {
+                    self.ms
+                        .pending_alt_tsig_pair_by_staff
+                        .entry(s_idx)
+                        .or_insert(pair);
+                }
+            }
         }
     }
 
@@ -6266,7 +6294,7 @@ impl BekernFsa {
                 self.state.ms.close_event(placed, &self.opts)?;
                 self.state.ms.mode = MusicMode::Bound;
             }
-            if !self.state.in_cadenza {
+            if !self.state.in_cadenza && !self.state.in_kicks {
                 let snap = self.state.suspend_tsig();
                 self.state.cadenza_saved_tsig = Some(snap);
             }
@@ -6654,6 +6682,12 @@ impl BekernFsa {
                 } else if self.state.ms.comp_digits == 1 && self.state.ms.comp_val == 1 {
                     let r = Rat::new(self.state.ms.comp_num as i64 * 4, 1);
                     self.state.ms.apply_tsig(Some(r), false);
+                    if self.state.caut_time_kw {
+                        if let Some(snap) = self.state.caut_tsig_snap.take() {
+                            self.state.restore_tsig_exact(snap);
+                        }
+                        self.state.caut_time_kw = false;
+                    }
                     self.state.ms.comp_num = 0;
                     self.state.ms.comp_digits = 0;
                     self.state.ms.comp_val = 0;
@@ -8165,6 +8199,17 @@ impl BekernFsa {
                 }
                 // Fall through to boundary with last_was_time=true, consec_time_count=2
                 let mut scratch = self.clone();
+                let r = Rat::new(scratch.state.ms.comp_num as i64 * 4, 1);
+                scratch.state.ms.apply_tsig(Some(r), false);
+                if scratch.state.caut_time_kw {
+                    if let Some(snap) = scratch.state.caut_tsig_snap.take() {
+                        scratch.state.restore_tsig_exact(snap);
+                    }
+                    scratch.state.caut_time_kw = false;
+                }
+                scratch.state.ms.comp_num = 0;
+                scratch.state.ms.comp_digits = 0;
+                scratch.state.ms.comp_val = 0;
                 scratch.state.ms.comp_mode = CompMode::None;
                 scratch.state.ms.mode = MusicMode::Bound;
                 scratch.state.ms.last_was_time = true;
@@ -10004,5 +10049,233 @@ mod tests {
         assert!(!fsa.can_emit_eos(Some(10), Some(10)));
         fsa.step_token("</text_span>").unwrap();
         assert!(fsa.can_emit_eos(Some(10), Some(10)));
+    }
+
+    #[test]
+    fn comp_mode_blocks_safe_span_mode_tokens() {
+        let mut vocab: Vec<String> = vec![
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<sys>",
+            "<staff>",
+            "<schema:full>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "time",
+            "/",
+            "tuplet-start",
+            ":",
+            "2",
+            "3",
+            "4",
+            "quarter",
+            "eighth",
+            "C",
+            "bar",
+            "<dir>",
+            "</text_span>",
+            "dyn-p",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let idx =
+            VocabIndex::from_tokens(&vocab.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        let mut fsa = BekernFsa::new(
+            idx,
+            FsaOptions {
+                syntax_only: true,
+                ..Default::default()
+            },
+        );
+        for t in ["clef-G-2", "key+0", "time"] {
+            fsa.step_token(t).unwrap();
+        }
+        // Inside CompMode::TimeNum: structural/Layer-3/extension tokens must be blocked.
+        assert!(!fsa.can_emit_sys());
+        assert!(!fsa.can_emit_eos(Some(10), Some(10)));
+        assert!(fsa.step_token("<dir>").is_err());
+        assert!(fsa.step_token("dyn-p").is_err());
+        assert!(fsa.step_token("<sys>").is_err());
+        fsa.step_token("3").unwrap();
+        // Inside CompMode::TimeDen: still blocked.
+        assert!(fsa.step_token("<dir>").is_err());
+        assert!(fsa.step_token("dyn-p").is_err());
+        fsa.step_token("/").unwrap();
+        fsa.step_token("4").unwrap();
+
+        // Inside CompMode::TupletA / CompMode::TupletN: blocked until finished.
+        fsa.step_token("tuplet-start").unwrap();
+        assert!(!fsa.can_emit_sys());
+        assert!(fsa.step_token("<dir>").is_err());
+        assert!(fsa.step_token("dyn-p").is_err());
+        fsa.step_token("3").unwrap();
+        fsa.step_token("/").unwrap();
+        assert!(fsa.step_token("<dir>").is_err());
+        assert!(fsa.step_token("dyn-p").is_err());
+        fsa.step_token("2").unwrap();
+        assert!(fsa.step_token("dyn-p").is_ok());
+        vocab.clear();
+    }
+
+    #[test]
+    fn wave2_tab_clef_transpose_delegation_cadenza_kicks_alt_tsig_and_time_den_1() {
+        let vocab = vec![
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<sys>",
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "<transpose>",
+            "diat-0",
+            "chrom-0",
+            "clef-TAB-2",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "time-3-4",
+            "time-2-4",
+            "time",
+            "/",
+            "1",
+            "3",
+            "6",
+            "<caut>",
+            "<cadenza-start>",
+            "<cadenza-stop>",
+            "<kicks-open>",
+            "<kicks-close>",
+            "whole",
+            "half",
+            "quarter",
+            "C",
+            "D",
+            "4",
+            "bar",
+        ];
+        let idx = VocabIndex::from_tokens(&vocab).unwrap();
+
+        // 1. clef-TAB-2 is recognized as tab clef (blocked without allow_percussion_tab, allowed with it)
+        let mut fsa_no_tab = BekernFsa::new(
+            Arc::clone(&idx),
+            FsaOptions {
+                allow_percussion_tab: false,
+                ..Default::default()
+            },
+        );
+        fsa_no_tab.step_token("<schema:full>").unwrap();
+        fsa_no_tab.step_token("<part>").unwrap();
+        fsa_no_tab.step_token("<staff-def>").unwrap();
+        assert!(fsa_no_tab.step_token("clef-TAB-2").is_err());
+
+        let mut fsa_tab = BekernFsa::new(
+            Arc::clone(&idx),
+            FsaOptions {
+                allow_percussion_tab: true,
+                ..Default::default()
+            },
+        );
+        fsa_tab.step_token("<schema:full>").unwrap();
+        fsa_tab.step_token("<part>").unwrap();
+        fsa_tab.step_token("<staff-def>").unwrap();
+        fsa_tab.step_token("clef-TAB-2").unwrap();
+        fsa_tab.step_token("<transpose>").unwrap();
+        fsa_tab.step_token("diat-0").unwrap();
+        fsa_tab.step_token("chrom-0").unwrap();
+
+        // 2. <kicks-open> + <cadenza-start> must not clobber kicks_saved_tsig;
+        //    alternating time signatures + parity must survive suspend/restore.
+        let mut fsa_cad = BekernFsa::new(Arc::clone(&idx), FsaOptions::default());
+        for t in [
+            "clef-G-2",
+            "key+0",
+            "time-3-4",
+            "time-2-4",
+            "half",
+            "C",
+            "4",
+            "quarter",
+            "D",
+            "4",
+            "bar", // finishes 3/4 bar, flips alt_parity to 1 (2/4 active)
+            "<cadenza-start>",
+            "whole",
+            "C",
+            "4",
+            "<cadenza-stop>",
+            "half",
+            "C",
+            "4",
+            "bar", // must pass 2/4 bar and flip parity back to 0 (3/4 active)
+            "half",
+            "C",
+            "4",
+            "quarter",
+            "D",
+            "4",
+            "bar", // must pass 3/4 bar
+        ] {
+            fsa_cad.step_token(t).unwrap();
+        }
+        // Kicks + cadenza nesting preserves tsig across both closes
+        fsa_cad.step_token("<kicks-open>").unwrap();
+        fsa_cad.step_token("<cadenza-start>").unwrap();
+        fsa_cad.step_token("whole").unwrap();
+        fsa_cad.step_token("C").unwrap();
+        fsa_cad.step_token("4").unwrap();
+        fsa_cad.step_token("<cadenza-stop>").unwrap();
+        fsa_cad.step_token("<kicks-close>").unwrap();
+        // Now 2/4 is restored (alternated from 3/4) -> half C 4 bar succeeds, whole C 4 bar fails
+        fsa_cad.step_token("half").unwrap();
+        fsa_cad.step_token("C").unwrap();
+        fsa_cad.step_token("4").unwrap();
+        fsa_cad.step_token("bar").unwrap();
+
+        // 3. CompMode::TimeDen (comp_val == 1): non-caut `time 3 / 1` allows 3 whole notes in allowed_normal_music_into,
+        //    while `<caut> time 3 / 1` restores 4/4 before fallthrough in both allowed_ids and step_core_music.
+        let strict_opts = FsaOptions {
+            strict: true,
+            ..Default::default()
+        };
+        let mut fsa_td = BekernFsa::new(Arc::clone(&idx), strict_opts);
+        for t in [
+            "clef-G-2", "key+0", "time-2-4", "half", "C", "4", "bar", "time", "3", "/", "1",
+        ] {
+            fsa_td.step_token(t).unwrap();
+        }
+        let whole_id = idx.id_of("whole").unwrap();
+        let allowed = fsa_td.allowed_ids(&DecodeSelectOptions::default());
+        assert!(
+            allowed.contains(&whole_id),
+            "scratch apply_tsig(3/1) must allow whole note (4 beats <= 12 beats) right after time 3 / 1"
+        );
+        for _ in 0..3 {
+            fsa_td.step_token("whole").unwrap();
+            fsa_td.step_token("C").unwrap();
+            fsa_td.step_token("4").unwrap();
+        }
+        fsa_td.step_token("bar").unwrap();
+
+        let mut fsa_caut_td = BekernFsa::new(Arc::clone(&idx), strict_opts);
+        for t in [
+            "clef-G-2", "key+0", "time-4-4", "whole", "C", "4", "<caut>", "time", "3", "/", "1",
+        ] {
+            fsa_caut_td.step_token(t).unwrap();
+        }
+        let allowed_caut = fsa_caut_td.allowed_ids(&DecodeSelectOptions::default());
+        assert!(
+            !allowed_caut.contains(&whole_id),
+            "<caut> time 3 / 1 must not expand bar budget to 3/1"
+        );
+        fsa_caut_td.step_token("bar").unwrap();
+        // Next bar must still be 4/4 (not 3/1)
+        fsa_caut_td.step_token("whole").unwrap();
+        fsa_caut_td.step_token("C").unwrap();
+        fsa_caut_td.step_token("4").unwrap();
+        fsa_caut_td.step_token("bar").unwrap();
     }
 }

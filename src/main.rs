@@ -18,8 +18,8 @@ use mscz::{
         split_measures, staff_headers, staff_headers_at_measure, system_breaks,
     },
     pack_mscz, parse_score, score_pitched_count, score_stem, score_symbols, ser_for_symbols,
-    to_empty_mscx, to_empty_musicxml, to_mscx, to_musicxml, validate_mscz, validate_musicxml,
-    validate_notes, LossTable, Score, ScoreInput,
+    to_empty_mscx_with_meta, to_empty_musicxml_with_meta, to_mscx, to_musicxml, validate_mscz,
+    validate_musicxml, validate_notes, LossTable, Score, ScoreInput,
 };
 
 #[derive(Parser, Debug)]
@@ -533,8 +533,8 @@ fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
     if is_empty_score_input(&input) {
         fs::create_dir_all(&a.out).map_err(|e| format!("mkdir {}: {e}", a.out.display()))?;
         let title = input.title.as_deref().unwrap_or(&stem);
-        let xml = to_empty_musicxml(title);
-        let mscx = to_empty_mscx(title);
+        let xml = to_empty_musicxml_with_meta(title, &input);
+        let mscx = to_empty_mscx_with_meta(title, &input);
         let empty_score = Score {
             title: title.to_string(),
             subtitle: input.subtitle.clone(),
@@ -740,9 +740,9 @@ fn cmd_bekern(a: &BekernArgs) -> Result<(), Err> {
         .into_iter()
         .filter(|e| e.measure >= start && e.measure <= end)
         .collect();
-    // Measure spans start mid-score: carry the clef/key/time signature
-    // in effect at the span start, not the score-initial header.
-    let headers = if a.measures.is_some() {
+    // Measure spans or non-initial pages start mid-score: carry the clef/key/time
+    // signature in effect at the span start, not the score-initial header.
+    let headers = if a.measures.is_some() || start > 1 {
         staff_headers_at_measure(&xml, start).map_err(|e| format!("{}: {e}", a.input.display()))?
     } else {
         staff_headers(&xml).map_err(|e| format!("{}: {e}", a.input.display()))?
@@ -1355,6 +1355,58 @@ mod cli_tests {
         assert!(
             !emitted.contains("<harm>"),
             "v5 must not emit legacy <harm>: {emitted}"
+        );
+
+        let dir_p2 = scratch_dir("cli-page2-hdr");
+        let xml_p2 = dir_p2.join("score_p2.musicxml");
+        fs::write(
+            &xml_p2,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice></note>
+    </measure>
+    <measure number="2">
+      <attributes>
+        <key><fifths>-2</fifths></key>
+        <time><beats>3</beats><beat-type>4</beat-type></time>
+        <clef><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>12</duration><voice>1</voice></note>
+    </measure>
+    <measure number="3">
+      <print new-page="yes" page-number="2"/>
+      <note><pitch><step>D</step><octave>3</octave></pitch><duration>12</duration><voice>1</voice></note>
+    </measure>
+  </part>
+</score-partwise>"#,
+        )
+        .expect("write p2 xml");
+        let out_p2 = dir_p2.join("out");
+        cmd_bekern(&BekernArgs {
+            input: xml_p2,
+            out: out_p2.clone(),
+            page: Some(2),
+            measures: None,
+            stem: "p2test".to_string(),
+            v2: false,
+            full: false,
+            full_v4: false,
+            full_v5: false,
+        })
+        .expect("cmd_bekern --page 2 succeeds");
+        let p2_bekern = fs::read_to_string(out_p2.join("p2test-bekern.txt")).expect("read p2");
+        assert!(
+            p2_bekern.starts_with("clef-F-4 key-2 time-3-4"),
+            "page 2 must carry effective header at measure 3, got: {p2_bekern}"
         );
     }
 }
