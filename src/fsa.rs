@@ -3631,8 +3631,6 @@ struct FsaState {
     sys1_staff_defs: usize,
     sys1_header_clefs: usize,
     max_bar_staves_in_cur_sys: usize,
-    in_bar_body: bool,
-    bar_has_multirest: bool,
     staff_def_awaiting_header_tok: bool,
     sys_lyr_toks: Vec<usize>,
     sys_lyr_onset_count: usize,
@@ -3730,8 +3728,6 @@ impl FsaState {
             sys1_staff_defs: 0,
             sys1_header_clefs: 0,
             max_bar_staves_in_cur_sys: 1,
-            in_bar_body: false,
-            bar_has_multirest: false,
             staff_def_awaiting_header_tok: false,
             sys_lyr_toks: Vec::new(),
             sys_lyr_onset_count: 0,
@@ -3830,8 +3826,6 @@ impl FsaState {
         self.sys_bars_syntax = 0;
         self.sys_staff_defs = 0;
         self.max_bar_staves_in_cur_sys = 1;
-        self.in_bar_body = false;
-        self.bar_has_multirest = false;
         self.staff_def_awaiting_header_tok = false;
         self.sys_lyr_toks.clear();
         self.sys_lyr_onset_count = 0;
@@ -3943,14 +3937,6 @@ impl FsaState {
         } else {
             0
         }
-    }
-
-    fn need_more_staves_in_bar(&self) -> bool {
-        if !self.in_bar_body || self.bar_has_multirest || self.expect_mid_barline {
-            return false;
-        }
-        let decl = self.declared_staves();
-        decl > 1 && self.ms.staves_in_bar < decl - 1
     }
 
     fn effective_max_staff_seps(&self, opts: &FsaOptions) -> usize {
@@ -4225,9 +4211,6 @@ impl BekernFsa {
         if self.state.has_active_mini_state() {
             return false;
         }
-        if self.state.need_more_staves_in_bar() {
-            return false;
-        }
         if !self.state.ms.is_safe_span_mode() {
             return false;
         }
@@ -4276,9 +4259,6 @@ impl BekernFsa {
             if cl >= ml {
                 return true;
             }
-        }
-        if self.state.need_more_staves_in_bar() && !self.state.ms.sys_is_capped() {
-            return false;
         }
         if self.state.last_was_partial_bar {
             return true;
@@ -5939,9 +5919,6 @@ impl BekernFsa {
             self.state.ms.close_header_on_measure_start();
             self.state.in_staff_def = false;
             self.state.multirest_state = 1;
-            if self.state.ms.staves_in_bar == 0 && !self.state.in_bar_body {
-                self.state.bar_has_multirest = true;
-            }
             self.state.ms.sys_has_event = true;
             if !self.opts.syntax_only {
                 self.state.ms.cur_sys_tokens.push(id);
@@ -5979,10 +5956,6 @@ impl BekernFsa {
 
         if Some(id) == self.vocab.tup_open_id {
             self.step_core_music(id)?;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             self.state.tup_mode = Some(TupMode::A);
             self.state.tup_a_val = 0;
             self.state.tup_a_digits = 0;
@@ -6121,8 +6094,6 @@ impl BekernFsa {
                 self.state.sys_bars_syntax += 1;
             }
             self.state.ms.staves_in_bar = 0;
-            self.state.in_bar_body = false;
-            self.state.bar_has_multirest = false;
             self.state.last_was_partial_bar = true;
             self.state.pos += 1;
             return Ok(());
@@ -6131,10 +6102,6 @@ impl BekernFsa {
         if Some(id) == self.vocab.chord_alias_id {
             let delegate_id = self.vocab.chord_id.unwrap_or(id);
             self.step_core_music(delegate_id)?;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             self.state.pos += 1;
             return Ok(());
         }
@@ -6142,10 +6109,6 @@ impl BekernFsa {
         if (f & TF_GRACE) != 0 && Some(id) != self.vocab.grace_id {
             let delegate_id = self.vocab.grace_id.unwrap_or(id);
             self.step_core_music(delegate_id)?;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             self.state.pos += 1;
             return Ok(());
         }
@@ -6629,15 +6592,6 @@ impl BekernFsa {
             }
             if matches!(tok, "mrep-3" | "mrep-8" | "mrep-stop") {
                 self.state.ms.header_open = false;
-                if matches!(tok, "mrep-3" | "mrep-8") && !self.state.in_incipit {
-                    self.state.in_bar_body = true;
-                    self.state.bar_has_multirest = false;
-                }
-            } else if matches!(tok, "brep-1" | "brep-2" | "<slash-rhythm-start>")
-                && !self.state.in_incipit
-            {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
             } else if tok.starts_with("volta-") {
                 self.state.ms.close_header_on_measure_start();
             }
@@ -6705,10 +6659,6 @@ impl BekernFsa {
             }
             if matches!(tok, "mrep-1" | "mrep-2" | "mrep-4" | "<pickup>") {
                 self.state.ms.header_open = false;
-                if !self.state.in_incipit {
-                    self.state.in_bar_body = true;
-                    self.state.bar_has_multirest = false;
-                }
             }
             if tok.starts_with("tuning-") {
                 self.state.tab_staff_header_hint = true;
@@ -7399,15 +7349,6 @@ impl BekernFsa {
             if !self.opts.syntax_only && self.state.ms.has_open_tuplet() {
                 return Err(format!("unclosed tuplet before bar marker {tok:?}"));
             }
-            let bar_tok_capped_now =
-                self.state.ms.tokens_since_bar >= self.state.ms.effective_max_tokens_per_bar();
-            if !bar_tok_capped_now && self.state.need_more_staves_in_bar() {
-                return Err(format!(
-                    "premature {tok:?} forbidden: staff_idx={} < declared_staves - 1 ({})",
-                    self.state.ms.staves_in_bar,
-                    self.state.declared_staves().saturating_sub(1)
-                ));
-            }
             if self.opts.syntax_only {
                 self.state.ms.clear_open_tuplet();
             }
@@ -7440,8 +7381,6 @@ impl BekernFsa {
             self.state.ms.bar_has_bar_rest = false;
             self.state.ms.seg_has_bar_rest = false;
             self.state.ms.staves_in_bar = 0;
-            self.state.in_bar_body = false;
-            self.state.bar_has_multirest = false;
             self.state.ms.reset_event_guards();
             self.state.ms.bar_has_cue = false;
 
@@ -7556,10 +7495,6 @@ impl BekernFsa {
                 self.state.ms.commit_staff_bar_notes();
             }
             self.state.ms.staves_in_bar += 1;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             let cur_staves = 1 + self.state.ms.staves_in_bar;
             if cur_staves > self.state.max_bar_staves_in_cur_sys {
                 self.state.max_bar_staves_in_cur_sys = cur_staves;
@@ -7627,10 +7562,6 @@ impl BekernFsa {
             self.state.ms.onset_last_midi = None;
             self.state.ms.seg_has_bar_rest = false;
             self.state.ms.voice_switch_run += 1;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             return Ok(());
         }
 
@@ -7644,10 +7575,6 @@ impl BekernFsa {
             }
             self.state.ms.pending += 1;
             self.state.ms.pend_spans.push((a as i64, n as i64));
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             return Ok(());
         }
 
@@ -7662,10 +7589,6 @@ impl BekernFsa {
             self.state.ms.comp_num = 0;
             self.state.ms.comp_digits = 0;
             self.state.ms.comp_val = 0;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             return Ok(());
         }
 
@@ -7681,10 +7604,6 @@ impl BekernFsa {
             self.state.ms.comp_digits = 0;
             self.state.ms.comp_val = 0;
             self.state.ms.comp_mode = CompMode::TupletA;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             return Ok(());
         }
 
@@ -7709,10 +7628,6 @@ impl BekernFsa {
             self.state.ms.onset_last_midi = None;
             self.state.ms.reset_event_guards();
             self.state.ms.mode = MusicMode::Grace;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             return Ok(());
         }
 
@@ -7747,10 +7662,6 @@ impl BekernFsa {
         if self.opts.allow_percussion_tab && (f & TF_UNPITCHED) != 0 {
             self.state.ms.reset_event_guards();
             self.state.ms.mode = MusicMode::Unpitched;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             return Ok(());
         }
 
@@ -7772,10 +7683,6 @@ impl BekernFsa {
             self.state.ms.ev_chord = true;
             self.state.ms.reset_event_guards();
             self.state.ms.mode = MusicMode::Chord;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             return Ok(());
         }
 
@@ -7810,10 +7717,6 @@ impl BekernFsa {
                     self.state.ms.cur_staff_bar_notes.push(id);
                 }
                 self.state.ms.mode = MusicMode::Dur;
-                if !self.state.in_incipit {
-                    self.state.in_bar_body = true;
-                    self.state.bar_has_multirest = false;
-                }
                 return Ok(());
             }
             if (f & TF_REST) != 0 {
@@ -7830,10 +7733,6 @@ impl BekernFsa {
                 self.state.ms.grace_run = 0;
                 self.state.ms.seg_has_bar_rest = false;
                 self.state.ms.mode = MusicMode::Rest;
-                if !self.state.in_incipit {
-                    self.state.in_bar_body = true;
-                    self.state.bar_has_multirest = false;
-                }
                 return Ok(());
             }
             // TF_BAR_REST
@@ -7874,10 +7773,6 @@ impl BekernFsa {
             self.state.ms.grace_run = 0;
             self.state.ms.bar_has_bar_rest = true;
             self.state.ms.seg_has_bar_rest = true;
-            if !self.state.in_incipit {
-                self.state.in_bar_body = true;
-                self.state.bar_has_multirest = false;
-            }
             return Ok(());
         }
 
@@ -8776,8 +8671,7 @@ impl BekernFsa {
             }
         } else {
             // Normal uncapped boundary
-            let need_more_staves = self.state.need_more_staves_in_bar();
-            if !open_tup && !in_full_hdr && !after_barline && !need_more_staves {
+            if !open_tup && !in_full_hdr && !after_barline {
                 for i in 0..n {
                     if (self.vocab.flags[i] & TF_BAR_LIKE) != 0 {
                         set_id(mask, i);
@@ -10663,7 +10557,7 @@ mod tests {
         }
 
         // 2. Debussy nested tuplet auto-close on voice-2 / <staff> / bar when syntax_only=true
-        // First on staff 0 of 3-staff System 2: voice-2 and <staff> are allowed, premature bar is blocked.
+        // On staff 0 of 3-staff System 2: voice-2, <staff>, and bar (variable-staff cutaway) are all allowed.
         for t in [
             "voice-1", "tup-open", "3", ":", "2", "eighth", "C", "5", "tup-open", "3", ":", "2",
             "16th", "C", "5", "tup-close",
@@ -10676,7 +10570,7 @@ mod tests {
         let allowed_s0 = fsa.allowed_ids(&DecodeSelectOptions::default());
         assert!(allowed_s0.contains(&voice2_id));
         assert!(allowed_s0.contains(&staff_id));
-        assert!(!allowed_s0.contains(&bar_id));
+        assert!(allowed_s0.contains(&bar_id));
         fsa.step_token("voice-2").unwrap();
         fsa.step_token("whole").unwrap();
         fsa.step_token("C").unwrap();
@@ -10707,7 +10601,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_staves_overflow_and_premature_bar_prevention() {
+    fn declared_staves_upper_cap_and_cutaway_bar_allowance() {
         let mut vocab: Vec<String> = vec![
             "<pad>", "<bos>", "<eos>", "<sys>", "<schema:full>", "<part>", "<staff-def>",
             "<staff>", "<bar-mid>", "<multirest>", "clef-G-2", "clef-F-4", "key+0", "time-4-4",
@@ -10719,7 +10613,9 @@ mod tests {
         let idx =
             VocabIndex::from_tokens(&vocab.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
 
-        // Case A: 7-staff overflow prevention (als-aloha-oe) in both grammar and syntax_only modes.
+        // Case A: 7-staff upper cap STILL blocks emitting an 8th staff separator (declared_staves + 1),
+        // while cutaway bars with fewer than 7 staves (e.g. aloha-oe 7->3 staves) ARE allowed to emit
+        // bar / bar-light-heavy / <sys> / <eos> in both grammar and syntax_only modes.
         for syntax_only in [false, true] {
             let mut fsa = BekernFsa::new(
                 Arc::clone(&idx),
@@ -10740,6 +10636,7 @@ mod tests {
             }
             let staff_id = idx.id_of("<staff>").unwrap();
             let bar_id = idx.id_of("bar").unwrap();
+            let bar_lh_id = idx.id_of("bar-light-heavy").unwrap();
             let sys_id = idx.id_of("<sys>").unwrap();
             let eos_id = idx.id_of("<eos>").unwrap();
             for s in 0..7 {
@@ -10749,19 +10646,24 @@ mod tests {
                 let allowed = fsa.allowed_ids(&DecodeSelectOptions::default());
                 if s < 6 {
                     assert!(allowed.contains(&staff_id), "s={s} syntax_only={syntax_only}");
-                    assert!(!allowed.contains(&bar_id), "s={s} syntax_only={syntax_only}");
-                    assert!(!allowed.contains(&sys_id), "s={s} syntax_only={syntax_only}");
-                    assert!(!allowed.contains(&eos_id), "s={s} syntax_only={syntax_only}");
+                    assert!(allowed.contains(&bar_id), "cutaway bar blocked at s={s} syntax_only={syntax_only}");
+                    assert!(allowed.contains(&bar_lh_id), "cutaway bar-light-heavy blocked at s={s} syntax_only={syntax_only}");
+                    assert!(allowed.contains(&sys_id), "cutaway <sys> blocked at s={s} syntax_only={syntax_only}");
+                    assert!(allowed.contains(&eos_id), "cutaway <eos> blocked at s={s} syntax_only={syntax_only}");
+                    assert!(fsa.can_emit_sys(), "can_emit_sys false at s={s} syntax_only={syntax_only}");
+                    assert!(fsa.can_emit_eos(None, None), "can_emit_eos false at s={s} syntax_only={syntax_only}");
                     fsa.step_token("<staff>").unwrap();
                 } else {
                     assert!(!allowed.contains(&staff_id), "overflow allowed at s=6 syntax_only={syntax_only}");
+                    assert!(fsa.step_token("<staff>").is_err(), "8th staff step must fail at s=6 syntax_only={syntax_only}");
                     assert!(allowed.contains(&bar_id), "bar blocked at s=6 syntax_only={syntax_only}");
                 }
             }
             fsa.step_token("bar").unwrap();
         }
 
-        // Case B: 4-staff premature bar/sys/eos prevention (hwm-photo-hw-schubert-d810).
+        // Case B: Cutaway / variable-staff bar (e.g. 7->3 staves or 4->2 staves) explicitly transitions
+        // through bar, <sys>, and <eos> cleanly when staff_seps_in_bar < declared_staves - 1.
         for syntax_only in [false, true] {
             let mut fsa = BekernFsa::new(
                 Arc::clone(&idx),
@@ -10771,7 +10673,7 @@ mod tests {
                 },
             );
             fsa.step_token("<schema:full>").unwrap();
-            for s in 0..4 {
+            for s in 0..7 {
                 fsa.step_token("<part>").unwrap();
                 fsa.step_token("<staff-def>").unwrap();
                 fsa.step_token("clef-G-2").unwrap();
@@ -10781,37 +10683,40 @@ mod tests {
                 }
             }
             let bar_id = idx.id_of("bar").unwrap();
-            let bar_lh_id = idx.id_of("bar-light-heavy").unwrap();
             let sys_id = idx.id_of("<sys>").unwrap();
             let eos_id = idx.id_of("<eos>").unwrap();
             let staff_id = idx.id_of("<staff>").unwrap();
-            for _s in 0..3 {
+            // Emit only 3 of 7 staves, then close bar.
+            for s in 0..3 {
                 fsa.step_token("whole").unwrap();
                 fsa.step_token("C").unwrap();
                 fsa.step_token("4").unwrap();
                 let allowed = fsa.allowed_ids(&DecodeSelectOptions::default());
-                assert!(!allowed.contains(&bar_id));
-                assert!(!allowed.contains(&bar_lh_id));
-                assert!(!allowed.contains(&sys_id));
-                assert!(!allowed.contains(&eos_id));
-                assert!(fsa.step_token("bar").is_err());
+                assert!(allowed.contains(&bar_id));
+                assert!(allowed.contains(&sys_id));
+                assert!(allowed.contains(&eos_id));
                 assert!(allowed.contains(&staff_id));
-                fsa.step_token("<staff>").unwrap();
+                if s < 2 {
+                    fsa.step_token("<staff>").unwrap();
+                }
             }
+            fsa.step_token("bar").unwrap();
+            // Partial 2nd bar on 1 staff can still emit <sys> or <eos>.
             fsa.step_token("whole").unwrap();
             fsa.step_token("C").unwrap();
             fsa.step_token("4").unwrap();
+            assert!(fsa.can_emit_sys());
+            assert!(fsa.can_emit_eos(None, None));
             let allowed = fsa.allowed_ids(&DecodeSelectOptions::default());
-            assert!(allowed.contains(&bar_id));
-            assert!(allowed.contains(&bar_lh_id));
-            assert!(!allowed.contains(&staff_id));
-            fsa.step_token("bar").unwrap();
+            assert!(allowed.contains(&sys_id));
+            assert!(allowed.contains(&eos_id));
+            fsa.step_token("<sys>").unwrap();
         }
         vocab.clear();
     }
 
     #[test]
-    fn syntax_only_sys_is_capped_with_need_more_staves_allows_eos() {
+    fn syntax_only_sys_is_capped_with_partial_bar_allows_eos() {
         let vocab = vec![
             "<pad>",
             "<bos>",
@@ -10856,12 +10761,11 @@ mod tests {
         }
         assert!(fsa.state.ms.sys_is_capped());
 
-        // Enter a partial next bar on staff 0 (need_more_staves_in_bar() == true) while sys_is_capped().
+        // Enter a partial next bar on staff 0 while sys_is_capped().
         // sys_capped disables normal body/staff tokens, so <eos> must remain allowed to avoid deadlock.
         for tok in ["whole", "C", "4"] {
             fsa.step_token(tok).unwrap();
         }
-        assert!(fsa.state.need_more_staves_in_bar());
         assert!(fsa.state.ms.sys_is_capped());
         assert!(fsa.can_emit_eos(None, None));
 
@@ -10869,7 +10773,7 @@ mod tests {
         let allowed = fsa.allowed_ids(&DecodeSelectOptions::default());
         assert!(
             allowed.contains(&eos_id),
-            "<eos> must be allowed when syntax_only && sys_is_capped && need_more_staves_in_bar"
+            "<eos> must be allowed when syntax_only && sys_is_capped"
         );
         let mut logits = vec![-10.0f32; idx.len()];
         logits[eos_id] = 10.0;
