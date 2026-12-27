@@ -707,6 +707,10 @@ fn is_perc_tab_delegate(tok: &str) -> bool {
     false
 }
 
+fn is_tab_note_delegate(tok: &str) -> bool {
+    tok.starts_with("str-") || tok.starts_with("fret-")
+}
+
 fn is_tab_clef(tok: &str) -> bool {
     matches!(
         tok,
@@ -3664,6 +3668,8 @@ struct FsaState {
     in_fb: bool,
     in_incipit: bool,
     incipit_saved_music_state: Option<MusicState>,
+    tab_staff_header_hint: bool,
+    tab_staves: BTreeSet<usize>,
     rest_disp_expect_oct: bool,
     rest_disp_done: bool,
     caut_pending: bool,
@@ -3751,6 +3757,8 @@ impl FsaState {
             in_fb: false,
             in_incipit: false,
             incipit_saved_music_state: None,
+            tab_staff_header_hint: false,
+            tab_staves: BTreeSet::new(),
             rest_disp_expect_oct: false,
             rest_disp_done: false,
             caut_pending: false,
@@ -3834,6 +3842,7 @@ impl FsaState {
         self.in_fb = false;
         self.in_incipit = false;
         self.incipit_saved_music_state = None;
+        self.tab_staff_header_hint = false;
         self.rest_disp_expect_oct = false;
         self.rest_disp_done = false;
         self.caut_pending = false;
@@ -4113,6 +4122,34 @@ impl BekernFsa {
             .ms
             .cycle_forbidden(&self.vocab, &self.opts)
             .and_then(|id| self.vocab.token(id))
+    }
+
+    #[inline]
+    fn current_staff_idx(&self) -> usize {
+        if self.state.ms.header_open {
+            self.state.sys_staff_defs.saturating_sub(1)
+        } else {
+            self.state.ms.staves_in_bar
+        }
+    }
+
+    #[inline]
+    fn current_staff_is_tab(&self) -> bool {
+        self.state.tab_staves.contains(&self.current_staff_idx())
+    }
+
+    #[inline]
+    fn tab_clef_allowed(&self) -> bool {
+        self.opts.allow_percussion_tab
+            || self.state.tab_staff_header_hint
+            || self.current_staff_is_tab()
+    }
+
+    #[inline]
+    fn tab_note_delegate_allowed(&self, f: u64, tok: &str) -> bool {
+        (f & TF_PERC_TAB_DELEGATE) != 0
+            && (self.opts.allow_percussion_tab
+                || (self.current_staff_is_tab() && is_tab_note_delegate(tok)))
     }
 
     pub fn can_emit_sys(&self) -> bool {
@@ -5764,6 +5801,7 @@ impl BekernFsa {
                 self.state.expect_part_target = true;
             }
             self.state.in_staff_def = false;
+            self.state.tab_staff_header_hint = false;
             self.state.record_ext_step(id, self.opts.syntax_only);
             self.state.pos += 1;
             return Ok(());
@@ -5778,8 +5816,11 @@ impl BekernFsa {
             }
             self.staff_def_allowed_now()?;
             self.state.in_staff_def = true;
+            self.state.tab_staff_header_hint = false;
             self.state.staff_def_awaiting_header_tok = true;
             self.state.sys_staff_defs += 1;
+            let si = self.current_staff_idx();
+            self.state.tab_staves.remove(&si);
             if self.state.ms.sys_count == 0 {
                 self.state.sys1_staves = self.state.sys1_staves.max(self.state.sys_staff_defs);
             }
@@ -6151,6 +6192,9 @@ impl BekernFsa {
                 return Err("<tuning-custom> not allowed in current mode".to_string());
             }
             self.state.in_tuning_custom = true;
+            self.state.tab_staff_header_hint = true;
+            let si = self.current_staff_idx();
+            self.state.tab_staves.insert(si);
             self.state.record_ext_step(id, self.opts.syntax_only);
             self.state.pos += 1;
             return Ok(());
@@ -6488,9 +6532,9 @@ impl BekernFsa {
             return Ok(());
         }
 
-        // 7. Percussion / TAB tokens gated on `allow_percussion_tab`
+        // 7. Percussion / TAB tokens gated on `allow_percussion_tab` or active TAB staff context
         if (f & TF_PERC_TAB_DELEGATE) != 0 {
-            if !self.opts.allow_percussion_tab {
+            if !self.tab_note_delegate_allowed(f, tok) {
                 return Err(format!(
                     "percussion/TAB token {tok:?} forbidden when allow_percussion_tab=false"
                 ));
@@ -6506,6 +6550,9 @@ impl BekernFsa {
                 return Err(format!(
                     "staff-def token {tok:?} not allowed outside <staff-def>"
                 ));
+            }
+            if tok == "lines-6" {
+                self.state.tab_staff_header_hint = true;
             }
             self.state.record_ext_step(id, self.opts.syntax_only);
             self.state.pos += 1;
@@ -6544,6 +6591,11 @@ impl BekernFsa {
             }
             if matches!(tok, "mrep-1" | "mrep-2" | "mrep-4" | "<pickup>") {
                 self.state.ms.header_open = false;
+            }
+            if tok.starts_with("tuning-") {
+                self.state.tab_staff_header_hint = true;
+                let si = self.current_staff_idx();
+                self.state.tab_staves.insert(si);
             }
             self.state.record_ext_step(id, self.opts.syntax_only);
             self.state.pos += 1;
@@ -6998,9 +7050,7 @@ impl BekernFsa {
                 }
 
                 if (f & TF_LEGACY_MOD) != 0
-                    || (self.opts.allow_percussion_tab
-                        && (f & TF_PERC_TAB_DELEGATE) != 0
-                        && (f & TF_UNPITCHED) == 0)
+                    || (self.tab_note_delegate_allowed(f, tok) && (f & TF_UNPITCHED) == 0)
                 {
                     if !self.opts.syntax_only && self.state.ms.ev_mods >= MAX_MODS_PER_EVENT {
                         return Err("modifier cap exceeded".to_string());
@@ -7035,7 +7085,9 @@ impl BekernFsa {
                     self.state.ms.mode = MusicMode::Bound;
                     return Ok(());
                 }
-                if (f & TF_LEGACY_MOD) != 0 {
+                if (f & TF_LEGACY_MOD) != 0
+                    || (self.tab_note_delegate_allowed(f, tok) && (f & TF_UNPITCHED) == 0)
+                {
                     if !self.opts.syntax_only && self.state.ms.ev_mods >= MAX_MODS_PER_EVENT {
                         return Err("modifier cap exceeded".to_string());
                     }
@@ -7122,7 +7174,7 @@ impl BekernFsa {
         }
 
         if (f & (TF_CLEF | TF_KEY | TF_TIME_TOK)) != 0
-            || (self.opts.allow_percussion_tab && (f & TF_TAB_CLEF) != 0)
+            || (self.tab_clef_allowed() && (f & TF_TAB_CLEF) != 0)
         {
             if !self.opts.syntax_only
                 && (f & (TF_KEY | TF_TIME_TOK)) != 0
@@ -7131,6 +7183,10 @@ impl BekernFsa {
                 return Err(format!("spurious mid-bar header {tok:?}"));
             }
             if (f & (TF_CLEF | TF_TAB_CLEF)) != 0 {
+                if (f & TF_TAB_CLEF) != 0 {
+                    let si = self.current_staff_idx();
+                    self.state.tab_staves.insert(si);
+                }
                 if !self.opts.syntax_only && !self.state.ms.header_clef_ok() {
                     return Err(format!("header/mid-bar clef cap exceeded {tok:?}"));
                 }
@@ -8452,8 +8508,7 @@ impl BekernFsa {
                         if (self.vocab.flags[i] & TF_LEGACY_MOD) != 0 {
                             set_id(mask, i);
                         }
-                        if self.opts.allow_percussion_tab
-                            && (self.vocab.flags[i] & TF_PERC_TAB_DELEGATE) != 0
+                        if self.tab_note_delegate_allowed(self.vocab.flags[i], &self.vocab.tokens[i])
                             && (self.vocab.flags[i] & TF_UNPITCHED) == 0
                         {
                             set_id(mask, i);
@@ -8467,6 +8522,11 @@ impl BekernFsa {
                 if self.opts.syntax_only || self.state.ms.ev_mods < MAX_MODS_PER_EVENT {
                     for i in 0..n {
                         if (self.vocab.flags[i] & TF_LEGACY_MOD) != 0 {
+                            set_id(mask, i);
+                        }
+                        if self.tab_note_delegate_allowed(self.vocab.flags[i], &self.vocab.tokens[i])
+                            && (self.vocab.flags[i] & TF_UNPITCHED) == 0
+                        {
                             set_id(mask, i);
                         }
                     }
@@ -8764,14 +8824,16 @@ impl BekernFsa {
                 }
             }
 
-            if self.opts.allow_percussion_tab {
-                if self.opts.syntax_only || self.state.ms.header_clef_ok() {
-                    for i in 0..n {
-                        if (self.vocab.flags[i] & TF_TAB_CLEF) != 0 {
-                            set_id(mask, i);
-                        }
+            if self.tab_clef_allowed()
+                && (self.opts.syntax_only || self.state.ms.header_clef_ok())
+            {
+                for i in 0..n {
+                    if (self.vocab.flags[i] & TF_TAB_CLEF) != 0 {
+                        set_id(mask, i);
                     }
                 }
+            }
+            if self.opts.allow_percussion_tab {
                 if !self.state.ms.bar_is_full(&self.opts) {
                     if let Some(uid) = self.vocab.unpitched_id {
                         set_id(mask, uid);
@@ -10277,5 +10339,68 @@ mod tests {
         fsa_caut_td.step_token("C").unwrap();
         fsa_caut_td.step_token("4").unwrap();
         fsa_caut_td.step_token("bar").unwrap();
+    }
+
+    #[test]
+    fn guitar_tab_staff_context_allows_clef_t_fret_and_str_even_when_allow_percussion_tab_false() {
+        let vocab = vec![
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<sys>",
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "lines-6",
+            "tuning-guitar-std",
+            "clef-T-5",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "quarter",
+            "E",
+            "4",
+            "stem-down",
+            "fret-1",
+            "str-6",
+            "bar",
+        ];
+        let idx = VocabIndex::from_tokens(&vocab).unwrap();
+        let mut fsa = BekernFsa::new(
+            Arc::clone(&idx),
+            FsaOptions {
+                allow_percussion_tab: false,
+                syntax_only: true,
+                ..Default::default()
+            },
+        );
+        for tok in ["<schema:full>", "<part>", "<staff-def>", "lines-6", "tuning-guitar-std"] {
+            fsa.step_token(tok).unwrap();
+        }
+        let clef_t5_id = idx.id_of("clef-T-5").unwrap();
+        let allowed_after_tuning = fsa.allowed_ids(&DecodeSelectOptions::default());
+        assert!(
+            allowed_after_tuning.contains(&clef_t5_id),
+            "clef-T-5 must be allowed after lines-6 tuning-guitar-std"
+        );
+        for tok in ["clef-T-5", "key+0", "time-4-4", "quarter", "E", "4"] {
+            fsa.step_token(tok).unwrap();
+        }
+        let fret1_id = idx.id_of("fret-1").unwrap();
+        let str6_id = idx.id_of("str-6").unwrap();
+        let allowed_tail = fsa.allowed_ids(&DecodeSelectOptions::default());
+        assert!(
+            allowed_tail.contains(&fret1_id) && allowed_tail.contains(&str6_id),
+            "fret-* and str-* must be allowed on PitchTail in guitar TAB context"
+        );
+        fsa.step_token("fret-1").unwrap();
+        fsa.step_token("stem-down").unwrap();
+        let allowed_after_stem = fsa.allowed_ids(&DecodeSelectOptions::default());
+        assert!(
+            allowed_after_stem.contains(&str6_id),
+            "str-* must remain allowed after stem-down on PitchTail"
+        );
+        fsa.step_token("str-6").unwrap();
+        fsa.step_token("bar").unwrap();
     }
 }
