@@ -809,6 +809,10 @@ fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
                     | "palm-mute-close"
                     | "let-ring-open"
                     | "let-ring-close"
+                    | "bracket-open-up"
+                    | "bracket-open-down"
+                    | "bracket-close-up"
+                    | "bracket-close-down"
                     | "custos"
                     | "lig-open"
                     | "lig-close"
@@ -8951,16 +8955,36 @@ fn decode_inner(
         let mut acc_bracket = false;
         let mut acc_ficta_or_edit: Option<&'static str> = None;
         if pitched {
-            if let Some(&mt) = toks
-                .get(i)
-                .filter(|&&s| matches!(s, "q#" | "qb" | "3q#" | "3qb"))
-            {
-                microtone = Some(mt.to_string());
-                i += 1;
-            } else if let Some(&ga) = toks.get(i).filter(|&&s| {
-                matches!(
-                    s,
-                    "a1-up"
+            let mut seen_pitch_acc = false;
+            loop {
+                match toks.get(i).copied() {
+                    Some("acc-caut") => {
+                        acc_caut = true;
+                        i += 1;
+                    }
+                    Some("acc-paren") => {
+                        acc_paren = true;
+                        i += 1;
+                    }
+                    Some("acc-bracket") => {
+                        acc_bracket = true;
+                        i += 1;
+                    }
+                    Some("acc-ficta") => {
+                        acc_ficta_or_edit = Some("acc-ficta");
+                        i += 1;
+                    }
+                    Some("acc-edit") => {
+                        acc_ficta_or_edit = Some("acc-edit");
+                        i += 1;
+                    }
+                    Some(mt @ ("q#" | "qb" | "3q#" | "3qb")) if !seen_pitch_acc => {
+                        microtone = Some(mt.to_string());
+                        seen_pitch_acc = true;
+                        i += 1;
+                    }
+                    Some(
+                        ga @ ("a1-up"
                         | "a1-dn"
                         | "a-1-up"
                         | "a-1-dn"
@@ -8969,63 +8993,53 @@ fn decode_inner(
                         | "a2-up"
                         | "a2-dn"
                         | "a-2-up"
-                        | "a-2-dn"
-                )
-            }) {
-                alter = match ga {
-                    "a1-up" | "a1-dn" => 1,
-                    "a-1-up" | "a-1-dn" => -1,
-                    "a2-up" | "a2-dn" => 2,
-                    "a-2-up" | "a-2-dn" => -2,
-                    _ => {
-                        explicit_natural = true;
-                        0
+                        | "a-2-dn"),
+                    ) if !seen_pitch_acc => {
+                        alter = match ga {
+                            "a1-up" | "a1-dn" => 1,
+                            "a-1-up" | "a-1-dn" => -1,
+                            "a2-up" | "a2-dn" => 2,
+                            "a-2-up" | "a-2-dn" => -2,
+                            _ => {
+                                explicit_natural = true;
+                                0
+                            }
+                        };
+                        microtone = Some(ga.to_string());
+                        seen_pitch_acc = true;
+                        i += 1;
                     }
-                };
-                microtone = Some(ga.to_string());
-                i += 1;
-            } else if toks.get(i) == Some(&"a0#") {
-                alter = 1;
-                acc_compound = Some("natural-sharp".to_string());
-                i += 1;
-            } else if toks.get(i) == Some(&"a0b") {
-                alter = -1;
-                acc_compound = Some("natural-flat".to_string());
-                i += 1;
-            } else if let Some(a) = toks
-                .get(i)
-                .filter(|s| s.starts_with('a') && s[1..].parse::<i32>().is_ok())
-            {
-                if *a == "a0" {
-                    explicit_natural = true;
-                }
-                alter = a[1..]
-                    .parse()
-                    .map_err(|_| format!("bad alter token {a:?} in measure {measure}"))?;
-                if lenient && !(-2..=2).contains(&alter) {
-                    warnings.skipped_tokens += 1;
-                    alter = alter.clamp(-2, 2);
-                }
-                i += 1;
-            }
-            while let Some(&tk) = toks.get(i) {
-                if tk == "acc-caut" {
-                    acc_caut = true;
-                    i += 1;
-                } else if tk == "acc-paren" {
-                    acc_paren = true;
-                    i += 1;
-                } else if tk == "acc-bracket" {
-                    acc_bracket = true;
-                    i += 1;
-                } else if tk == "acc-ficta" {
-                    acc_ficta_or_edit = Some("acc-ficta");
-                    i += 1;
-                } else if tk == "acc-edit" {
-                    acc_ficta_or_edit = Some("acc-edit");
-                    i += 1;
-                } else {
-                    break;
+                    Some("a0#") if !seen_pitch_acc => {
+                        alter = 1;
+                        acc_compound = Some("natural-sharp".to_string());
+                        seen_pitch_acc = true;
+                        i += 1;
+                    }
+                    Some("a0b") if !seen_pitch_acc => {
+                        alter = -1;
+                        acc_compound = Some("natural-flat".to_string());
+                        seen_pitch_acc = true;
+                        i += 1;
+                    }
+                    Some(a)
+                        if !seen_pitch_acc
+                            && a.starts_with('a')
+                            && a[1..].parse::<i32>().is_ok() =>
+                    {
+                        if a == "a0" {
+                            explicit_natural = true;
+                        }
+                        alter = a[1..]
+                            .parse()
+                            .map_err(|_| format!("bad alter token {a:?} in measure {measure}"))?;
+                        if lenient && !(-2..=2).contains(&alter) {
+                            warnings.skipped_tokens += 1;
+                            alter = alter.clamp(-2, 2);
+                        }
+                        seen_pitch_acc = true;
+                        i += 1;
+                    }
+                    _ => break,
                 }
             }
         }
@@ -9250,6 +9264,13 @@ fn decode_inner(
         if chord {
             let onset = last_onset[seg]
                 .ok_or_else(|| format!("dangling chord marker in measure {measure}"))?;
+            if !is_grace {
+                let chord_end = (onset - bar_start).max(0.0) + note_performed;
+                measure_max_dur = measure_max_dur.max(chord_end);
+                if cur_staff_has_non_barrest {
+                    measure_non_barrest_max = measure_non_barrest_max.max(chord_end);
+                }
+            }
             let Some(st) = step else {
                 if lenient {
                     warnings.skipped_tokens += 1;
@@ -17938,5 +17959,67 @@ mod tests {
                 .and_then(|f| f.volta_stop.as_deref()),
             Some("stop")
         );
+    }
+
+    #[test]
+    fn impl11_s1_bracket_note_tails_and_s2_microtone_caut_and_m3a_chord_overflow() {
+        // S1: bracket-open-down / bracket-close-down in note tail before stem-up / beam-end / pluck-m
+        let s1 = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+2 time-4-4 \
+            voice-1 eighth E 3 bracket-open-down stem-down \
+            eighth F 3 a1 bracket-close-down pluck-m beam-end stem-up \
+            half G 3 bracket-open-up stem-up quarter A 3 bracket-close-up stem-down bar";
+        let dec_s1 = super::decode_bekern_unmerged(s1).expect("strict S1 bracket tails");
+        assert_eq!(dec_s1.parts[0].notes.len(), 4);
+        assert!(dec_s1.parts[0].notes[0]
+            .articulations
+            .contains(&"bracket-open-down".to_string()));
+        assert!(dec_s1.parts[0].notes[1]
+            .articulations
+            .contains(&"bracket-close-down".to_string()));
+        assert!(dec_s1.parts[0].notes[1]
+            .articulations
+            .contains(&"pluck-m".to_string()));
+        assert_eq!(
+            dec_s1.parts[0].notes[1]
+                .full
+                .as_deref()
+                .and_then(|f| f.stem.as_deref()),
+            Some("up")
+        );
+
+        // S2: acc-caut both before AND after microtonal accidentals (q#, qb, 3q#, 3qb)
+        let s2 = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 quarter D 5 acc-caut q# stem-down \
+            quarter E 5 q# acc-caut stem-down \
+            quarter F 5 acc-paren 3qb stem-up \
+            quarter G 5 qb acc-bracket stem-up bar";
+        let dec_s2 = super::decode_bekern_unmerged(s2).expect("strict S2 microtone + acc-caut");
+        assert_eq!(dec_s2.parts[0].notes.len(), 4);
+        for (idx, exp_mt) in ["q#", "q#", "3qb", "qb"].iter().enumerate() {
+            let f = dec_s2.parts[0].notes[idx].full.as_deref().unwrap();
+            assert_eq!(f.microtone.as_deref(), Some(*exp_mt));
+        }
+        assert!(dec_s2.parts[0].notes[0].full.as_deref().unwrap().acc_cautionary);
+        assert!(dec_s2.parts[0].notes[1].full.as_deref().unwrap().acc_cautionary);
+        assert!(dec_s2.parts[0].notes[2].full.as_deref().unwrap().acc_parentheses);
+        assert!(dec_s2.parts[0].notes[3].full.as_deref().unwrap().acc_bracket);
+
+        // M3a: <chord> tone longer than chord root must update measure_max_dur so no phantom +1 measure
+        let m3a_exact = "<schema:full> <part> <staff-def> clef-G-2 key+3 time-2-4 \
+            voice-1 16th G 4 a1 <chord> half A 4 bar";
+        let dec_m3a_exact = super::decode_bekern_unmerged(m3a_exact).expect("decode M3a exact");
+        let (sc_exact, mut l_exact) = crate::parse_score(&dec_m3a_exact).expect("parse M3a exact");
+        assert_eq!(sc_exact.measure_count(), 1, "must not emit phantom 2nd measure");
+        let xml_exact = crate::to_musicxml(&sc_exact, &mut l_exact);
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml_exact)));
+
+        // M3a overfull chord tone: 3/4 bar with half C2 <chord> whole D3 + eighth + eighth -> 1 measure with actual_beats=4.0
+        let m3a_over = "<schema:full> <part> <staff-def> clef-F-4 key+0 time-3-4 \
+            voice-1 half C 2 <chord> whole D 3 eighth C 2 eighth F 2 bar";
+        let dec_m3a_over = super::decode_bekern_unmerged(m3a_over).expect("decode M3a overfull");
+        let (sc_over, mut l_over) = crate::parse_score(&dec_m3a_over).expect("parse M3a overfull");
+        assert_eq!(sc_over.measure_count(), 1, "overfull chord tone must not overflow into measure 2");
+        let xml_over = crate::to_musicxml(&sc_over, &mut l_over);
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml_over)));
     }
 }
