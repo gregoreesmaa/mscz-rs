@@ -676,6 +676,59 @@ pub fn strip_sys_lyr_text_tokens(tokens: &[String]) -> Vec<String> {
     out
 }
 
+/// Structural delimiters that unconditionally terminate an open Layer-3
+/// `<text_span>` if encountered before `</text_span>` (never matched by
+/// natural-language OCR prose words such as `"bar"`).
+#[inline]
+fn is_structural_text_span_delimiter(tok: &str) -> bool {
+    matches!(
+        tok,
+        "<sys>"
+            | "<page>"
+            | "<eos>"
+            | "<bos>"
+            | "<pad>"
+            | "<prev_state>"
+            | "</prev_state>"
+            | "<sys_header>"
+            | "<sys_text>"
+            | "<sys_lyr"
+            | "<harm-open>"
+            | "<tempo-open>"
+            | "<score_meta>"
+            | "</score_meta>"
+            | "<part>"
+            | "<staff-def>"
+            | "<staff-ossia>"
+            | "<group>"
+            | "<group-stop>"
+            | "<staff>"
+            | "<brest>"
+            | "<transpose>"
+            | "<partial_bar>"
+            | "<bar-mid>"
+    ) || is_schema_token(tok)
+        || is_layer3_open_tag(tok)
+}
+
+/// True when a Layer-3 span whose body begins at `start` has a matching
+/// `</text_span>` before any structural delimiter (`<sys>`, `<page>`, `<eos>`,
+/// `<sys_header>`, `<sys_lyr>`, `<sys_text>`, `<part>`, `<staff-def>`, etc.).
+fn span_has_closer_before_structural_delimiter(toks: &[&str], start: usize) -> bool {
+    let mut k = start;
+    while k < toks.len() {
+        let tk = toks[k];
+        if tk == LAYER3_CLOSE_TAG {
+            return true;
+        }
+        if is_structural_text_span_delimiter(tk) {
+            return false;
+        }
+        k += 1;
+    }
+    false
+}
+
 /// Sanitize a `bekern-full` token stream (`sanitizeBekernFullTokens`).
 pub fn sanitize_bekern_full_tokens(raw: &str, preserve_sys_lyr_text: bool) -> String {
     let mut toks: Vec<&str> = Vec::new();
@@ -701,6 +754,7 @@ pub fn sanitize_bekern_full_tokens(raw: &str, preserve_sys_lyr_text: bool) -> St
     let mut out: Vec<String> = Vec::with_capacity(toks.len());
     let mut open_tuplets: usize = 0;
     let mut in_open_span = false;
+    let mut in_open_span_has_closer = false;
     let mut in_harm_v5_span = false;
     let mut in_tempo_v5_span = false;
     let mut seen_score_meta = false;
@@ -711,19 +765,22 @@ pub fn sanitize_bekern_full_tokens(raw: &str, preserve_sys_lyr_text: bool) -> St
         let t = toks[i];
 
         if in_open_span
-            && (is_boundary_stop(t)
-                || matches!(
-                    t,
-                    "<staff-def>"
-                        | "<part>"
-                        | "<group>"
-                        | "<group-stop>"
-                        | "<bar-mid>"
-                        | "bar-repeat-left"
-                ))
+            && (is_structural_text_span_delimiter(t)
+                || (!in_open_span_has_closer
+                    && (is_boundary_stop(t)
+                        || matches!(
+                            t,
+                            "<staff-def>"
+                                | "<part>"
+                                | "<group>"
+                                | "<group-stop>"
+                                | "<bar-mid>"
+                                | "bar-repeat-left"
+                        ))))
         {
             out.push(LAYER3_CLOSE_TAG.to_string());
             in_open_span = false;
+            in_open_span_has_closer = false;
         }
         if t == "<sys>" || t == "<page>" {
             if in_harm_v5_span {
@@ -740,6 +797,7 @@ pub fn sanitize_bekern_full_tokens(raw: &str, preserve_sys_lyr_text: bool) -> St
             if in_open_span {
                 out.push(LAYER3_CLOSE_TAG.to_string());
                 in_open_span = false;
+                in_open_span_has_closer = false;
             }
             if in_harm_v5_span {
                 out.push("<harm-close>".to_string());
@@ -757,6 +815,7 @@ pub fn sanitize_bekern_full_tokens(raw: &str, preserve_sys_lyr_text: bool) -> St
             if in_open_span {
                 out.push(LAYER3_CLOSE_TAG.to_string());
                 in_open_span = false;
+                in_open_span_has_closer = false;
             }
             if in_harm_v5_span {
                 out.push("<harm-close>".to_string());
@@ -811,6 +870,7 @@ pub fn sanitize_bekern_full_tokens(raw: &str, preserve_sys_lyr_text: bool) -> St
             }
             out.push(t.to_string());
             in_open_span = true;
+            in_open_span_has_closer = span_has_closer_before_structural_delimiter(&toks, i + 1);
             i += 1;
             continue;
         }
@@ -818,6 +878,7 @@ pub fn sanitize_bekern_full_tokens(raw: &str, preserve_sys_lyr_text: bool) -> St
             if in_open_span {
                 out.push(t.to_string());
                 in_open_span = false;
+                in_open_span_has_closer = false;
             }
             i += 1;
             continue;
@@ -1319,6 +1380,13 @@ impl BracketKind {
         }
         Self::from_open(tok).is_some()
     }
+
+    fn is_span_interrupt_with_closer(self, tok: &str, layer3_has_closer: bool) -> bool {
+        if self == Self::Layer3 && layer3_has_closer {
+            return is_structural_text_span_delimiter(tok);
+        }
+        self.is_span_interrupt(tok)
+    }
 }
 
 /// Strip unclosed text/v5/compositional spans and orphan close tags.
@@ -1330,30 +1398,32 @@ impl BracketKind {
 /// completely along with its partial body.
 pub fn strip_unclosed_text_spans(tokens: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(tokens.len());
-    let mut active: Option<(BracketKind, Vec<String>)> = None;
+    let mut active: Option<(BracketKind, bool, Vec<String>)> = None;
 
-    for &t in tokens {
-        if let Some((kind, mut buf)) = active.take() {
+    for (idx, &t) in tokens.iter().enumerate() {
+        if let Some((kind, has_closer, mut buf)) = active.take() {
             if BracketKind::from_close(t) == Some(kind) {
                 buf.push(t.to_string());
                 out.extend(buf);
                 continue;
             }
-            if kind.is_span_interrupt(t) {
+            if kind.is_span_interrupt_with_closer(t, has_closer) {
                 // Unclosed span interrupted -> discard buf, fall through to process `t`.
             } else if BracketKind::from_close(t).is_some() {
                 // Mismatched orphan close tag inside an open span -> skip it and keep collecting.
-                active = Some((kind, buf));
+                active = Some((kind, has_closer, buf));
                 continue;
             } else {
                 buf.push(t.to_string());
-                active = Some((kind, buf));
+                active = Some((kind, has_closer, buf));
                 continue;
             }
         }
 
         if let Some(kind) = BracketKind::from_open(t) {
-            active = Some((kind, vec![t.to_string()]));
+            let has_closer = kind == BracketKind::Layer3
+                && span_has_closer_before_structural_delimiter(tokens, idx + 1);
+            active = Some((kind, has_closer, vec![t.to_string()]));
             continue;
         }
         if BracketKind::from_close(t).is_some() {
@@ -1370,16 +1440,16 @@ pub fn strip_unclosed_text_spans(tokens: &[&str]) -> Vec<String> {
 /// orphan close tags.
 pub fn close_unclosed_spans(tokens: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(tokens.len());
-    let mut active: Option<BracketKind> = None;
+    let mut active: Option<(BracketKind, bool)> = None;
 
-    for &t in tokens {
-        if let Some(kind) = active {
+    for (idx, &t) in tokens.iter().enumerate() {
+        if let Some((kind, has_closer)) = active {
             if BracketKind::from_close(t) == Some(kind) {
                 out.push(t.to_string());
                 active = None;
                 continue;
             }
-            if kind.is_span_interrupt(t) {
+            if kind.is_span_interrupt_with_closer(t, has_closer) {
                 out.push(kind.close_tag().to_string());
                 active = None;
                 // Fall through to process `t`.
@@ -1393,8 +1463,10 @@ pub fn close_unclosed_spans(tokens: &[&str]) -> Vec<String> {
         }
 
         if let Some(kind) = BracketKind::from_open(t) {
+            let has_closer = kind == BracketKind::Layer3
+                && span_has_closer_before_structural_delimiter(tokens, idx + 1);
             out.push(t.to_string());
-            active = Some(kind);
+            active = Some((kind, has_closer));
             continue;
         }
         if BracketKind::from_close(t).is_some() {
@@ -1404,7 +1476,7 @@ pub fn close_unclosed_spans(tokens: &[&str]) -> Vec<String> {
         out.push(t.to_string());
     }
 
-    if let Some(kind) = active {
+    if let Some((kind, _)) = active {
         out.push(kind.close_tag().to_string());
     }
     out
@@ -1620,10 +1692,11 @@ pub fn count_systems_and_bars(bekern: &str) -> (usize, usize) {
     let mut cur_sys_has_body = false;
     let mut in_prev_state = false;
     let mut in_score_meta = false;
-    let mut active_span: Option<BracketKind> = None;
+    let mut active_span: Option<(BracketKind, bool)> = None;
     let mut prev_body_tok: Option<&str> = None;
+    let toks: Vec<&str> = bekern.split_whitespace().collect();
 
-    for tok in bekern.split_whitespace() {
+    for (idx, &tok) in toks.iter().enumerate() {
         if matches!(tok, "<bos>" | "<eos>" | "<pad>") || tok.starts_with("<schema:") {
             continue;
         }
@@ -1650,12 +1723,12 @@ pub fn count_systems_and_bars(bekern: &str) -> (usize, usize) {
             continue;
         }
 
-        if let Some(kind) = active_span {
+        if let Some((kind, has_closer)) = active_span {
             if BracketKind::from_close(tok) == Some(kind) {
                 active_span = None;
                 continue;
             }
-            if kind.is_span_interrupt(tok) {
+            if kind.is_span_interrupt_with_closer(tok, has_closer) {
                 active_span = None;
             } else {
                 continue;
@@ -1674,7 +1747,9 @@ pub fn count_systems_and_bars(bekern: &str) -> (usize, usize) {
         cur_sys_has_body = true;
 
         if let Some(kind) = BracketKind::from_open(tok) {
-            active_span = Some(kind);
+            let has_closer = kind == BracketKind::Layer3
+                && span_has_closer_before_structural_delimiter(&toks, idx + 1);
+            active_span = Some((kind, has_closer));
             prev_body_tok = Some(tok);
             continue;
         }
@@ -3285,9 +3360,38 @@ pub fn split_system_into_header_and_measures(
 
     let mut measures: Vec<Vec<String>> = Vec::new();
     let mut cur: Vec<String> = Vec::new();
+    let mut active_span: Option<(BracketKind, bool)> = None;
     while i < n {
         let t = toks[i];
         let prev = if i > 0 { Some(toks[i - 1]) } else { None };
+        if let Some((kind, has_closer)) = active_span {
+            cur.push(t.to_string());
+            if BracketKind::from_close(t) == Some(kind) {
+                active_span = None;
+                i += 1;
+                continue;
+            }
+            if kind.is_span_interrupt_with_closer(t, has_closer) {
+                active_span = None;
+                if is_bar_close_token(t) && prev != Some("<bar-mid>") {
+                    measures.push(std::mem::take(&mut cur));
+                } else if let Some(new_kind) = BracketKind::from_open(t) {
+                    let new_has_closer = new_kind == BracketKind::Layer3
+                        && span_has_closer_before_structural_delimiter(&toks, i + 1);
+                    active_span = Some((new_kind, new_has_closer));
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(kind) = BracketKind::from_open(t) {
+            let has_closer = kind == BracketKind::Layer3
+                && span_has_closer_before_structural_delimiter(&toks, i + 1);
+            active_span = Some((kind, has_closer));
+            cur.push(t.to_string());
+            i += 1;
+            continue;
+        }
         cur.push(t.to_string());
         if is_bar_close_token(t) && prev != Some("<bar-mid>") {
             measures.push(std::mem::take(&mut cur));
@@ -3473,12 +3577,17 @@ where
 
     let toks: Vec<&str> = cleaned.split_whitespace().collect();
     let mut cut_points: Vec<usize> = Vec::new();
-    let mut active_span: Option<BracketKind> = None;
+    let mut active_span: Option<(BracketKind, bool)> = None;
     let mut prev_tok: Option<&str> = None;
 
     for (idx, &t) in toks.iter().enumerate() {
-        if let Some(kind) = active_span {
-            if BracketKind::from_close(t) == Some(kind) || kind.is_span_interrupt(t) {
+        if let Some((kind, has_closer)) = active_span {
+            if BracketKind::from_close(t) == Some(kind) {
+                active_span = None;
+                prev_tok = Some(t);
+                continue;
+            }
+            if kind.is_span_interrupt_with_closer(t, has_closer) {
                 active_span = None;
             } else {
                 prev_tok = Some(t);
@@ -3486,7 +3595,9 @@ where
             }
         }
         if let Some(kind) = BracketKind::from_open(t) {
-            active_span = Some(kind);
+            let has_closer = kind == BracketKind::Layer3
+                && span_has_closer_before_structural_delimiter(&toks, idx + 1);
+            active_span = Some((kind, has_closer));
             prev_tok = Some(t);
             continue;
         }
@@ -3538,12 +3649,17 @@ pub fn extract_best_valid_prefix_default(bekern: &str, bekern_full: bool) -> Opt
 
 fn trim_to_last_complete_bar_tokens(tokens: &[&str]) -> Vec<String> {
     let mut last_bar_end: Option<usize> = None;
-    let mut active_span: Option<BracketKind> = None;
+    let mut active_span: Option<(BracketKind, bool)> = None;
     let mut prev_tok: Option<&str> = None;
 
     for (idx, &t) in tokens.iter().enumerate() {
-        if let Some(kind) = active_span {
-            if BracketKind::from_close(t) == Some(kind) || kind.is_span_interrupt(t) {
+        if let Some((kind, has_closer)) = active_span {
+            if BracketKind::from_close(t) == Some(kind) {
+                active_span = None;
+                prev_tok = Some(t);
+                continue;
+            }
+            if kind.is_span_interrupt_with_closer(t, has_closer) {
                 active_span = None;
             } else {
                 prev_tok = Some(t);
@@ -3551,7 +3667,9 @@ fn trim_to_last_complete_bar_tokens(tokens: &[&str]) -> Vec<String> {
             }
         }
         if let Some(kind) = BracketKind::from_open(t) {
-            active_span = Some(kind);
+            let has_closer = kind == BracketKind::Layer3
+                && span_has_closer_before_structural_delimiter(tokens, idx + 1);
+            active_span = Some((kind, has_closer));
             prev_tok = Some(t);
             continue;
         }
@@ -4092,6 +4210,59 @@ mod tests {
         assert_eq!(
             out,
             "<schema:full> <sys> <group> brace <part> <staff-def> lines-5 <transpose> -2 -2 -1 clef-G-2 key-2 time-3-4 quarter C 4 bar"
+        );
+    }
+
+    #[test]
+    fn layer3_span_preserves_prose_bar_when_closed_and_recovers_when_unclosed() {
+        // Hydrated German "Er-bar-men" splits across `@31 Er @32 bar @33 men`:
+        // closed `<sys_lyr> ... </text_span>` must NOT prematurely close before "bar".
+        let hydrated = "<schema:full> <part> <part_name> Ch </text_span> <staff-def> clef-G-2 key+3 time-common voice-1 quarter E 4 quarter F 4 a1 half G 4 a1 bar <sys_lyr> v=1 @0 lyr-beg @1 lyr-end Er @2 bar @3 men @4 lass </text_span> <sys> <part> <part_name> Ch </text_span> <staff-def> clef-G-2 key+3 time-common voice-1 whole A 4 bar-light-heavy";
+        let san = sanitize_bekern_full_tokens(hydrated, true);
+        assert!(
+            san.contains(
+                "<sys_lyr> v=1 @0 lyr-beg @1 lyr-end Er @2 bar @3 men @4 lass </text_span> <sys>"
+            ),
+            "prematurely closed lyric span on 'bar': {san}"
+        );
+        let compiled = sanitize_bekern_for_compile(hydrated, true, true);
+        assert!(
+            compiled.contains(
+                "<sys_lyr> v=1 @0 lyr-beg @1 lyr-end Er @2 bar @3 men @4 lass </text_span> <sys>"
+            ),
+            "sanitize_bekern_for_compile prematurely closed lyric span on 'bar': {compiled}"
+        );
+        assert_eq!(count_systems_and_bars(&compiled), (2, 2));
+        let score =
+            crate::decode::decode_bekern_unmerged(&compiled).expect("strict decode succeeds");
+        crate::parse_score(&score).expect("strict parse_score succeeds");
+
+        // Also preserve "bar" inside <dir> ... </text_span>.
+        let dir_bar =
+            "<schema:full> clef-G-2 key+0 time-4-4 whole C 4 <dir> @0 next bar </text_span> bar";
+        assert_eq!(sanitize_bekern_full_tokens(dir_bar, true), dir_bar);
+
+        // Genuinely unclosed span without `</text_span>` before EOF or structural delimiter
+        // MUST still inject `</text_span>` before the music barline / `<sys>`.
+        let unclosed_before_bar =
+            "<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 <dir> dolce bar quarter D 4 bar";
+        assert_eq!(
+            sanitize_bekern_full_tokens(unclosed_before_bar, true),
+            "<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 <dir> dolce </text_span> bar quarter D 4 bar"
+        );
+
+        // Unclosed span followed by `bar` and a later closed span must still close the first span before `bar`.
+        let unclosed_then_closed = "<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 <dir> dolce bar quarter D 4 <dir> espressivo </text_span> bar";
+        assert_eq!(
+            sanitize_bekern_full_tokens(unclosed_then_closed, true),
+            "<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 <dir> dolce </text_span> bar quarter D 4 <dir> espressivo </text_span> bar"
+        );
+
+        // Unclosed span hitting <sys> directly still closes cleanly before <sys>.
+        let unclosed_before_sys = "<schema:full> clef-G-2 key+0 time-4-4 whole C 4 bar <sys_lyr> v=1 @0 Er @1 men <sys> clef-G-2 whole D 4 bar";
+        assert_eq!(
+            sanitize_bekern_full_tokens(unclosed_before_sys, true),
+            "<schema:full> clef-G-2 key+0 time-4-4 whole C 4 bar <sys_lyr> v=1 @0 Er @1 men </text_span> <sys> clef-G-2 whole D 4 bar"
         );
     }
 }
