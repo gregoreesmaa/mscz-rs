@@ -880,7 +880,10 @@ fn attr_for(attrs: &mut Vec<MeasureAttr>, measure_1based: u32) -> &mut MeasureAt
 }
 
 /// Parse a `clef-<sign>-<line>` or `clef-<sign>-<line>-8vb|8va` token.
-fn parse_clef_token(t: &str) -> Result<(char, u32, Option<i32>), String> {
+fn parse_clef_token_with_options(
+    t: &str,
+    rewrite_t2_to_t5: bool,
+) -> Result<(char, u32, Option<i32>), String> {
     if t == "clef-none" || t == "clef-hidden" {
         return Ok(('N', 0, None));
     }
@@ -898,7 +901,11 @@ fn parse_clef_token(t: &str) -> Result<(char, u32, Option<i32>), String> {
         .ok_or_else(|| format!("bad clef token {t:?}"))?;
     // Canonical MusicXML TAB clef line is 5 (6-line guitar/5-line TAB); line 2 is
     // the G-clef default fallback that leaks when `<line>` is omitted or mispredicted.
-    let line = if sign == 'T' && line == 2 { 5 } else { line };
+    let line = if rewrite_t2_to_t5 && sign == 'T' && line == 2 {
+        5
+    } else {
+        line
+    };
     let oct = match parts.next() {
         None => None,
         Some("15mb") => Some(-2),
@@ -1000,7 +1007,16 @@ fn midi_to_pitch_name(midi: i32, key_fifths: i32) -> String {
 /// or when `note.pitch.is_none()`. When reconciling, preserves existing
 /// enharmonic spelling whenever the written pitch already matches
 /// `open_midi + fret`.
+#[cfg(test)]
 fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
+    reconcile_tab_pitches_with_options(parts, score_key_fifths, true);
+}
+
+fn reconcile_tab_pitches_with_options(
+    parts: &mut [PartInput],
+    score_key_fifths: i32,
+    allow_heuristics: bool,
+) {
     for part in parts.iter_mut() {
         if part.clef_sign != Some('T') {
             continue;
@@ -1014,7 +1030,8 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
         let mut matched_alt_4str: Option<&[i32; 4]> = None;
         let mut matched_alt_5str: Option<&[i32; 5]> = None;
         let mut matched_alt_6str: Option<&[i32; 6]> = None;
-        if explicit_tuning.is_none()
+        if allow_heuristics
+            && explicit_tuning.is_none()
             && (is_4string_untuned || is_5string_untuned || staff_lines == Some(6))
         {
             let max_str = if is_4string_untuned {
@@ -1142,6 +1159,9 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
             if note.rest {
                 continue;
             }
+            if !allow_heuristics && note.pitch.is_some() {
+                continue;
+            }
             if explicit_tuning.is_none()
                 && !default_6str_guitar
                 && !default_bass_reconcile
@@ -1172,7 +1192,7 @@ fn reconcile_tab_pitches(parts: &mut [PartInput], score_key_fifths: i32) {
                 note.pitch = Some(midi_to_pitch_name(target_midi, part_key_fifths));
             }
         }
-        if default_6str_guitar {
+        if allow_heuristics && default_6str_guitar {
             part.full
                 .get_or_insert_with(|| Box::new(FullPartExt::default()))
                 .staff_tuning = Some("tuning-guitar-std".to_string());
@@ -1964,6 +1984,7 @@ fn align_named_cutaway_blocks(
     leading_part_names: &[Option<String>],
     leading_part_ext: &[Option<Box<FullPartExt>>],
     active_before: &[bool],
+    rewrite_t2_to_t5: bool,
 ) -> Vec<usize> {
     let n_canon = leading_clefs.len();
     let n_vis = parsed_groups.len();
@@ -2084,7 +2105,11 @@ fn align_named_cutaway_blocks(
                     cost += 5.0;
                 }
             } else {
-                let b_clef = parse_clef_token(parsed_groups[gs].clef_tok.as_ref()).ok();
+                let b_clef = parse_clef_token_with_options(
+                    parsed_groups[gs].clef_tok.as_ref(),
+                    rewrite_t2_to_t5,
+                )
+                .ok();
                 let has_active_vocal_for_clef = (0..n_canon).any(|cs| {
                     canon_part_len[cs] == 1
                         && active_before.get(cs).copied().unwrap_or(false)
@@ -2142,7 +2167,8 @@ fn align_named_cutaway_blocks(
 
             for k in 0..w {
                 let grp = &parsed_groups[gs + k];
-                let parsed_clef = parse_clef_token(grp.clef_tok.as_ref()).ok();
+                let parsed_clef =
+                    parse_clef_token_with_options(grp.clef_tok.as_ref(), rewrite_t2_to_t5).ok();
                 if parsed_clef != Some(leading_clefs[s + k]) {
                     if parsed_clef.map(|c| c.0) == Some(leading_clefs[s + k].0) {
                         cost += 15.0;
@@ -2584,11 +2610,15 @@ fn parse_sys_header_groups<'a>(
     (parsed_groups, scan, malformed, saw_any_part_or_staff_def)
 }
 
-fn sys_groups_to_canon_specs(groups: &[SysHeaderGroup<'_>]) -> Vec<CanonStaffSpec> {
+fn sys_groups_to_canon_specs(
+    groups: &[SysHeaderGroup<'_>],
+    rewrite_t2_to_t5: bool,
+) -> Vec<CanonStaffSpec> {
     groups
         .iter()
         .map(|g| CanonStaffSpec {
-            clef: parse_clef_token(g.clef_tok.as_ref()).unwrap_or(('G', 2, None)),
+            clef: parse_clef_token_with_options(g.clef_tok.as_ref(), rewrite_t2_to_t5)
+                .unwrap_or(('G', 2, None)),
             key: g
                 .key_tok
                 .and_then(|k| k.strip_prefix("key"))
@@ -3852,8 +3882,28 @@ struct RawDecodedBar {
     is_multirest: bool,
 }
 
+/// Options controlling `beKern+` decoding semantics and legacy heuristic repair gates.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DecodeOptions {
+    pub merge_ties: bool,
+    pub lenient: bool,
+    pub preserve_errata: bool,
+    /// When `true`, bypass post-hoc model-masking repair heuristics (for `iter47+`
+    /// learned-first evaluation) while preserving pure MusicXML serialization invariants.
+    pub learned_first_v47: bool,
+}
+
 pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
-    decode_inner(tokens, true, false, true).map(|(s, _, _)| s)
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties: true,
+            lenient: false,
+            preserve_errata: true,
+            learned_first_v47: false,
+        },
+    )
+    .map(|(s, _, _)| s)
 }
 
 /// Decode a bekern page to a single-part [`ScoreInput`] preserving
@@ -3862,7 +3912,16 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
 /// duration only). Used by `bekern2musicxml`, whose strict-xml oracle
 /// compares tie segments rather than merged notes.
 pub fn decode_bekern_unmerged(tokens: &str) -> Result<ScoreInput, String> {
-    decode_inner(tokens, false, false, true).map(|(s, _, _)| s)
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties: false,
+            lenient: false,
+            preserve_errata: true,
+            learned_first_v47: false,
+        },
+    )
+    .map(|(s, _, _)| s)
 }
 
 /// Decode a bekern page (merged ties) and return its deterministic
@@ -3870,7 +3929,16 @@ pub fn decode_bekern_unmerged(tokens: &str) -> Result<ScoreInput, String> {
 pub fn decode_bekern_with_map(
     tokens: &str,
 ) -> Result<(ScoreInput, Vec<MeasureIndexMapEntry>), String> {
-    decode_inner(tokens, true, false, true).map(|(s, _, m)| (s, m))
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties: true,
+            lenient: false,
+            preserve_errata: true,
+            learned_first_v47: false,
+        },
+    )
+    .map(|(s, _, m)| (s, m))
 }
 
 /// Decode a bekern page (unmerged ties) and return its deterministic
@@ -3878,7 +3946,16 @@ pub fn decode_bekern_with_map(
 pub fn decode_bekern_unmerged_with_map(
     tokens: &str,
 ) -> Result<(ScoreInput, Vec<MeasureIndexMapEntry>), String> {
-    decode_inner(tokens, false, false, true).map(|(s, _, m)| (s, m))
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties: false,
+            lenient: false,
+            preserve_errata: true,
+            learned_first_v47: false,
+        },
+    )
+    .map(|(s, _, m)| (s, m))
 }
 
 /// Loss-tolerant recovery decoder (merged ties): never fails a whole page on a
@@ -3892,7 +3969,16 @@ pub fn decode_bekern_unmerged_with_map(
 /// sibling staves with `<forward>` padding. Use [`decode_bekern_with_errata`]
 /// with `preserve_errata = true` for `bar_kv_rewind`-verified literal errata.
 pub fn decode_bekern_lenient(tokens: &str) -> Result<(ScoreInput, DecodeWarnings), String> {
-    decode_inner(tokens, true, true, false).map(|(s, w, _)| (s, w))
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties: true,
+            lenient: true,
+            preserve_errata: false,
+            learned_first_v47: false,
+        },
+    )
+    .map(|(s, w, _)| (s, w))
 }
 
 /// Loss-tolerant recovery decoder preserving every tie link as its own note
@@ -3900,7 +3986,16 @@ pub fn decode_bekern_lenient(tokens: &str) -> Result<(ScoreInput, DecodeWarnings
 pub fn decode_bekern_unmerged_lenient(
     tokens: &str,
 ) -> Result<(ScoreInput, DecodeWarnings), String> {
-    decode_inner(tokens, false, true, false).map(|(s, w, _)| (s, w))
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties: false,
+            lenient: true,
+            preserve_errata: false,
+            learned_first_v47: false,
+        },
+    )
+    .map(|(s, w, _)| (s, w))
 }
 
 /// Loss-tolerant recovery decoder (unmerged ties) also returning deterministic
@@ -3909,7 +4004,15 @@ pub fn decode_bekern_unmerged_lenient(
 pub fn decode_bekern_unmerged_lenient_with_map(
     tokens: &str,
 ) -> Result<(ScoreInput, DecodeWarnings, Vec<MeasureIndexMapEntry>), String> {
-    decode_inner(tokens, false, true, false)
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties: false,
+            lenient: true,
+            preserve_errata: false,
+            learned_first_v47: false,
+        },
+    )
 }
 
 /// Configurable decoder entrypoint supporting explicit `merge_ties` and
@@ -3919,7 +4022,16 @@ pub fn decode_bekern_with_options(
     merge_ties: bool,
     lenient: bool,
 ) -> Result<(ScoreInput, DecodeWarnings), String> {
-    decode_inner(tokens, merge_ties, lenient, !lenient).map(|(s, w, _)| (s, w))
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties,
+            lenient,
+            preserve_errata: !lenient,
+            learned_first_v47: false,
+        },
+    )
+    .map(|(s, w, _)| (s, w))
 }
 
 /// Configurable decoder entrypoint supporting explicit `merge_ties`,
@@ -3933,7 +4045,16 @@ pub fn decode_bekern_with_errata(
     lenient: bool,
     preserve_errata: bool,
 ) -> Result<(ScoreInput, DecodeWarnings), String> {
-    decode_inner(tokens, merge_ties, lenient, preserve_errata).map(|(s, w, _)| (s, w))
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties,
+            lenient,
+            preserve_errata,
+            learned_first_v47: false,
+        },
+    )
+    .map(|(s, w, _)| (s, w))
 }
 
 /// Configurable decoder entrypoint also returning [`MeasureIndexMapEntry`] rows.
@@ -3943,7 +4064,40 @@ pub fn decode_bekern_with_errata_and_map(
     lenient: bool,
     preserve_errata: bool,
 ) -> Result<(ScoreInput, DecodeWarnings, Vec<MeasureIndexMapEntry>), String> {
-    decode_inner(tokens, merge_ties, lenient, preserve_errata)
+    decode_inner(
+        tokens,
+        DecodeOptions {
+            merge_ties,
+            lenient,
+            preserve_errata,
+            learned_first_v47: false,
+        },
+    )
+}
+
+/// Decode a `beKern+` string using full [`DecodeOptions`].
+pub fn decode_bekern_with_decode_options(
+    tokens: &str,
+    opts: DecodeOptions,
+) -> Result<(ScoreInput, DecodeWarnings), String> {
+    decode_inner(tokens, opts).map(|(s, w, _)| (s, w))
+}
+
+/// Decode a `beKern+` string using full [`DecodeOptions`] and return
+/// [`MeasureIndexMapEntry`] rows.
+pub fn decode_bekern_with_decode_options_and_map(
+    tokens: &str,
+    opts: DecodeOptions,
+) -> Result<(ScoreInput, DecodeWarnings, Vec<MeasureIndexMapEntry>), String> {
+    decode_inner(tokens, opts)
+}
+
+/// Decode a pre-tokenized `beKern+` token slice using full [`DecodeOptions`].
+pub fn decode_bekern_tokens_with_options(
+    tokens: &[&str],
+    opts: DecodeOptions,
+) -> Result<(ScoreInput, DecodeWarnings, Vec<MeasureIndexMapEntry>), String> {
+    decode_inner_toks(tokens, opts)
 }
 
 /// Parse a multirest measure count immediately following `<multirest>`.
@@ -3991,11 +4145,20 @@ fn parse_multirest_count(rest: &[&str]) -> Option<(u32, usize)> {
 /// `actual_beats` instead of nominal rest padding + voice-wrap.
 fn decode_inner(
     tokens: &str,
-    merge_ties: bool,
-    lenient: bool,
-    preserve_errata: bool,
+    opts: DecodeOptions,
 ) -> Result<(ScoreInput, DecodeWarnings, Vec<MeasureIndexMapEntry>), String> {
     let toks: Vec<&str> = tokens.split_whitespace().collect();
+    decode_inner_toks(&toks, opts)
+}
+
+fn decode_inner_toks(
+    toks: &[&str],
+    opts: DecodeOptions,
+) -> Result<(ScoreInput, DecodeWarnings, Vec<MeasureIndexMapEntry>), String> {
+    let merge_ties = opts.merge_ties;
+    let lenient = opts.lenient;
+    let preserve_errata = opts.preserve_errata;
+    let rewrite_t2_to_t5 = !opts.learned_first_v47;
     let mut warnings = DecodeWarnings::default();
     let mut key_fifths = 0i32;
     let mut time = TimeSig {
@@ -4276,7 +4439,7 @@ fn decode_inner(
             continue;
         }
         if t.starts_with("clef-") {
-            let (sign, line, oct) = match parse_clef_token(t) {
+            let (sign, line, oct) = match parse_clef_token_with_options(t, rewrite_t2_to_t5) {
                 Ok(c) => c,
                 Err(_) if lenient => {
                     warnings.malformed_headers += 1;
@@ -4483,7 +4646,7 @@ fn decode_inner(
 
     let unstacked_buf: Vec<&str>;
     let mut unstack_origins: Option<Vec<Vec<(usize, usize, usize)>>> = None;
-    let toks: &[&str] = if lenient && leading_clefs.len() >= 2 {
+    let toks: &[&str] = if !opts.learned_first_v47 && lenient && leading_clefs.len() >= 2 {
         if let Some((repaired, origins)) =
             unstack_merged_double_systems(&toks[i..], leading_clefs.len())
         {
@@ -4494,10 +4657,10 @@ fn decode_inner(
             unstack_origins = Some(origins);
             &unstacked_buf
         } else {
-            &toks
+            toks
         }
     } else {
-        &toks
+        toks
     };
 
     // Pre-scan all `<sys>` / `<page>` headers to compute the canonical ordered
@@ -4584,7 +4747,7 @@ fn decode_inner(
                     let (groups, next_idx, _, saw_part_or_sd) =
                         parse_sys_header_groups(toks, hdr_start, &leading_clefs, lenient);
                     if !groups.is_empty() && (saw_part_or_sd || groups.len() >= 2) {
-                        all_sys_specs.push(sys_groups_to_canon_specs(&groups));
+                        all_sys_specs.push(sys_groups_to_canon_specs(&groups, rewrite_t2_to_t5));
                     }
                     scan_pos = next_idx.max(scan_pos + 1);
                     continue;
@@ -4638,6 +4801,7 @@ fn decode_inner(
                         &leading_part_names,
                         &leading_part_ext,
                         &active_none,
+                        rewrite_t2_to_t5,
                     );
                     initial_sys_staff_map = Some(sys0_map);
                 }
@@ -4996,19 +5160,21 @@ fn decode_inner(
                 if cur_staff_has_non_barrest {
                     measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
                 }
-                promote_bar0_solo_rest_to_full_bar(
-                    measure,
-                    cur_measure_has_non_rest_note,
-                    cur_measure_has_any_event,
-                    cur_measure_has_mrep,
-                    barlen,
-                    cur_max,
-                    &mut measure_max_dur,
-                    &mut measure_non_barrest_max,
-                    &mut cur_staff_has_non_barrest,
-                    &mut tagged_notes,
-                    &mut measure_attrs,
-                );
+                if !opts.learned_first_v47 {
+                    promote_bar0_solo_rest_to_full_bar(
+                        measure,
+                        cur_measure_has_non_rest_note,
+                        cur_measure_has_any_event,
+                        cur_measure_has_mrep,
+                        barlen,
+                        cur_max,
+                        &mut measure_max_dur,
+                        &mut measure_non_barrest_max,
+                        &mut cur_staff_has_non_barrest,
+                        &mut tagged_notes,
+                        &mut measure_attrs,
+                    );
+                }
                 let explicit_pickup = measure_attrs
                     .iter()
                     .rev()
@@ -5322,19 +5488,21 @@ fn decode_inner(
             if cur_staff_has_non_barrest {
                 measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
             }
-            promote_bar0_solo_rest_to_full_bar(
-                measure,
-                cur_measure_has_non_rest_note,
-                cur_measure_has_any_event,
-                cur_measure_has_mrep,
-                barlen,
-                cur_max,
-                &mut measure_max_dur,
-                &mut measure_non_barrest_max,
-                &mut cur_staff_has_non_barrest,
-                &mut tagged_notes,
-                &mut measure_attrs,
-            );
+            if !opts.learned_first_v47 {
+                promote_bar0_solo_rest_to_full_bar(
+                    measure,
+                    cur_measure_has_non_rest_note,
+                    cur_measure_has_any_event,
+                    cur_measure_has_mrep,
+                    barlen,
+                    cur_max,
+                    &mut measure_max_dur,
+                    &mut measure_non_barrest_max,
+                    &mut cur_staff_has_non_barrest,
+                    &mut tagged_notes,
+                    &mut measure_attrs,
+                );
+            }
             let explicit_pickup = measure_attrs
                 .iter()
                 .rev()
@@ -5350,7 +5518,9 @@ fn decode_inner(
                     || tk == "bar-rest"
                     || tk == "bar-rest-hidden"
             });
-            let implicit_bar0_pickup_with_barrest = lenient
+            let nominal_bar_recovery = lenient || !preserve_errata;
+            let implicit_bar0_pickup_with_barrest = !opts.learned_first_v47
+                && nominal_bar_recovery
                 && !explicit_pickup
                 && !cur_measure_had_overflow_wrap
                 && measure == 0
@@ -5390,7 +5560,8 @@ fn decode_inner(
                 .rev()
                 .take_while(|(m, _, _, _)| *m == measure)
                 .any(|(_, _, _, n)| n.rest);
-            let implicit_pickup = lenient
+            let implicit_pickup = !opts.learned_first_v47
+                && nominal_bar_recovery
                 && !explicit_pickup
                 && !bar_had_overflow_wrap
                 && measure == 0
@@ -5401,7 +5572,8 @@ fn decode_inner(
             let tick_tol = 1.0 / crate::SCORE_DIVISIONS as f64 + 1e-6;
             let is_single_staff = leading_clefs.len() <= 1 && !stream_has_explicit_staff;
             let closes_on_repeat = matches!(t, "bar-repeat-right" | "bar-repeat-both");
-            let repeat_adjacent_split = lenient
+            let repeat_adjacent_split = !opts.learned_first_v47
+                && nominal_bar_recovery
                 && is_single_staff
                 && !explicit_pickup
                 && !bar_had_overflow_wrap
@@ -5409,7 +5581,8 @@ fn decode_inner(
                 && actual > 1e-6
                 && actual < barlen - 1e-6
                 && (closes_on_repeat || cur_measure_has_repeat_left);
-            let mid_split_pickup = if lenient
+            let mid_split_pickup = if !opts.learned_first_v47
+                && nominal_bar_recovery
                 && !explicit_pickup
                 && !bar_had_overflow_wrap
                 && !repeat_adjacent_split
@@ -5438,7 +5611,8 @@ fn decode_inner(
             } else {
                 false
             };
-            let tiny_mid_split = lenient
+            let tiny_mid_split = !opts.learned_first_v47
+                && nominal_bar_recovery
                 && is_single_staff
                 && !explicit_pickup
                 && !bar_had_overflow_wrap
@@ -5469,7 +5643,8 @@ fn decode_inner(
                 t,
                 "bar" | "bar-repeat-right" | "bar-repeat-both" | "bar-double"
             ) || (t == "bar-light-heavy" && has_more_music);
-            if lenient
+            if !opts.learned_first_v47
+                && nominal_bar_recovery
                 && (!is_pickup || repeat_adjacent_split || tiny_mid_split)
                 && !bar_had_overflow_wrap
                 && measure > 0
@@ -5904,7 +6079,8 @@ fn decode_inner(
             } else {
                 "discontinue"
             };
-            let prev_bar_open_volta = measure > 0
+            let prev_bar_open_volta = !opts.learned_first_v47
+                && measure > 0
                 && !cur_measure_has_any_event
                 && !cur_measure_has_mrep
                 && !measure_attrs
@@ -6634,10 +6810,14 @@ fn decode_inner(
                         idx: aidx,
                         beat_offset,
                     }) => {
+                        if opts.learned_first_v47 && aidx > 0 && aidx >= emitted_note_indices.len()
+                        {
+                            continue;
+                        }
                         let resolved_tn =
                             if let Some(Some(tn)) = emitted_note_indices.get(aidx).copied() {
                                 Some(tn)
-                            } else {
+                            } else if !opts.learned_first_v47 {
                                 let cap = aidx.min(emitted_note_indices.len());
                                 emitted_note_indices[..cap]
                                     .iter()
@@ -6650,6 +6830,8 @@ fn decode_inner(
                                             .get(cap..)
                                             .and_then(|tail| tail.iter().copied().flatten().next())
                                     })
+                            } else {
+                                None
                             };
                         resolved_tn
                             .and_then(|tn_idx| tagged_notes.get(tn_idx))
@@ -6694,7 +6876,10 @@ fn decode_inner(
                 // when `@0` landed on a lower staff or later measure while staff 0 rested
                 // at the start of the system).
                 if matches!(kind, "tempo" | "reh") {
-                    if matches!(anchor, Some(SpanAnchor::Note { idx: 0, .. })) && st_idx > 0 {
+                    if !opts.learned_first_v47
+                        && matches!(anchor, Some(SpanAnchor::Note { idx: 0, .. }))
+                        && st_idx > 0
+                    {
                         let staff0_rested_at_sys_start =
                             tagged_notes.iter().any(|(tm, tst, _, tn)| {
                                 *tm == sys_start_measure && *tst == 0 && tn.rest
@@ -6830,7 +7015,10 @@ fn decode_inner(
                     let new_len = parsed_groups.len();
                     let new_clefs: Vec<Option<(char, u32, Option<i32>)>> = parsed_groups
                         .iter()
-                        .map(|g| parse_clef_token(g.clef_tok.as_ref()).ok())
+                        .map(|g| {
+                            parse_clef_token_with_options(g.clef_tok.as_ref(), rewrite_t2_to_t5)
+                                .ok()
+                        })
                         .collect();
                     let new_keys: Vec<Option<i32>> = parsed_groups
                         .iter()
@@ -7226,6 +7414,7 @@ fn decode_inner(
                         &leading_part_names,
                         &leading_part_ext,
                         &active_before,
+                        rewrite_t2_to_t5,
                     );
                     sys_staff_map = Some(mapped.clone());
                     sys_mapped_measures.insert(measure);
@@ -7241,7 +7430,7 @@ fn decode_inner(
                 let mut run_time2: Option<TimeSig> = None;
                 for (grp_idx, grp) in parsed_groups.into_iter().enumerate() {
                     let staff_slot = slot_map[grp_idx];
-                    match parse_clef_token(grp.clef_tok.as_ref()) {
+                    match parse_clef_token_with_options(grp.clef_tok.as_ref(), rewrite_t2_to_t5) {
                         Ok((s, l, o)) => {
                             seg_clefs.push((measure, Some(staff_slot), staff_slot, s, l, o));
                         }
@@ -7535,12 +7724,15 @@ fn decode_inner(
                     let target_seg = resolve_target_seg(toks, i, seg);
                     let base_onset = voices.get(target_seg).copied().unwrap_or(0.0);
                     let off = parsed.offset_beats.unwrap_or(0.0);
-                    let onset_beats =
-                        if off > 0.0 && base_onset > 0.0 && base_onset + off >= barlen - 1e-6 {
-                            off
-                        } else {
-                            base_onset + off
-                        };
+                    let onset_beats = if !opts.learned_first_v47
+                        && off > 0.0
+                        && base_onset > 0.0
+                        && base_onset + off >= barlen - 1e-6
+                    {
+                        off
+                    } else {
+                        base_onset + off
+                    };
                     let eff_st = sys_staff_map
                         .as_ref()
                         .and_then(|m| m.get(cur_staff_idx).copied())
@@ -8007,7 +8199,7 @@ fn decode_inner(
             continue;
         }
         if t.starts_with("clef-") {
-            let (sign, line, oct) = match parse_clef_token(t) {
+            let (sign, line, oct) = match parse_clef_token_with_options(t, rewrite_t2_to_t5) {
                 Ok(c) => c,
                 Err(_) if lenient => {
                     warnings.malformed_headers += 1;
@@ -9252,7 +9444,7 @@ fn decode_inner(
         }
         let mut note_performed = performed;
         let mut note_tuplet = cur_tuplet;
-        if !is_grace && lenient && !preserve_errata && !partial_bar_measure && barlen > 1e-6 {
+        if !is_grace && !preserve_errata && !partial_bar_measure && barlen > 1e-6 {
             if !chord && (voices[seg] >= barlen - 1e-6 || voices[seg] + performed > barlen + 1e-6) {
                 if voices[seg] > 1e-6 {
                     // Lenient overflow wrap: when a voice cursor reaches or would exceed
@@ -9559,19 +9751,21 @@ fn decode_inner(
         if cur_staff_has_non_barrest {
             measure_non_barrest_max = measure_non_barrest_max.max(cur_max);
         }
-        promote_bar0_solo_rest_to_full_bar(
-            measure,
-            cur_measure_has_non_rest_note,
-            cur_measure_has_any_event,
-            cur_measure_has_mrep,
-            barlen,
-            cur_max,
-            &mut measure_max_dur,
-            &mut measure_non_barrest_max,
-            &mut cur_staff_has_non_barrest,
-            &mut tagged_notes,
-            &mut measure_attrs,
-        );
+        if !opts.learned_first_v47 {
+            promote_bar0_solo_rest_to_full_bar(
+                measure,
+                cur_measure_has_non_rest_note,
+                cur_measure_has_any_event,
+                cur_measure_has_mrep,
+                barlen,
+                cur_max,
+                &mut measure_max_dur,
+                &mut measure_non_barrest_max,
+                &mut cur_staff_has_non_barrest,
+                &mut tagged_notes,
+                &mut measure_attrs,
+            );
+        }
         let explicit_pickup = measure_attrs
             .iter()
             .rev()
@@ -9945,7 +10139,7 @@ fn decode_inner(
         // when `m_st == target_k + 1` and exactly `target_k` staves have notes/rests.
         let mut repair3a_empty_st: std::collections::BTreeMap<u32, usize> =
             std::collections::BTreeMap::new();
-        if spurious_target_k >= 2 {
+        if !opts.learned_first_v47 && spurious_target_k >= 2 {
             for m in 0..num_measures {
                 if !populated[m] {
                     continue;
@@ -10041,59 +10235,10 @@ fn decode_inner(
                     .iter()
                     .skip(hdr_k)
                     .any(|o| o.as_deref().is_some_and(|s| !s.trim().is_empty())));
-        let overflow_modal = detect_isolated_overflow_modal_staves(
-            &measure_staff_counts,
-            &populated,
-            hdr_k,
-            max_header_staves,
-            raw_max_staves,
-            overflow_pitched_notes,
-            overflow_has_mrep_or_name,
-        )
-        .or_else(|| {
-            // Resume-1: fold contiguous +1 clefless `<staff>` overflow onto
-            // `target_st = K - 1` as secondary voice <= 4 in both strict and
-            // lenient modes whenever `K >= 1`, `max_header_staves <= K`,
-            // overflow slot `st == K` carries zero explicit `seg_clefs`, and
-            // `(seen_part_tok || first_over_m > 0) && !sys_break_measures.contains(&first_over_m)`.
-            if hdr_k >= 1 && max_header_staves <= hdr_k && raw_max_staves == hdr_k + 1 {
-                let first_over_m = measure_staff_counts
-                    .iter()
-                    .enumerate()
-                    .zip(populated.iter())
-                    .find_map(|((m_idx, &cnt), &is_pop)| {
-                        (is_pop && cnt > hdr_k).then_some(m_idx as u32)
-                    });
-                let overflow_has_clef = seg_clefs
-                    .iter()
-                    .any(|&(_, est, _, _, _, _)| est == Some(hdr_k));
-                if let Some(fom) = first_over_m {
-                    let pop_total = populated.iter().filter(|&&p| p).count();
-                    let over_count = measure_staff_counts
-                        .iter()
-                        .zip(populated.iter())
-                        .filter(|&(&cnt, &is_pop)| is_pop && cnt > hdr_k)
-                        .count();
-                    // Never fold a genuine staff that starts at measure 0 and is
-                    // occupied across >= 50% of populated measures on the page
-                    // (e.g., Piano LH missing a leading clef in `rwp-beach-prayer`).
-                    let full_page_staff = fom == 0 && pop_total > 0 && over_count * 2 >= pop_total;
-                    if !overflow_has_clef
-                        && !full_page_staff
-                        && (seen_part_tok || fom > 0)
-                        && !sys_break_measures.contains(&fom)
-                    {
-                        return Some(hdr_k);
-                    }
-                }
-            }
+        let overflow_modal = if opts.learned_first_v47 {
             None
-        })
-        .or_else(|| {
-            if !lenient || hdr_k < 1 {
-                return None;
-            }
-            detect_contiguous_runaway_overflow_staves(
+        } else {
+            detect_isolated_overflow_modal_staves(
                 &measure_staff_counts,
                 &populated,
                 hdr_k,
@@ -10102,7 +10247,61 @@ fn decode_inner(
                 overflow_pitched_notes,
                 overflow_has_mrep_or_name,
             )
-        });
+            .or_else(|| {
+                // Resume-1: fold contiguous +1 clefless `<staff>` overflow onto
+                // `target_st = K - 1` as secondary voice <= 4 in both strict and
+                // lenient modes whenever `K >= 1`, `max_header_staves <= K`,
+                // overflow slot `st == K` carries zero explicit `seg_clefs`, and
+                // `(seen_part_tok || first_over_m > 0) && !sys_break_measures.contains(&first_over_m)`.
+                if hdr_k >= 1 && max_header_staves <= hdr_k && raw_max_staves == hdr_k + 1 {
+                    let first_over_m = measure_staff_counts
+                        .iter()
+                        .enumerate()
+                        .zip(populated.iter())
+                        .find_map(|((m_idx, &cnt), &is_pop)| {
+                            (is_pop && cnt > hdr_k).then_some(m_idx as u32)
+                        });
+                    let overflow_has_clef = seg_clefs
+                        .iter()
+                        .any(|&(_, est, _, _, _, _)| est == Some(hdr_k));
+                    if let Some(fom) = first_over_m {
+                        let pop_total = populated.iter().filter(|&&p| p).count();
+                        let over_count = measure_staff_counts
+                            .iter()
+                            .zip(populated.iter())
+                            .filter(|&(&cnt, &is_pop)| is_pop && cnt > hdr_k)
+                            .count();
+                        // Never fold a genuine staff that starts at measure 0 and is
+                        // occupied across >= 50% of populated measures on the page
+                        // (e.g., Piano LH missing a leading clef in `rwp-beach-prayer`).
+                        let full_page_staff =
+                            fom == 0 && pop_total > 0 && over_count * 2 >= pop_total;
+                        if !overflow_has_clef
+                            && !full_page_staff
+                            && (seen_part_tok || fom > 0)
+                            && !sys_break_measures.contains(&fom)
+                        {
+                            return Some(hdr_k);
+                        }
+                    }
+                }
+                None
+            })
+            .or_else(|| {
+                if !lenient || hdr_k < 1 {
+                    return None;
+                }
+                detect_contiguous_runaway_overflow_staves(
+                    &measure_staff_counts,
+                    &populated,
+                    hdr_k,
+                    max_header_staves,
+                    raw_max_staves,
+                    overflow_pitched_notes,
+                    overflow_has_mrep_or_name,
+                )
+            })
+        };
         let mut overflow_measures: std::collections::HashSet<u32> =
             std::collections::HashSet::new();
         if let Some(modal_m) = overflow_modal {
@@ -10162,7 +10361,10 @@ fn decode_inner(
         };
         let mut effective_raw_max = raw_max_staves;
         let mut max_real_st_opt: Option<usize> = None;
-        if overflow_modal.is_none() && effective_raw_max > score_anchor_k {
+        if !opts.learned_first_v47
+            && overflow_modal.is_none()
+            && effective_raw_max > score_anchor_k
+        {
             let max_real_st = (0..effective_raw_max)
                 .rfind(|&st| {
                     st < score_anchor_k
@@ -10274,7 +10476,7 @@ fn decode_inner(
         type ImplicitSplitSlotMap = std::collections::BTreeMap<(usize, usize), (usize, u32)>;
         let mut implicit_split_maps: std::collections::BTreeMap<u32, ImplicitSplitSlotMap> =
             std::collections::BTreeMap::new();
-        if k >= 2 {
+        if k >= 2 && !(opts.learned_first_v47 && schema_full) {
             let clef_gap = if k == 2 {
                 (clef_center_midi(clefs[0].0, clefs[0].1, clefs[0].2)
                     - clef_center_midi(clefs[1].0, clefs[1].1, clefs[1].2))
@@ -10621,7 +10823,7 @@ fn decode_inner(
             part_notes[st].push(n);
         }
         // Repair 3B: pad missing trailing staves in desync measures with whole-measure rests.
-        if !desync_pad_measures.is_empty() {
+        if !opts.learned_first_v47 && !desync_pad_measures.is_empty() {
             let mut padded_staves = vec![false; k];
             for (rm, m_st) in desync_pad_measures {
                 let onset_rm = measure_bar_starts.get(rm).copied().unwrap_or(0.0);
@@ -10821,7 +11023,12 @@ fn decode_inner(
             let has_mrep = p_attrs
                 .iter()
                 .any(|a| a.full.as_deref().and_then(|f| f.measure_repeat).is_some());
-            if idx >= score_anchor_k && !has_non_rest && !has_mrep && !has_explicit_name {
+            if !opts.learned_first_v47
+                && idx >= score_anchor_k
+                && !has_non_rest
+                && !has_mrep
+                && !has_explicit_name
+            {
                 part_remap.push(None);
                 continue;
             }
@@ -11127,36 +11334,38 @@ fn decode_inner(
         &measure_barlens,
     );
 
-    reconcile_tab_pitches(&mut parts, key_fifths);
+    reconcile_tab_pitches_with_options(&mut parts, key_fifths, !opts.learned_first_v47);
 
-    fn is_unpitched_percussion_part(part: &PartInput) -> bool {
-        if part.clef_sign.is_some_and(|c| matches!(c, 'p' | 'P' | 'X')) {
-            return true;
+    if !opts.learned_first_v47 {
+        fn is_unpitched_percussion_part(part: &PartInput) -> bool {
+            if part.clef_sign.is_some_and(|c| matches!(c, 'p' | 'P' | 'X')) {
+                return true;
+            }
+            if part.full.as_deref().and_then(|f| f.staff_lines) == Some(1) {
+                return true;
+            }
+            let non_rest: Vec<&NoteInput> = part.notes.iter().filter(|n| !n.rest).collect();
+            !non_rest.is_empty()
+                && non_rest.iter().all(|n| {
+                    n.full
+                        .as_deref()
+                        .is_some_and(|f| f.unpitched && f.notehead.as_deref() != Some("nh-slash"))
+                })
         }
-        if part.full.as_deref().and_then(|f| f.staff_lines) == Some(1) {
-            return true;
+        let single_part_is_perc = parts.len() == 1 && is_unpitched_percussion_part(&parts[0]);
+        for part in &mut parts {
+            if is_unpitched_percussion_part(part) {
+                for ma in &mut part.measure_attrs {
+                    ma.timed_events
+                        .retain(|te| !matches!(te.kind.as_str(), "harm" | "harmony"));
+                }
+            }
         }
-        let non_rest: Vec<&NoteInput> = part.notes.iter().filter(|n| !n.rest).collect();
-        !non_rest.is_empty()
-            && non_rest.iter().all(|n| {
-                n.full
-                    .as_deref()
-                    .is_some_and(|f| f.unpitched && f.notehead.as_deref() != Some("nh-slash"))
-            })
-    }
-    let single_part_is_perc = parts.len() == 1 && is_unpitched_percussion_part(&parts[0]);
-    for part in &mut parts {
-        if is_unpitched_percussion_part(part) {
-            for ma in &mut part.measure_attrs {
+        if single_part_is_perc {
+            for ma in &mut measure_attrs {
                 ma.timed_events
                     .retain(|te| !matches!(te.kind.as_str(), "harm" | "harmony"));
             }
-        }
-    }
-    if single_part_is_perc {
-        for ma in &mut measure_attrs {
-            ma.timed_events
-                .retain(|te| !matches!(te.kind.as_str(), "harm" | "harmony"));
         }
     }
 
@@ -18139,5 +18348,307 @@ mod tests {
         assert_eq!(sc_over.measure_count(), 1, "overfull chord tone must not overflow into measure 2");
         let xml_over = crate::to_musicxml(&sc_over, &mut l_over);
         assert!(!crate::has_errors(&crate::validate_musicxml(&xml_over)));
+    }
+
+    #[test]
+    fn strict_syntax_nominal_bar_mode_rejects_bad_syntax_and_avoids_spurious_errata_or_spill() {
+        // Strict syntax (`lenient=false, preserve_errata=false`) still rejects stray `a-1`.
+        let bad_syntax = "<schema:full> clef-G-2 key+0 time-4-4 a-1 whole C 4 bar";
+        assert!(
+            super::decode_bekern_with_errata(bad_syntax, false, false, false).is_err(),
+            "strict-syntax nominal-bar mode must still reject stray a-1"
+        );
+
+        // Overfull 4.5-beat bar in strict-syntax nominal-bar mode must wrap cleanly within 4.0
+        // beats (never spill into bar 2 or emit printed_meter_mismatch).
+        let overfill = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 quarter C 4 quarter D 4 eighth E 4 half A 4 bar \
+            voice-1 whole B 4 bar-light-heavy";
+        let (dec, warnings) =
+            super::decode_bekern_with_errata(overfill, false, false, false).expect("decode overfill");
+        assert_eq!(warnings.total(), 0);
+        let (sc, mut losses) = crate::parse_score(&dec).expect("parse overfill");
+        let wins = sc.measure_windows();
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].1 - wins[0].0, 1920);
+        assert_eq!(wins[1].1 - wins[1].0, 1920);
+        let xml = crate::to_musicxml(&sc, &mut losses);
+        assert!(!xml.contains("printed_meter_mismatch"));
+        assert!(!crate::has_errors(&crate::validate_musicxml(&xml)));
+    }
+
+    #[test]
+    fn learned_first_v47_defaults_false_and_preserves_legacy_repairs() {
+        let def = super::DecodeOptions::default();
+        assert!(!def.learned_first_v47);
+
+        let double_sys = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            <sys> \
+            voice-1 whole D 5 <staff> voice-1 whole D 3 \
+            <staff> voice-1 whole E 5 <staff> voice-1 whole E 3 bar \
+            voice-1 whole F 5 <staff> voice-1 whole F 3 \
+            <staff> voice-1 whole G 5 <staff> voice-1 whole G 3 bar";
+
+        let legacy_lenient = super::decode_bekern_unmerged_lenient(double_sys).unwrap().0;
+        let opts_false = super::DecodeOptions {
+            merge_ties: false,
+            lenient: true,
+            preserve_errata: false,
+            learned_first_v47: false,
+        };
+        let (via_opts, _, _) =
+            super::decode_bekern_with_decode_options_and_map(double_sys, opts_false).unwrap();
+        assert_eq!(legacy_lenient.parts.len(), 2);
+        assert_eq!(via_opts.parts.len(), 2);
+        assert_eq!(via_opts.parts[0].notes.len(), legacy_lenient.parts[0].notes.len());
+    }
+
+    #[test]
+    fn learned_first_v47_bypasses_post_hoc_repairs_and_keeps_valid_v5_invariants() {
+        let v47_lenient = super::DecodeOptions {
+            merge_ties: false,
+            lenient: true,
+            preserve_errata: false,
+            learned_first_v47: true,
+        };
+        let v47_strict = super::DecodeOptions {
+            merge_ties: false,
+            lenient: false,
+            preserve_errata: true,
+            learned_first_v47: true,
+        };
+
+        // 1. unstack_merged_double_systems bypassed: 4 staves remain 4 parts (not unstacked to 2).
+        let double_sys = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            <sys> \
+            voice-1 whole D 5 <staff> voice-1 whole D 3 \
+            <staff> voice-1 whole E 5 <staff> voice-1 whole E 3 bar \
+            voice-1 whole F 5 <staff> voice-1 whole F 3 \
+            <staff> voice-1 whole G 5 <staff> voice-1 whole G 3 bar";
+        let (dec_unstack_off, _) =
+            super::decode_bekern_with_decode_options(double_sys, v47_lenient).unwrap();
+        assert_eq!(dec_unstack_off.parts.len(), 4);
+
+        // 2. +1 overflow & trailing-staff prune bypassed: 3rd staff stays 3rd part.
+        let plus1_overflow = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            voice-1 whole D 5 <staff> voice-1 whole D 3 <staff> voice-1 whole G 2 bar \
+            voice-1 whole E 5 <staff> voice-1 whole E 3 bar \
+            voice-1 whole F 5 <staff> voice-1 whole F 3 bar";
+        assert_eq!(
+            super::decode_bekern_unmerged_lenient(plus1_overflow)
+                .unwrap()
+                .0
+                .parts
+                .len(),
+            2
+        );
+        let (dec_ov, _) =
+            super::decode_bekern_with_decode_options(plus1_overflow, v47_lenient).unwrap();
+        assert_eq!(dec_ov.parts.len(), 3);
+
+        // 3. Repair 3A (empty <staff> compaction) & Repair 3B (trailing-staff padding) bypassed.
+        let repair3a = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            voice-1 whole D 5 <staff> <staff> voice-1 whole D 3 bar";
+        assert_eq!(
+            super::decode_bekern_unmerged_lenient(repair3a)
+                .unwrap()
+                .0
+                .parts
+                .len(),
+            2
+        );
+        let (dec_r3a, _) =
+            super::decode_bekern_with_decode_options(repair3a, v47_lenient).unwrap();
+        assert_eq!(dec_r3a.parts.len(), 3);
+
+        let desync = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            voice-1 whole D 5 bar";
+        assert_eq!(
+            super::decode_bekern_unmerged_lenient(desync)
+                .unwrap()
+                .0
+                .parts[1]
+                .notes
+                .len(),
+            2
+        );
+        let (dec_desync, _) =
+            super::decode_bekern_with_decode_options(desync, v47_lenient).unwrap();
+        assert_eq!(dec_desync.parts[1].notes.len(), 1);
+
+        // 4. implicit_split_maps on <schema:full> bypassed.
+        let missing_staff_sep = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            voice-1 whole D 5 voice-2 whole D 3 bar";
+        assert_eq!(
+            super::decode_bekern_unmerged_lenient(missing_staff_sep)
+                .unwrap()
+                .0
+                .parts[1]
+                .notes
+                .len(),
+            2
+        );
+        let (dec_nosplit, _) =
+            super::decode_bekern_with_decode_options(missing_staff_sep, v47_lenient).unwrap();
+        assert_eq!(dec_nosplit.parts[1].notes.len(), 1);
+
+        // 5. promote_bar0_solo_rest_to_full_bar bypassed.
+        let bar0_short_rest = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 rest quarter bar \
+            voice-1 whole C 4 bar";
+        let legacy_rest = super::decode_bekern_unmerged_lenient(bar0_short_rest)
+            .unwrap()
+            .0;
+        assert!((legacy_rest.parts[0].notes[0].dur - 4.0).abs() < 1e-6);
+        let (v47_rest, _) =
+            super::decode_bekern_with_decode_options(bar0_short_rest, v47_lenient).unwrap();
+        assert!((v47_rest.parts[0].notes[0].dur - 1.0).abs() < 1e-6);
+
+        // 6. implicit_pickup guessing bypassed while explicit <pickup> stays active.
+        let implicit_pickup_stream = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 quarter C 4 bar \
+            voice-1 whole D 4 bar";
+        assert!(
+            super::decode_bekern_unmerged_lenient(implicit_pickup_stream)
+                .unwrap()
+                .0
+                .measure_attrs[0]
+                .full
+                .as_deref()
+                .is_some_and(|f| f.pickup)
+        );
+        let (v47_no_pickup, _) =
+            super::decode_bekern_with_decode_options(implicit_pickup_stream, v47_lenient).unwrap();
+        assert!(
+            !v47_no_pickup
+                .measure_attrs
+                .iter()
+                .any(|a| a.full.as_deref().is_some_and(|f| f.pickup))
+        );
+        let explicit_pickup_stream = "<schema:full> clef-G-2 key+0 time-4-4 \
+            <pickup> voice-1 quarter C 4 bar \
+            voice-1 whole D 4 bar";
+        let (v47_exp_pickup, _) =
+            super::decode_bekern_with_decode_options(explicit_pickup_stream, v47_lenient).unwrap();
+        assert!(
+            v47_exp_pickup.measure_attrs[0]
+                .full
+                .as_deref()
+                .is_some_and(|f| f.pickup && f.pickup_beats == Some(1.0))
+        );
+
+        // 7. clef-T-2 -> T-5 rewrite & reconcile_tab_pitches Some(pitch) overwrite bypassed.
+        let tab_stream = "<schema:full> <part> <staff-def> lines-6 tuning-guitar-std clef-T-2 key+0 time-4-4 \
+            voice-1 quarter F 3 fret-2 str-4 bar";
+        let legacy_tab = super::decode_bekern_unmerged(tab_stream).unwrap();
+        assert_eq!(legacy_tab.parts[0].clef_line, Some(5));
+        assert_eq!(legacy_tab.parts[0].notes[0].pitch.as_deref(), Some("E3"));
+        let (v47_tab, _) =
+            super::decode_bekern_with_decode_options(tab_stream, v47_strict).unwrap();
+        assert_eq!(v47_tab.parts[0].clef_line, Some(2));
+        assert_eq!(v47_tab.parts[0].notes[0].pitch.as_deref(), Some("F3"));
+
+        // 8. post-barline volta-stop re-binding bypassed.
+        let volta_stream = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            volta-1 voice-1 whole C 4 bar-repeat-right volta-stop \
+            volta-2 voice-1 whole D 4 bar-light-heavy";
+        let (v47_volta, _) =
+            super::decode_bekern_with_decode_options(volta_stream, v47_strict).unwrap();
+        assert_eq!(
+            v47_volta.measure_attrs[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.volta_stop.as_deref()),
+            None
+        );
+        assert_eq!(
+            v47_volta.measure_attrs[1]
+                .full
+                .as_deref()
+                .and_then(|f| f.volta_stop.as_deref()),
+            Some("stop")
+        );
+
+        // 9. harm-off past-bar clamp bypassed.
+        let harm_off_stream = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 4 <harm-open> harm-off-2 harm-root-G harm-qual-dom <harm-close> bar";
+        let (v47_harm, _) =
+            super::decode_bekern_with_decode_options(harm_off_stream, v47_strict).unwrap();
+        let onset = v47_harm.measure_attrs[0].timed_events[0].onset_beats;
+        assert!((onset - 6.0).abs() < 1e-6);
+
+        // 10. OOB @k fallback & @0 rest-override bypassed.
+        let oob_k = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 half C 4 half D 4 bar \
+            <harm> @0 C @99 G7 </text_span>";
+        assert_eq!(
+            super::decode_bekern_unmerged(oob_k)
+                .unwrap()
+                .measure_attrs[0]
+                .timed_events
+                .len(),
+            2
+        );
+        let (v47_oob, _) =
+            super::decode_bekern_with_decode_options(oob_k, v47_strict).unwrap();
+        assert_eq!(v47_oob.measure_attrs[0].timed_events.len(), 1);
+
+        let rest_override = "<schema:full> \
+            <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 bar-rest <staff> voice-1 rest quarter quarter C 3 half D 3 bar \
+            <tempo> @0 Allegro </text_span>";
+        let (v47_ro, _) =
+            super::decode_bekern_with_decode_options(rest_override, v47_strict).unwrap();
+        let tempo_ev = v47_ro.parts[0].measure_attrs[0]
+            .timed_events
+            .iter()
+            .find(|te| te.kind == "tempo")
+            .unwrap();
+        assert!((tempo_ev.onset_beats - 1.0).abs() < 1e-6);
+
+        // 11. percussion harm suppression bypassed.
+        let perc_harm = "<schema:full> <part> <staff-def> lines-1 clef-p-2 key+0 time-4-4 \
+            voice-1 whole B 4 bar \
+            <harm> @0 C </text_span>";
+        let (v47_perc, _) =
+            super::decode_bekern_with_decode_options(perc_harm, v47_strict).unwrap();
+        assert_eq!(v47_perc.measure_attrs[0].timed_events.len(), 1);
+
+        // 12. Valid canonical beKern v5 with ties, tuplets, mrep, and v5 harm/tempo compiles cleanly.
+        let valid_v5 = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 <tempo-open> tempo-unit-quarter bpm-1 bpm-2 bpm-0 <tempo-close> \
+            <harm-open> harm-root-C harm-qual-maj <harm-close> \
+            tup-open 3 2 quarter C 4 quarter D 4 quarter E 4 tup-close half F 4 tie-start bar \
+            voice-1 half F 4 tie-stop half G 4 bar \
+            voice-1 mrep-1 bar-light-heavy";
+        let (v5_dec, v5_warn) = super::decode_bekern_with_decode_options(
+            valid_v5,
+            super::DecodeOptions {
+                merge_ties: true,
+                lenient: false,
+                preserve_errata: true,
+                learned_first_v47: true,
+            },
+        )
+        .unwrap();
+        assert!(v5_warn.is_empty());
+        let (v5_sc, mut v5_losses) = crate::parse_score(&v5_dec).unwrap();
+        let v5_xml = crate::to_musicxml(&v5_sc, &mut v5_losses);
+        assert!(!crate::has_errors(&crate::validate_musicxml(&v5_xml)));
+        assert!(v5_xml.contains("<divisions>1440</divisions>") || v5_xml.contains("<time-modification>"));
+        assert!(v5_xml.contains("<measure-repeat type=\"start\">1</measure-repeat>"));
     }
 }

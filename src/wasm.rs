@@ -919,7 +919,7 @@ pub fn compile_bekern_to_mscz_and_musicxml(
     if cleaned.is_empty() {
         return Err("empty bekern token stream".to_string());
     }
-    let mut decoded = decode::decode_bekern_unmerged(&cleaned)?;
+    let mut decoded = decode::decode_bekern_with_errata(&cleaned, false, false, false)?.0;
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
@@ -949,6 +949,10 @@ pub fn compile_bekern_to_mscz_and_musicxml_lenient(
 }
 
 /// Compile `bekern+` into both `.mscz` and MusicXML 3.1 with full [`ScoreMetadata`].
+///
+/// Uses nominal-bar rest padding + voice-wrap (`preserve_errata = false`) in
+/// both strict-syntax and lenient modes so noisy OMR duration slips do not emit
+/// `printed_meter_mismatch` or poison sibling staves with `<forward>` padding.
 pub fn compile_bekern_to_mscz_and_musicxml_with_metadata(
     bekern_text: &str,
     metadata: &ScoreMetadata,
@@ -965,20 +969,21 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata(
         if cleaned.is_empty() {
             return Err("empty bekern token stream".to_string());
         }
-        decode::decode_bekern_unmerged(&cleaned)?
+        decode::decode_bekern_with_errata(&cleaned, false, false, false)?.0
     };
     metadata.apply_to(&mut decoded);
     compile_decoded_to_mscz_and_musicxml(decoded, bekern_text_has_schema_full(bekern_text))
 }
 
 /// Validate `bekern+` syntax by running `stitch_uni_bekern`,
-/// `decode_bekern_unmerged`, and `parse_score` without XML or ZIP serialization.
+/// `decode_bekern_with_errata(..., false, false, false)`, and `parse_score`
+/// without XML or ZIP serialization.
 pub fn validate_bekern_syntax_str(bekern_text: &str) -> Result<(), String> {
     let cleaned = stitch_uni_bekern(bekern_text);
     if cleaned.is_empty() {
         return Err("empty bekern token stream".to_string());
     }
-    let decoded = decode::decode_bekern_unmerged(&cleaned)?;
+    let decoded = decode::decode_bekern_with_errata(&cleaned, false, false, false)?.0;
     if is_empty_score_input(&decoded) {
         return Ok(());
     }
@@ -993,7 +998,7 @@ pub fn compile_bekern_to_mscz(bekern_text: &str, title: Option<&str>) -> Result<
     if cleaned.is_empty() {
         return Err("empty bekern token stream".to_string());
     }
-    let mut decoded = decode::decode_bekern_unmerged(&cleaned)?;
+    let mut decoded = decode::decode_bekern_with_errata(&cleaned, false, false, false)?.0;
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
@@ -1024,7 +1029,7 @@ pub fn compile_bekern_to_mscz_with_meta(
     if cleaned.is_empty() {
         return Err("empty bekern token stream".to_string());
     }
-    let mut decoded = decode::decode_bekern_unmerged(&cleaned)?;
+    let mut decoded = decode::decode_bekern_with_errata(&cleaned, false, false, false)?.0;
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
@@ -1059,7 +1064,7 @@ pub fn compile_bekern_to_musicxml(
     if cleaned.is_empty() {
         return Err("empty bekern token stream".to_string());
     }
-    let mut decoded = decode::decode_bekern_unmerged(&cleaned)?;
+    let mut decoded = decode::decode_bekern_with_errata(&cleaned, false, false, false)?.0;
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
@@ -1386,24 +1391,73 @@ fn format_measure_map_meta_json(
 
 /// Compile `bekern+` into `.mscz`, MusicXML 3.1, and deterministic JSON metadata
 /// (`used_lenient`, `staff_to_xml_part`, `measure_index_map`).
+///
+/// Uses nominal-bar rest padding + voice-wrap (`preserve_errata = false`) in
+/// both strict-syntax and lenient modes; use
+/// [`compile_bekern_to_mscz_and_musicxml_with_metadata_v2_options`] with
+/// `preserve_errata = true` for `bar_kv_rewind`-verified literal errata.
 pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2(
     bekern_text: &str,
     metadata: &ScoreMetadata,
     lenient: bool,
 ) -> Result<(Vec<u8>, String, String), String> {
+    compile_bekern_to_mscz_and_musicxml_with_metadata_v2_options(
+        bekern_text,
+        metadata,
+        lenient,
+        false,
+    )
+}
+
+/// Configurable counterpart to [`compile_bekern_to_mscz_and_musicxml_with_metadata_v2`]
+/// with explicit `preserve_errata` control.
+pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2_options(
+    bekern_text: &str,
+    metadata: &ScoreMetadata,
+    lenient: bool,
+    preserve_errata: bool,
+) -> Result<(Vec<u8>, String, String), String> {
+    // Compiled in `learned_first_v47 = false` mode to keep all legacy callers bit-identical.
+    compile_bekern_to_mscz_and_musicxml_with_metadata_v2_decode_options(
+        bekern_text,
+        metadata,
+        lenient,
+        preserve_errata,
+        false,
+    )
+}
+
+/// Configurable counterpart to [`compile_bekern_to_mscz_and_musicxml_with_metadata_v2`]
+/// with explicit `preserve_errata` and `learned_first_v47` control.
+pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2_decode_options(
+    bekern_text: &str,
+    metadata: &ScoreMetadata,
+    lenient: bool,
+    preserve_errata: bool,
+    learned_first_v47: bool,
+) -> Result<(Vec<u8>, String, String), String> {
+    let opts = decode::DecodeOptions {
+        merge_ties: false,
+        lenient,
+        preserve_errata,
+        learned_first_v47,
+    };
     let (mut decoded, mut measure_index_map) = if lenient {
         let trimmed = bekern_text.trim();
         if trimmed.is_empty() {
             return Err("empty bekern token stream".to_string());
         }
-        let (inp, _warnings, map) = decode::decode_bekern_unmerged_lenient_with_map(trimmed)?;
+        let (inp, _warnings, map) =
+            decode::decode_bekern_with_decode_options_and_map(trimmed, opts)?;
         (inp, map)
     } else {
         let cleaned = stitch_uni_bekern(bekern_text);
         if cleaned.is_empty() {
             return Err("empty bekern token stream".to_string());
         }
-        decode::decode_bekern_unmerged_with_map(&cleaned)?
+        let (inp, _warnings, map) =
+            decode::decode_bekern_with_decode_options_and_map(&cleaned, opts)?;
+        (inp, map)
     };
     metadata.apply_to(&mut decoded);
     resolve_named_instruments(&mut decoded, bekern_text_has_schema_full(bekern_text));
@@ -1425,6 +1479,24 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2(
     let xml = to_musicxml(&score, &mut losses);
     let meta_json = format_measure_map_meta_json(lenient, &staff_to_xml, &measure_index_map);
     Ok((mscz, xml, meta_json))
+}
+
+/// Opt-in `learned_first_v47` counterpart to
+/// [`compile_bekern_to_mscz_and_musicxml_with_metadata_v2`] (bypasses post-hoc
+/// model-masking repair heuristics while keeping `preserve_errata = false`).
+pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2_learned_v47(
+    bekern_text: &str,
+    metadata: &ScoreMetadata,
+    lenient: bool,
+    learned_first_v47: bool,
+) -> Result<(Vec<u8>, String, String), String> {
+    compile_bekern_to_mscz_and_musicxml_with_metadata_v2_decode_options(
+        bekern_text,
+        metadata,
+        lenient,
+        false,
+        learned_first_v47,
+    )
 }
 
 fn frame_mscz_and_musicxml_with_metadata_v2(
@@ -1476,6 +1548,45 @@ pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_with_metadata_v2(
         let metadata = ScoreMetadata::from_kv_lines(meta_kv);
         match compile_bekern_to_mscz_and_musicxml_with_metadata_v2(bekern, &metadata, lenient != 0)
         {
+            Ok((mscz, xml, meta_json)) => {
+                frame_mscz_and_musicxml_with_metadata_v2(mscz, xml, meta_json)
+            }
+            Err(e) => set_error(e),
+        }
+    })
+}
+
+/// Compile `bekern+` with `key=value\n` UTF-8 metadata block and explicit
+/// `learned_first_v47` sunset gate into framed
+/// `(mscz_len_le_u32 || xml_len_le_u32 || mscz_bytes || xml_bytes || meta_json_utf8)`.
+///
+/// # Safety
+/// Input pointers must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn bekern_to_mscz_and_musicxml_with_metadata_v2_learned_v47(
+    bekern_ptr: *const u8,
+    bekern_len: usize,
+    meta_kv_ptr: *const u8,
+    meta_kv_len: usize,
+    lenient: u32,
+    learned_first_v47: u32,
+) -> usize {
+    ffi_catch(0, || {
+        let bekern = match read_utf8_arg(bekern_ptr, bekern_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let meta_kv = match read_utf8_arg(meta_kv_ptr, meta_kv_len) {
+            Ok(s) => s,
+            Err(e) => return set_error(e),
+        };
+        let metadata = ScoreMetadata::from_kv_lines(meta_kv);
+        match compile_bekern_to_mscz_and_musicxml_with_metadata_v2_learned_v47(
+            bekern,
+            &metadata,
+            lenient != 0,
+            learned_first_v47 != 0,
+        ) {
             Ok((mscz, xml, meta_json)) => {
                 frame_mscz_and_musicxml_with_metadata_v2(mscz, xml, meta_json)
             }
@@ -5192,5 +5303,126 @@ mod tests {
         assert!(parse_uncertainty_overlay_json(bad_level)
             .unwrap_err()
             .contains("unsupported level"));
+    }
+
+    #[test]
+    fn wasm_v2_pads_underfull_bars_and_wraps_overfills_without_spurious_errata() {
+        let meta = ScoreMetadata {
+            title: Some("Chorale & Concerto".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Bach BWV 66.6 pattern: 4-part <schema:full> with 1-beat pickup and 3-beat final bar
+        // missing explicit `rest-hidden` tokens. Default WASM compile (`lenient = false`) must
+        // keep `used_lenient = false` and pad all 4 voices with quarter rests (`<rest/>`).
+        let bach_underfill = "<schema:full> \
+            <part> <part_name> Soprano </text_span> <staff-def> clef-G-2 key+3 time-common \
+            <part> <part_name> Alto </text_span> <staff-def> clef-G-2 key+3 time-common \
+            <part> <part_name> Tenor </text_span> <staff-def> clef-F-4 key+3 time-common \
+            <part> <part_name> Bass </text_span> <staff-def> clef-F-4 key+3 time-common \
+            <pickup> voice-1 quarter C 5 <pickup> <staff> voice-1 quarter E 4 \
+            <pickup> <staff> voice-1 quarter A 3 <pickup> <staff> voice-1 quarter A 3 bar \
+            voice-1 half F 4 quarter F 4 <staff> voice-1 half D 4 quarter C 4 \
+            <staff> voice-1 half B 3 quarter A 3 <staff> voice-1 half D 3 quarter F 3 bar-light-heavy";
+
+        let (mscz_b, xml_b, meta_b_json) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2(bach_underfill, &meta, false)
+                .expect("bach underfill compiles");
+        assert!(!has_errors(&validate_mscz(&mscz_b)));
+        assert!(!has_errors(&validate_musicxml(&xml_b)));
+        let meta_b: serde_json::Value = serde_json::from_str(&meta_b_json).unwrap();
+        assert_eq!(meta_b["used_lenient"], false);
+        assert!(
+            !xml_b.contains("printed_meter_mismatch"),
+            "default WASM compile must not emit printed_meter_mismatch:\n{xml_b}"
+        );
+        assert_eq!(
+            xml_b.matches("<rest/>").count(),
+            4,
+            "all 4 parts must receive 1-beat padding rest in final bar:\n{xml_b}"
+        );
+
+        // Explicit opt-in `preserve_errata = true` still isolates the 3-beat final bar.
+        let (_mscz_err, xml_err, _meta_err) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2_options(
+                bach_underfill,
+                &meta,
+                false,
+                true,
+            )
+            .expect("explicit errata bach compiles");
+        assert!(xml_err.contains("printed_meter_mismatch"));
+        assert_eq!(xml_err.matches("<rest/>").count(), 0);
+
+        // 2. Bois-pais-amadis pattern: 4-staff <schema:full> where staff 0 has an OMR overfill
+        // (4.5 beats in 4/4). Default WASM compile wraps voice 1 cleanly within 4.0 beats and
+        // must never poison sibling staves with `<forward>` or `printed_meter_mismatch`.
+        let amadis_overfill = "<schema:full> \
+            <part> <part_name> Clave I </text_span> <staff-def> clef-G-2 key-2 time-4-4 \
+            <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key-2 time-4-4 \
+            <part> <part_name> Oboe </text_span> <staff-def> clef-G-2 key-2 time-4-4 \
+            <part> <part_name> Bassoon </text_span> <staff-def> clef-F-4 key-2 time-4-4 \
+            voice-1 half F 5 quarter B 5 quarter B 5 eighth C 5 \
+            <staff> voice-1 whole F 4 <staff> voice-1 bar-rest <staff> voice-1 whole B 2 bar \
+            voice-1 whole G 5 <staff> voice-1 whole G 4 <staff> voice-1 bar-rest <staff> voice-1 whole B 2 bar-light-heavy";
+
+        let (mscz_a, xml_a, meta_a_json) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2(amadis_overfill, &meta, false)
+                .expect("amadis overfill compiles");
+        assert!(!has_errors(&validate_mscz(&mscz_a)));
+        assert!(!has_errors(&validate_musicxml(&xml_a)));
+        let meta_a: serde_json::Value = serde_json::from_str(&meta_a_json).unwrap();
+        assert_eq!(meta_a["used_lenient"], false);
+        assert!(!xml_a.contains("printed_meter_mismatch"));
+        // Sibling parts (P2..P4) must NOT receive `<forward>` errata padding (only P1's wrapped
+        // secondary voice uses `<forward>` to sum cleanly to 4.0 beats).
+        for (idx, part_xml) in xml_a.split("<part ").skip(2).enumerate() {
+            assert!(
+                !part_xml.contains("<forward>"),
+                "sibling part P{} must not get <forward> errata padding:\n{part_xml}",
+                idx + 2
+            );
+        }
+        // Verify m2 is intact (no barline spill from m1 overfill).
+        assert!(xml_a.contains("<step>G</step>"));
+
+        // Explicit opt-in `preserve_errata = true` still isolates the 4.5-beat overfill.
+        let (_mscz_ae, xml_ae, _meta_ae) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2_options(
+                amadis_overfill,
+                &meta,
+                false,
+                true,
+            )
+            .expect("explicit errata amadis compiles");
+        assert!(xml_ae.contains("printed_meter_mismatch"));
+        assert!(xml_ae.contains("<forward>"));
+    }
+
+    #[test]
+    fn wasm_v2_learned_v47_opt_in_gates_post_hoc_repairs_and_keeps_legacy_default() {
+        let meta = ScoreMetadata::default();
+        let bar0_short_rest = "<schema:full> clef-G-2 key+0 time-4-4 \
+            voice-1 rest quarter bar \
+            voice-1 whole C 4 bar-light-heavy";
+
+        // Default v2 keeps legacy promotion (full-measure rest in m1).
+        let (_mscz_leg, xml_leg, _) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2(bar0_short_rest, &meta, true)
+                .expect("legacy v2 compiles");
+        assert!(xml_leg.contains("<rest measure=\"yes\"/>"));
+
+        // Opt-in learned_first_v47 = true bypasses bar-0 solo-rest promotion.
+        let (mscz_v47, xml_v47, _) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2_learned_v47(
+                bar0_short_rest,
+                &meta,
+                true,
+                true,
+            )
+            .expect("learned_v47 compiles");
+        assert!(!has_errors(&validate_mscz(&mscz_v47)));
+        assert!(!has_errors(&validate_musicxml(&xml_v47)));
+        assert!(!xml_v47.contains("<rest measure=\"yes\"/>"));
     }
 }
