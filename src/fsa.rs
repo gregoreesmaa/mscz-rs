@@ -2658,6 +2658,17 @@ impl MusicState {
                 && matches!(self.comp_mode, CompMode::TupletA | CompMode::TupletN)
     }
 
+    fn clear_open_tuplet(&mut self) {
+        self.pending = 0;
+        self.pend_spans.clear();
+        for d in &mut self.depth {
+            *d = 0;
+        }
+        for vs in &mut self.vscales {
+            vs.clear();
+        }
+    }
+
     #[inline]
     fn is_safe_span_mode(&self) -> bool {
         self.comp_mode == CompMode::None
@@ -4332,14 +4343,11 @@ impl BekernFsa {
         if self.state.staff_def_awaiting_header_tok {
             return Err("consecutive bare <staff-def> forbidden before header token".to_string());
         }
-        if self.state.ms.sys_count >= 1 {
-            let sys1_staves = self.state.sys1_staves.max(self.state.ms.first_sys_staves);
-            if sys1_staves >= 1 && self.state.sys_staff_defs >= sys1_staves {
-                return Err(format!(
-                    "<staff-def> count ({}) reached sys1_staves={}",
-                    self.state.sys_staff_defs, sys1_staves
-                ));
-            }
+        if self.state.sys_staff_defs >= MAX_STAVES_SYNTAX_ONLY {
+            return Err(format!(
+                "<staff-def> count ({}) reached MAX_STAVES_SYNTAX_ONLY={}",
+                self.state.sys_staff_defs, MAX_STAVES_SYNTAX_ONLY
+            ));
         }
         Ok(())
     }
@@ -4353,14 +4361,13 @@ impl BekernFsa {
                 "consecutive bare <part> forbidden before <staff-def> or <part_name>".to_string(),
             );
         }
-        if self.state.ms.sys_count >= 1 && !self.state.staff_def_awaiting_header_tok {
-            let sys1_staves = self.state.sys1_staves.max(self.state.ms.first_sys_staves);
-            if sys1_staves >= 1 && self.state.sys_staff_defs >= sys1_staves {
-                return Err(format!(
-                    "<part> disallowed after sys_staff_defs ({}) reached sys1_staves={}",
-                    self.state.sys_staff_defs, sys1_staves
-                ));
-            }
+        if !self.state.staff_def_awaiting_header_tok
+            && self.state.sys_staff_defs >= MAX_STAVES_SYNTAX_ONLY
+        {
+            return Err(format!(
+                "<part> disallowed after sys_staff_defs ({}) reached MAX_STAVES_SYNTAX_ONLY={}",
+                self.state.sys_staff_defs, MAX_STAVES_SYNTAX_ONLY
+            ));
         }
         Ok(())
     }
@@ -5677,7 +5684,9 @@ impl BekernFsa {
 
         // 3. Opening a Layer 3 text span
         if (f & TF_TEXT_OPEN) != 0 {
-            if !self.state.ms.is_safe_span_mode() || self.state.ms.has_open_tuplet() {
+            if !self.state.ms.is_safe_span_mode()
+                || (!self.opts.syntax_only && self.state.ms.has_open_tuplet())
+            {
                 return Err(format!(
                     "cannot open text span {tok:?} in mode {:?}",
                     self.state.ms.mode
@@ -5844,11 +5853,16 @@ impl BekernFsa {
         }
 
         if Some(id) == self.vocab.multirest_id {
-            if !self.state.ms.is_safe_span_mode() || self.state.ms.has_open_tuplet() {
+            if !self.state.ms.is_safe_span_mode()
+                || (!self.opts.syntax_only && self.state.ms.has_open_tuplet())
+            {
                 return Err(format!(
                     "<multirest> not allowed in mode {:?}",
                     self.state.ms.mode
                 ));
+            }
+            if self.opts.syntax_only {
+                self.state.ms.clear_open_tuplet();
             }
             if matches!(
                 self.state.ms.mode,
@@ -5998,11 +6012,16 @@ impl BekernFsa {
 
         // 6. `<partial_bar>` & delegated aliases (`<chord>`, `grace-*`)
         if Some(id) == self.vocab.partial_bar_id {
-            if !self.state.ms.is_safe_span_mode() || self.state.ms.has_open_tuplet() {
+            if !self.state.ms.is_safe_span_mode()
+                || (!self.opts.syntax_only && self.state.ms.has_open_tuplet())
+            {
                 return Err(format!(
                     "<partial_bar> not allowed in mode {:?}",
                     self.state.ms.mode
                 ));
+            }
+            if self.opts.syntax_only {
+                self.state.ms.clear_open_tuplet();
             }
             if matches!(
                 self.state.ms.mode,
@@ -6052,11 +6071,16 @@ impl BekernFsa {
 
         // 6b. Phase-6/7/8/9 v4 & v5 structured openers & tokens
         if Some(id) == self.vocab.bar_mid_id {
-            if !self.state.ms.is_safe_span_mode() || self.state.ms.has_open_tuplet() {
+            if !self.state.ms.is_safe_span_mode()
+                || (!self.opts.syntax_only && self.state.ms.has_open_tuplet())
+            {
                 return Err(format!(
                     "<bar-mid> not allowed in mode {:?}",
                     self.state.ms.mode
                 ));
+            }
+            if self.opts.syntax_only {
+                self.state.ms.clear_open_tuplet();
             }
             if matches!(
                 self.state.ms.mode,
@@ -7278,8 +7302,11 @@ impl BekernFsa {
         self.state.ms.close_header_on_measure_start();
 
         if (f & TF_BAR_LIKE) != 0 {
-            if self.state.ms.has_open_tuplet() {
+            if !self.opts.syntax_only && self.state.ms.has_open_tuplet() {
                 return Err(format!("unclosed tuplet before bar marker {tok:?}"));
+            }
+            if self.opts.syntax_only {
+                self.state.ms.clear_open_tuplet();
             }
             if !self.opts.syntax_only && self.opts.strict {
                 let len_rec = self.state.ms.recent.len();
@@ -7410,8 +7437,11 @@ impl BekernFsa {
         }
 
         if (f & TF_STAFF_SEP) != 0 {
-            if self.state.ms.has_open_tuplet() {
+            if !self.opts.syntax_only && self.state.ms.has_open_tuplet() {
                 return Err("unclosed tuplet before <staff>".to_string());
+            }
+            if self.opts.syntax_only {
+                self.state.ms.clear_open_tuplet();
             }
             let max_seps = if self.opts.syntax_only {
                 let decl = if self.state.sys_staff_defs > 0 {
@@ -7469,8 +7499,11 @@ impl BekernFsa {
         }
 
         if (f & TF_VOICE) != 0 {
-            if self.state.ms.has_open_tuplet() {
+            if !self.opts.syntax_only && self.state.ms.has_open_tuplet() {
                 return Err(format!("unclosed tuplet before voice marker {tok:?}"));
+            }
+            if self.opts.syntax_only {
+                self.state.ms.clear_open_tuplet();
             }
             let n = self.vocab.voice_num[id];
             if !self.opts.syntax_only {
@@ -8557,7 +8590,7 @@ impl BekernFsa {
             MusicMode::RestTail => false,
             _ => self.state.ms.seg_last[self.state.ms.seg],
         };
-        let open_tup = self.state.ms.has_open_tuplet();
+        let open_tup = !self.opts.syntax_only && self.state.ms.has_open_tuplet();
         let in_full_hdr = self.in_full_header();
 
         if sys_capped || bar_tok_capped {
@@ -10402,5 +10435,133 @@ mod tests {
         );
         fsa.step_token("str-6").unwrap();
         fsa.step_token("bar").unwrap();
+    }
+
+    #[test]
+    fn sys2_staff_expansion_and_syntax_only_tuplet_auto_close() {
+        // 1. System 1 has 2 staves, System 2 expands to 3 staves (Aloha Oe pattern)
+        let mut vocab: Vec<String> = vec![
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<sys>",
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "clef-F-4",
+            "key+0",
+            "time-4-4",
+            "<staff>",
+            "voice-1",
+            "voice-2",
+            "tup-open",
+            ":",
+            "2",
+            "3",
+            "eighth",
+            "16th",
+            "C",
+            "4",
+            "5",
+            "whole",
+            "bar",
+            "bar-light-heavy",
+            "tup-close",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let idx =
+            VocabIndex::from_tokens(&vocab.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        let mut fsa = BekernFsa::new(
+            Arc::clone(&idx),
+            FsaOptions {
+                syntax_only: true,
+                ..Default::default()
+            },
+        );
+        for t in [
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "<part>",
+            "<staff-def>",
+            "clef-F-4",
+            "key+0",
+            "time-4-4",
+            "whole",
+            "C",
+            "4",
+            "<staff>",
+            "whole",
+            "C",
+            "3",
+            "bar",
+            "<sys>",
+        ] {
+            if t == "3" {
+                fsa.step_token("4").unwrap();
+            } else {
+                fsa.step_token(t).unwrap();
+            }
+        }
+        // System 2 adds a 3rd <part> + <staff-def> + <staff>
+        for t in [
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "<part>",
+            "<staff-def>",
+            "clef-F-4",
+            "whole",
+            "C",
+            "4",
+            "<staff>",
+            "whole",
+            "C",
+            "4",
+            "<staff>",
+            "whole",
+            "C",
+            "4",
+            "bar",
+        ] {
+            fsa.step_token(t).unwrap();
+        }
+
+        // 2. Debussy nested tuplet auto-close on voice-2 / <staff> / bar when syntax_only=true
+        for t in [
+            "voice-1", "tup-open", "3", ":", "2", "eighth", "C", "5", "tup-open", "3", ":", "2",
+            "16th", "C", "5", "tup-close",
+        ] {
+            fsa.step_token(t).unwrap();
+        }
+        let voice2_id = idx.id_of("voice-2").unwrap();
+        let staff_id = idx.id_of("<staff>").unwrap();
+        let bar_id = idx.id_of("bar").unwrap();
+        let allowed = fsa.allowed_ids(&DecodeSelectOptions::default());
+        assert!(allowed.contains(&voice2_id));
+        assert!(allowed.contains(&staff_id));
+        assert!(allowed.contains(&bar_id));
+        fsa.step_token("voice-2").unwrap();
+        fsa.step_token("whole").unwrap();
+        fsa.step_token("C").unwrap();
+        fsa.step_token("4").unwrap();
+        fsa.step_token("<staff>").unwrap();
+        fsa.step_token("whole").unwrap();
+        fsa.step_token("C").unwrap();
+        fsa.step_token("4").unwrap();
+        fsa.step_token("bar").unwrap();
+        assert!(fsa.can_emit_eos(None, None));
+        vocab.clear();
     }
 }

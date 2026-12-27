@@ -40,16 +40,28 @@ fn wasm_resolves_non_generic_part_names_across_all_entrypoints() {
         "expected alto sax instrumentId in mscx:\n{}",
         contents.mscx
     );
+    // Zero-Computer-Parsing OCR rule: <schema:full> preserves model-emitted <transpose>
+    // (here absent) rather than fabricating pitch transpositions from <part_name> OCR text.
     assert!(
-        contents
+        !contents
             .mscx
-            .contains("<transposeChromatic>-9</transposeChromatic>"),
-        "expected alto sax transposition in mscx:\n{}",
+            .contains("<transposeChromatic>"),
+        "must not synthesize transpose from <part_name> on <schema:full>:\n{}",
         contents.mscx
     );
     assert!(xml.contains("<instrument-sound>wind.flutes.flute</instrument-sound>"));
     assert!(xml.contains("<midi-program>74</midi-program>"));
-    assert!(xml.contains("<chromatic>-9</chromatic>"));
+    assert!(!xml.contains("<transpose>"));
+
+    // Explicit model-emitted <transpose> in <schema:full> IS preserved alongside OCR metadata.
+    let explicit_tr = "<schema:full> <part> <part_name> Flute </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 \
+                       <part> <part_name> Alto Sax </text_span> <staff-def> lines-5 clef-G-2 key+3 <transpose> -5 -9 \
+                       voice-1 whole C 5 <staff> voice-1 whole A 4 bar-light-heavy";
+    let (_mscz_tr, xml_tr) =
+        compile_bekern_to_mscz_and_musicxml(explicit_tr, Some("WASM Band Explicit"))
+            .expect("fused compile with explicit transpose");
+    assert!(xml_tr.contains("<chromatic>-9</chromatic>"));
+    assert!(xml_tr.contains("<instrument-sound>wind.reed.saxophone.alto</instrument-sound>"));
 
     let mscz_only = compile_bekern_to_mscz(bekern, Some("WASM Band")).expect("mscz compile");
     assert_eq!(read_mscz(&mscz_only).unwrap().mscx, contents.mscx);

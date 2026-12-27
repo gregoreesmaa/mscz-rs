@@ -847,16 +847,53 @@ fn is_generic_part_name(name: &str) -> bool {
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn resolve_named_instruments(decoded: &mut crate::ScoreInput) {
-    if decoded.parts.iter().any(|p| !is_generic_part_name(&p.name)) {
-        let _ = resolve_score_instruments(decoded, &[]);
+fn bekern_text_has_schema_full(bekern_text: &str) -> bool {
+    bekern_text
+        .split_whitespace()
+        .take(64)
+        .any(|t| t == "<schema:full>")
+}
+
+fn resolve_named_instruments(decoded: &mut crate::ScoreInput, preserve_schema_transpose: bool) {
+    if !decoded.parts.iter().any(|p| !is_generic_part_name(&p.name)) {
+        return;
+    }
+    let saved_transposes: Option<Vec<Option<(Option<(i32, i32)>, Option<i32>)>>> =
+        preserve_schema_transpose.then(|| {
+            decoded
+                .parts
+                .iter()
+                .map(|p| {
+                    p.full
+                        .as_deref()
+                        .map(|f| (f.transpose, f.transpose_octave))
+                })
+                .collect()
+        });
+    let _ = resolve_score_instruments(decoded, &[]);
+    if let Some(saved) = saved_transposes {
+        for (part, prev) in decoded.parts.iter_mut().zip(saved) {
+            if let Some(ext) = part.full.as_deref_mut() {
+                match prev {
+                    Some((tr, oct)) => {
+                        ext.transpose = tr;
+                        ext.transpose_octave = oct;
+                    }
+                    None => {
+                        ext.transpose = None;
+                        ext.transpose_octave = None;
+                    }
+                }
+            }
+        }
     }
 }
 
 fn compile_decoded_to_mscz_and_musicxml(
     mut decoded: crate::ScoreInput,
+    preserve_schema_transpose: bool,
 ) -> Result<(Vec<u8>, String), String> {
-    resolve_named_instruments(&mut decoded);
+    resolve_named_instruments(&mut decoded, preserve_schema_transpose);
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
         let mscx = to_empty_mscx_with_meta(title_str, &decoded);
@@ -886,7 +923,7 @@ pub fn compile_bekern_to_mscz_and_musicxml(
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
-    compile_decoded_to_mscz_and_musicxml(decoded)
+    compile_decoded_to_mscz_and_musicxml(decoded, bekern_text_has_schema_full(&cleaned))
 }
 
 /// Lenient counterpart to [`compile_bekern_to_mscz_and_musicxml`]: decodes directly
@@ -931,7 +968,7 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata(
         decode::decode_bekern_unmerged(&cleaned)?
     };
     metadata.apply_to(&mut decoded);
-    compile_decoded_to_mscz_and_musicxml(decoded)
+    compile_decoded_to_mscz_and_musicxml(decoded, bekern_text_has_schema_full(bekern_text))
 }
 
 /// Validate `bekern+` syntax by running `stitch_uni_bekern`,
@@ -960,7 +997,7 @@ pub fn compile_bekern_to_mscz(bekern_text: &str, title: Option<&str>) -> Result<
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
-    resolve_named_instruments(&mut decoded);
+    resolve_named_instruments(&mut decoded, bekern_text_has_schema_full(&cleaned));
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
         let mscx = to_empty_mscx_with_meta(title_str, &decoded);
@@ -1000,7 +1037,7 @@ pub fn compile_bekern_to_mscz_with_meta(
         let hints: Vec<&str> = hint_opt.into_iter().collect();
         let _ = resolve_score_instruments(&mut decoded, &hints);
     } else {
-        resolve_named_instruments(&mut decoded);
+        resolve_named_instruments(&mut decoded, bekern_text_has_schema_full(&cleaned));
     }
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
@@ -1026,7 +1063,7 @@ pub fn compile_bekern_to_musicxml(
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         decoded.title = Some(t.to_string());
     }
-    resolve_named_instruments(&mut decoded);
+    resolve_named_instruments(&mut decoded, bekern_text_has_schema_full(&cleaned));
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
         return Ok(to_empty_musicxml_with_meta(title_str, &decoded));
@@ -1369,7 +1406,7 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2(
         decode::decode_bekern_unmerged_with_map(&cleaned)?
     };
     metadata.apply_to(&mut decoded);
-    resolve_named_instruments(&mut decoded);
+    resolve_named_instruments(&mut decoded, bekern_text_has_schema_full(bekern_text));
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
         let mscx = to_empty_mscx_with_meta(title_str, &decoded);
@@ -3866,6 +3903,27 @@ mod tests {
         let (mscz, xml) = compile_bekern_to_mscz_and_musicxml(raw, Some("Full Multi")).unwrap();
         assert!(!has_errors(&validate_mscz(&mscz)));
         assert!(!has_errors(&validate_musicxml(&xml)));
+    }
+
+    #[test]
+    fn wasm_schema_full_never_injects_transpose_from_ocr_part_name() {
+        // Concert-pitch Clarinet without <transpose> in <schema:full> must keep written pitch
+        let clarinet_concert = "<schema:full> <part> <part_name> Clarinet </text_span> <staff-def> lines-5 clef-G-2 key+0 time-4-4 voice-1 whole C 5 bar-light-heavy";
+        let (_mscz, xml) =
+            compile_bekern_to_mscz_and_musicxml(clarinet_concert, Some("Concert Clarinet"))
+                .unwrap();
+        assert!(!xml.contains("<transpose>"), "unexpected transpose in: {xml}");
+        assert!(xml.contains("<instrument-sound>"));
+
+        // Explicit <transpose> from OMR on P1 + mislabeled P2 must preserve P1 and never fabricate P2 transpose
+        let weber_like = "<schema:full> <part> <part_name> Bb Clarinet </text_span> <staff-def> clef-G-2 key+0 time-4-4 <transpose> -1 -2 <part> <part_name> Bb Clarinet </text_span> <staff-def> clef-G-2 key-2 time-4-4 voice-1 whole C 5 <staff> voice-1 whole F 4 bar-light-heavy";
+        let (_mscz2, xml2, _meta2) = compile_bekern_to_mscz_and_musicxml_with_metadata_v2(
+            weber_like,
+            &ScoreMetadata::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(xml2.matches("<transpose>").count(), 1, "xml2:\n{xml2}");
     }
 
     #[test]
