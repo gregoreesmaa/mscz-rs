@@ -3946,6 +3946,44 @@ pub fn decode_bekern_with_errata_and_map(
     decode_inner(tokens, merge_ties, lenient, preserve_errata)
 }
 
+/// Parse a multirest measure count immediately following `<multirest>`.
+/// Accepts `multirest-<N>`, a bare positive integer token `<N>` (e.g. `4`,
+/// `3`, `12` from `fsa.rs` / v5 streams), or consecutive single-digit tokens
+/// (e.g. `1 6` -> `16`), clamped to `Score::MAX_MEASURES`.
+fn parse_multirest_count(rest: &[&str]) -> Option<(u32, usize)> {
+    let first = *rest.first()?;
+    if let Some(n) = first
+        .strip_prefix("multirest-")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return Some((n.min(crate::Score::MAX_MEASURES as u32), 1));
+    }
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if first.len() == 1 {
+        let mut val: u32 = 0;
+        let mut consumed = 0usize;
+        for &tok in rest.iter().take(4) {
+            if tok.len() != 1 || !tok.as_bytes()[0].is_ascii_digit() {
+                break;
+            }
+            val = val
+                .saturating_mul(10)
+                .saturating_add((tok.as_bytes()[0] - b'0') as u32);
+            consumed += 1;
+        }
+        return (consumed > 0 && val >= 1)
+            .then(|| (val.min(crate::Score::MAX_MEASURES as u32), consumed));
+    }
+    first
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .map(|n| (n.min(crate::Score::MAX_MEASURES as u32), 1))
+}
+
 /// Shared decode core: `merge_ties` selects the note-list semantics
 /// ([`decode_bekern`]) vs the notation-faithful semantics
 /// ([`decode_bekern_unmerged`]); `lenient` enables loss-tolerant recovery;
@@ -5941,20 +5979,15 @@ fn decode_inner(
             continue;
         }
         if t == "<multirest>" {
-            if let Some(n) = toks
-                .get(i + 1)
-                .and_then(|s| s.strip_prefix("multirest-"))
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|&n| n >= 1)
-                .map(|n| n.min(crate::Score::MAX_MEASURES as u32))
-            {
+            if let Some((n, consumed)) = parse_multirest_count(&toks[i + 1..]) {
                 cur_measure_multirest = Some(n);
                 attr_for(&mut measure_attrs, measure + 1)
                     .full
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
                     .multirest = Some(n);
-                i += 2;
+                i += 1 + consumed;
             } else {
+                cur_measure_multirest = Some(1);
                 attr_for(&mut measure_attrs, measure + 1)
                     .full
                     .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
@@ -15234,6 +15267,91 @@ mod tests {
             xml4.contains("<step>G</step><octave>3</octave>"),
             "multi-staff trailing bar must preserve G3 note:\n{xml4}"
         );
+    }
+
+    #[test]
+    fn multirest_accepts_bare_integer_and_prefixed_counts() {
+        // Bare integer counts (`<multirest> 4 bar`, `<multirest> 3 bar`, `<multirest> 12 bar`,
+        // `<multirest> 1 6 bar`) must expand N backing measures and emit `<multiple-rest>N</multiple-rest>`
+        // identically to `<multirest> multirest-N bar`, with zero lenient warnings.
+        for (stream, expected_mr_tag, expected_measures) in [
+            (
+                "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 <multirest> 4 bar",
+                "<multiple-rest>4</multiple-rest>",
+                4usize,
+            ),
+            (
+                "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 <multirest> 3 bar",
+                "<multiple-rest>3</multiple-rest>",
+                3usize,
+            ),
+            (
+                "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 <multirest> 12 bar",
+                "<multiple-rest>12</multiple-rest>",
+                12usize,
+            ),
+            (
+                "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 <multirest> 1 6 bar",
+                "<multiple-rest>16</multiple-rest>",
+                16usize,
+            ),
+            (
+                "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 <multirest> multirest-4 bar",
+                "<multiple-rest>4</multiple-rest>",
+                4usize,
+            ),
+        ] {
+            let dec_strict = super::decode_bekern_unmerged(stream).expect("strict decode");
+            let (sc_strict, _) = crate::parse_score(&dec_strict).expect("parse strict");
+            let xml_strict = crate::to_musicxml(&sc_strict, &mut crate::LossTable::default());
+            assert!(
+                xml_strict.contains(expected_mr_tag),
+                "missing {expected_mr_tag} for {stream}:\n{xml_strict}"
+            );
+            assert_eq!(
+                xml_strict.matches("<measure ").count(),
+                expected_measures,
+                "strict measure count mismatch for {stream}:\n{xml_strict}"
+            );
+
+            let (dec_lenient, warns) =
+                super::decode_bekern_unmerged_lenient(stream).expect("lenient decode");
+            assert!(
+                warns.is_empty(),
+                "unexpected warnings {warns:?} for {stream}"
+            );
+            let (sc_lenient, _) = crate::parse_score(&dec_lenient).expect("parse lenient");
+            let xml_lenient = crate::to_musicxml(&sc_lenient, &mut crate::LossTable::default());
+            assert!(
+                xml_lenient.contains(expected_mr_tag),
+                "missing {expected_mr_tag} (lenient) for {stream}:\n{xml_lenient}"
+            );
+            assert_eq!(
+                xml_lenient.matches("<measure ").count(),
+                expected_measures,
+                "lenient measure count mismatch for {stream}:\n{xml_lenient}"
+            );
+        }
+
+        // Combined stream matching NorthStar single-multirest layout (notes + 4-bar + 3-bar multirests = 16 bars).
+        let combined = concat!(
+            "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ",
+            "whole C 4 bar whole D 4 bar <multirest> 4 bar ",
+            "whole E 4 bar whole F 4 bar <multirest> 3 bar ",
+            "whole G 4 bar whole A 4 bar whole B 4 bar whole C 5 bar whole D 5 bar"
+        );
+        let (dec_comb, warns_comb) =
+            super::decode_bekern_unmerged_lenient(combined).expect("decode combined");
+        assert!(warns_comb.is_empty(), "combined warnings: {warns_comb:?}");
+        let (sc_comb, _) = crate::parse_score(&dec_comb).expect("parse combined");
+        let xml_comb = crate::to_musicxml(&sc_comb, &mut crate::LossTable::default());
+        assert_eq!(
+            xml_comb.matches("<measure ").count(),
+            16,
+            "expected 16 measures:\n{xml_comb}"
+        );
+        assert!(xml_comb.contains("<multiple-rest>4</multiple-rest>"));
+        assert!(xml_comb.contains("<multiple-rest>3</multiple-rest>"));
     }
 
     #[test]
