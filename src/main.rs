@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use mscz::{
     bekern::{to_bekern, to_bekern_full, to_bekern_v2, to_bekern_v4, to_bekern_v5},
-    decode::{decode_bekern, decode_bekern_unmerged, decode_bekern_with_errata},
+    decode::{decode_bekern_with_decode_options, DecodeOptions},
     example_input, has_errors,
     instrument::{apply_part_names, resolve_score_instruments},
     is_empty_score_input,
@@ -234,6 +234,10 @@ struct BekernDecodeArgs {
     /// Explicitly run opt-in instrument registry & concert-pitch resolution on existing part names.
     #[arg(long, default_value_t = false)]
     infer_instruments: bool,
+    /// Opt-in `iter47+` learned-first decode mode: bypass post-hoc model-masking
+    /// repair heuristics while preserving pure MusicXML serialization invariants.
+    #[arg(long, default_value_t = false)]
+    pub learned_first_v47: bool,
 }
 
 #[derive(Args, Debug)]
@@ -270,6 +274,10 @@ struct Bekern2MusicxmlArgs {
     /// Explicitly run opt-in instrument registry & concert-pitch resolution on existing part names.
     #[arg(long, default_value_t = false)]
     infer_instruments: bool,
+    /// Opt-in `iter47+` learned-first decode mode: bypass post-hoc model-masking
+    /// repair heuristics while preserving pure MusicXML serialization invariants.
+    #[arg(long, default_value_t = false)]
+    pub learned_first_v47: bool,
 }
 
 #[derive(Args, Debug)]
@@ -498,28 +506,50 @@ fn apply_instrument_options(
     }
 }
 
+/// Decode a `beKern+` CLI input stream using [`DecodeOptions`] and emit lenient
+/// recovery warnings when `lenient` is enabled.
+fn decode_bekern_cli_input(
+    text: &str,
+    input_path: &Path,
+    merge_ties: bool,
+    lenient: bool,
+    preserve_errata: bool,
+    learned_first_v47: bool,
+) -> Result<ScoreInput, Err> {
+    let opts = DecodeOptions {
+        merge_ties,
+        lenient,
+        preserve_errata: if lenient { preserve_errata } else { true },
+        learned_first_v47,
+    };
+    let (decoded, warnings) = decode_bekern_with_decode_options(text, opts)
+        .map_err(|e| format!("{}: {e}", input_path.display()))?;
+    if lenient && !warnings.is_empty() {
+        eprintln!(
+            "warning: lenient decode recovered {} issue(s) (malformed_headers={}, unclosed_spans={}, orphan_closers={}, skipped_tokens={})",
+            warnings.total(),
+            warnings.malformed_headers,
+            warnings.unclosed_spans,
+            warnings.orphan_closers,
+            warnings.skipped_tokens
+        );
+    }
+    Ok(decoded)
+}
+
 fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
     let text =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
     // Link-faithful decode: the strict-xml oracle compares tie
     // segments, so every tie link must render as its own note.
-    let mut input = if a.lenient {
-        let (decoded, warnings) = decode_bekern_with_errata(&text, false, true, a.preserve_errata)
-            .map_err(|e| format!("{}: {e}", a.input.display()))?;
-        if !warnings.is_empty() {
-            eprintln!(
-                "warning: lenient decode recovered {} issue(s) (malformed_headers={}, unclosed_spans={}, orphan_closers={}, skipped_tokens={})",
-                warnings.total(),
-                warnings.malformed_headers,
-                warnings.unclosed_spans,
-                warnings.orphan_closers,
-                warnings.skipped_tokens
-            );
-        }
-        decoded
-    } else {
-        decode_bekern_unmerged(&text).map_err(|e| format!("{}: {e}", a.input.display()))?
-    };
+    let mut input = decode_bekern_cli_input(
+        &text,
+        &a.input,
+        false,
+        a.lenient,
+        a.preserve_errata,
+        a.learned_first_v47,
+    )?;
     apply_instrument_options(
         &mut input,
         a.part_names.as_deref(),
@@ -812,23 +842,14 @@ fn cmd_split(a: &SplitArgs) -> Result<(), Err> {
 fn cmd_bekern_decode(a: &BekernDecodeArgs) -> Result<(), Err> {
     let text =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
-    let mut score = if a.lenient {
-        let (decoded, warnings) = decode_bekern_with_errata(&text, true, true, a.preserve_errata)
-            .map_err(|e| format!("{}: {e}", a.input.display()))?;
-        if !warnings.is_empty() {
-            eprintln!(
-                "warning: lenient decode recovered {} issue(s) (malformed_headers={}, unclosed_spans={}, orphan_closers={}, skipped_tokens={})",
-                warnings.total(),
-                warnings.malformed_headers,
-                warnings.unclosed_spans,
-                warnings.orphan_closers,
-                warnings.skipped_tokens
-            );
-        }
-        decoded
-    } else {
-        decode_bekern(&text).map_err(|e| format!("{}: {e}", a.input.display()))?
-    };
+    let mut score = decode_bekern_cli_input(
+        &text,
+        &a.input,
+        true,
+        a.lenient,
+        a.preserve_errata,
+        a.learned_first_v47,
+    )?;
     apply_instrument_options(
         &mut score,
         a.part_names.as_deref(),
@@ -881,6 +902,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+    use mscz::decode::decode_bekern_unmerged;
 
     /// Two 4/4 bars: a chord tone, a cross-bar tie, and a half rest —
     /// exercises headers, voices, chords, ties, rests, and bars.
@@ -911,6 +933,7 @@ mod cli_tests {
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
+            learned_first_v47: false,
         })
         .expect("bekern2musicxml succeeds");
         (dir, out)
@@ -1026,6 +1049,7 @@ mod cli_tests {
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
+            learned_first_v47: false,
         })
         .expect("bekern2musicxml succeeds");
 
@@ -1067,6 +1091,7 @@ mod cli_tests {
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
+            learned_first_v47: false,
         })
         .expect_err("truncated stream must fail");
         assert!(
@@ -1104,6 +1129,7 @@ mod cli_tests {
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
+            learned_first_v47: false,
         })
         .expect("bekern2musicxml with lattice succeeds");
         let text = fs::read_to_string(out.join("page_lattice.json")).expect("sidecar written");
@@ -1141,6 +1167,7 @@ mod cli_tests {
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
+            learned_first_v47: false,
         })
         .expect_err("bad lattice must fail");
         assert!(
@@ -1165,6 +1192,7 @@ mod cli_tests {
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
+            learned_first_v47: false,
         })
         .expect("bekern2musicxml abstains cleanly on header-only zero-measure page");
         let empty_xml = fs::read_to_string(empty_out.join("blank.musicxml")).expect("read empty musicxml");
@@ -1189,6 +1217,7 @@ mod cli_tests {
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
+            learned_first_v47: false,
         })
         .expect("bekern2musicxml preserves all-bar-rest tacet measures");
         let tacet_xml = fs::read_to_string(tacet_out.join("tacet.musicxml")).expect("read tacet musicxml");
@@ -1216,6 +1245,7 @@ mod cli_tests {
             part_names: None,
             concert_pitch_hint: None,
             infer_instruments: false,
+            learned_first_v47: false,
         })
         .expect("lenient bekern2musicxml succeeds on noisy stream");
         let xml = fs::read_to_string(out.join("noisy.musicxml")).expect("read musicxml");
@@ -1427,5 +1457,155 @@ mod cli_tests {
             p2_bekern.starts_with("clef-F-4 key-2 time-3-4"),
             "page 2 must carry effective header at measure 3, got: {p2_bekern}"
         );
+    }
+
+    #[test]
+    fn bekern_cli_learned_first_v47_flag_parses_and_threads_decode_options() {
+        let cli_default = Cli::try_parse_from([
+            "mscz",
+            "bekern2musicxml",
+            "--input",
+            "in.txt",
+            "--out",
+            "out",
+        ])
+        .expect("parse bekern2musicxml default");
+        match cli_default.cmd {
+            Cmd::Bekern2Musicxml(a) => assert!(!a.learned_first_v47),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let cli_v47 = Cli::try_parse_from([
+            "mscz",
+            "bekern2musicxml",
+            "--input",
+            "in.txt",
+            "--out",
+            "out",
+            "--lenient",
+            "--learned-first-v47",
+        ])
+        .expect("parse bekern2musicxml --learned-first-v47");
+        match cli_v47.cmd {
+            Cmd::Bekern2Musicxml(a) => {
+                assert!(a.lenient);
+                assert!(a.learned_first_v47);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let cli_dec_default = Cli::try_parse_from([
+            "mscz",
+            "bekern-decode",
+            "--input",
+            "in.txt",
+            "--out",
+            "out.json",
+        ])
+        .expect("parse bekern-decode default");
+        match cli_dec_default.cmd {
+            Cmd::BekernDecode(a) => assert!(!a.learned_first_v47),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let cli_dec_v47 = Cli::try_parse_from([
+            "mscz",
+            "bekern-decode",
+            "--input",
+            "in.txt",
+            "--out",
+            "out.json",
+            "--lenient",
+            "--learned-first-v47",
+        ])
+        .expect("parse bekern-decode --learned-first-v47");
+        match cli_dec_v47.cmd {
+            Cmd::BekernDecode(a) => {
+                assert!(a.lenient);
+                assert!(a.learned_first_v47);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        // Stream with +1 staff overflow where legacy mode (learned_first_v47=false)
+        // collapses to 2 parts while learned_first_v47=true preserves 3 parts.
+        let plus1_overflow = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            voice-1 whole D 5 <staff> voice-1 whole D 3 <staff> voice-1 whole G 2 bar \
+            voice-1 whole E 5 <staff> voice-1 whole E 3 bar \
+            voice-1 whole F 5 <staff> voice-1 whole F 3 bar";
+
+        let dir = scratch_dir("learned-first-v47");
+        let input = dir.join("overflow-bekern.txt");
+        fs::write(&input, plus1_overflow).expect("write overflow fixture");
+
+        let out_legacy = dir.join("out_legacy");
+        cmd_bekern2musicxml(&Bekern2MusicxmlArgs {
+            input: input.clone(),
+            out: out_legacy.clone(),
+            stem: Some("ov".to_string()),
+            lattice_in: None,
+            lenient: true,
+            preserve_errata: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
+            learned_first_v47: false,
+        })
+        .expect("legacy bekern2musicxml succeeds");
+        let xml_legacy = fs::read_to_string(out_legacy.join("ov.musicxml")).expect("legacy xml");
+        assert_eq!(xml_legacy.matches("<score-part ").count(), 2);
+
+        let out_v47 = dir.join("out_v47");
+        cmd_bekern2musicxml(&Bekern2MusicxmlArgs {
+            input: input.clone(),
+            out: out_v47.clone(),
+            stem: Some("ov".to_string()),
+            lattice_in: None,
+            lenient: true,
+            preserve_errata: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
+            learned_first_v47: true,
+        })
+        .expect("learned_first_v47 bekern2musicxml succeeds");
+        let xml_v47 = fs::read_to_string(out_v47.join("ov.musicxml")).expect("v47 xml");
+        assert_eq!(xml_v47.matches("<score-part ").count(), 3);
+
+        let json_legacy = dir.join("dec_legacy.json");
+        cmd_bekern_decode(&BekernDecodeArgs {
+            input: input.clone(),
+            out: json_legacy.clone(),
+            lenient: true,
+            preserve_errata: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
+            learned_first_v47: false,
+        })
+        .expect("legacy bekern-decode succeeds");
+        let score_legacy: ScoreInput =
+            serde_json::from_str(&fs::read_to_string(&json_legacy).expect("read legacy json"))
+                .expect("parse legacy json");
+        assert_eq!(score_legacy.parts.len(), 2);
+
+        let json_v47 = dir.join("dec_v47.json");
+        cmd_bekern_decode(&BekernDecodeArgs {
+            input,
+            out: json_v47.clone(),
+            lenient: true,
+            preserve_errata: false,
+            part_names: None,
+            concert_pitch_hint: None,
+            infer_instruments: false,
+            learned_first_v47: true,
+        })
+        .expect("learned_first_v47 bekern-decode succeeds");
+        let score_v47: ScoreInput =
+            serde_json::from_str(&fs::read_to_string(&json_v47).expect("read v47 json"))
+                .expect("parse v47 json");
+        assert_eq!(score_v47.parts.len(), 3);
     }
 }
