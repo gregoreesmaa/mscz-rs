@@ -21,6 +21,467 @@ use crate::{
     TimeSig, TimedEvent, SCORE_DIVISIONS,
 };
 
+fn written_dur_whole(token: &str) -> Option<(u128, u128)> {
+    match token {
+        "maxima" => Some((8, 1)),
+        "longa" => Some((4, 1)),
+        "breve" => Some((2, 1)),
+        "whole" => Some((1, 1)),
+        "half" => Some((1, 2)),
+        "quarter" => Some((1, 4)),
+        "eighth" => Some((1, 8)),
+        "16th" => Some((1, 16)),
+        "32nd" => Some((1, 32)),
+        "64th" => Some((1, 64)),
+        "128th" => Some((1, 128)),
+        "256th" => Some((1, 256)),
+        _ => None,
+    }
+}
+
+fn is_explicit_time_sig_token(t: &str) -> bool {
+    if matches!(
+        t,
+        "time-common" | "time-cut" | "time-senza-misura" | "time-open"
+    ) {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("time-") {
+        let mut p = rest.split('-');
+        return p.next().and_then(|s| s.parse::<u32>().ok()).is_some()
+            && p.next().and_then(|s| s.parse::<u32>().ok()).is_some()
+            && p.next().is_none();
+    }
+    false
+}
+
+/// Lightweight exact-rational pre-scan over `toks` (after `<staff-def>` headers)
+/// to infer an implicit opening meter for continuation pages where `!time_set`.
+/// Stops before any explicit mid-page `time-*` token or `<eos>`.
+fn prescan_implicit_time_sig(toks: &[&str], lenient: bool) -> Option<TimeSig> {
+    let mut measures: Vec<(u128, u128)> = Vec::new();
+    let mut cur_voices: Vec<(u128, u128)> = vec![(0, 1)];
+    let mut cur_spans: Vec<Vec<(u32, u32)>> = vec![Vec::new()];
+    let mut cur_pending_spans: Vec<(u32, u32)> = Vec::new();
+    let mut cur_seg: usize = 0;
+    let mut cur_max: (u128, u128) = (0, 1);
+    let mut cur_grace = false;
+    let mut cur_grace_run = false;
+    let mut cur_chord = false;
+
+    let flush_staff = |cur_voices: &mut Vec<(u128, u128)>,
+                       cur_spans: &mut Vec<Vec<(u32, u32)>>,
+                       cur_pending_spans: &mut Vec<(u32, u32)>,
+                       cur_max: &mut (u128, u128)| {
+        for &v in cur_voices.iter() {
+            if crate::rat_gt(v, *cur_max) {
+                *cur_max = v;
+            }
+        }
+        cur_voices.clear();
+        cur_voices.push((0, 1));
+        cur_spans.clear();
+        cur_spans.push(Vec::new());
+        cur_pending_spans.clear();
+    };
+
+    let apply_dur = |base: (u128, u128), dots: u32, spans: &[(u32, u32)]| -> (u128, u128) {
+        let d = dots.min(8);
+        let dot_num = (1u128 << (d + 1)) - 1;
+        let dot_den = 1u128 << d;
+        let mut num = base.0.saturating_mul(dot_num);
+        let mut den = base.1.saturating_mul(dot_den);
+        for &(a, n) in spans {
+            if a == 0 || n == 0 {
+                continue;
+            }
+            let (Some(nn), Some(nd)) = (num.checked_mul(n as u128), den.checked_mul(a as u128))
+            else {
+                return (0, 1);
+            };
+            let r = crate::rat_reduce(nn, nd);
+            num = r.0;
+            den = r.1;
+        }
+        crate::rat_reduce(num, den)
+    };
+
+    let skip_pitch_accs = |toks: &[&str], idx: &mut usize| {
+        while let Some(&tok) = toks.get(*idx) {
+            if matches!(
+                tok,
+                "acc-caut"
+                    | "acc-paren"
+                    | "acc-bracket"
+                    | "acc-ficta"
+                    | "acc-edit"
+                    | "q#"
+                    | "qb"
+                    | "3q#"
+                    | "3qb"
+                    | "a1-up"
+                    | "a1-dn"
+                    | "a-1-up"
+                    | "a-1-dn"
+                    | "a0-up"
+                    | "a0-dn"
+                    | "a2-up"
+                    | "a2-dn"
+                    | "a-2-up"
+                    | "a-2-dn"
+                    | "a0#"
+                    | "a0b"
+            ) || (tok.starts_with('a') && tok[1..].parse::<i32>().is_ok())
+            {
+                *idx += 1;
+            } else {
+                break;
+            }
+        }
+    };
+
+    let mut j = 0usize;
+    while j < toks.len() {
+        let tk = toks[j];
+        if tk == "<eos>" {
+            break;
+        }
+        if is_explicit_time_sig_token(tk) {
+            break;
+        }
+        if tk == "<score_meta>" {
+            j += 1;
+            while let Some(&t) = toks.get(j) {
+                j += 1;
+                if t == "</score_meta>" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if tk == "<txt>" {
+            if let Some(rel) = toks[j + 1..].iter().position(|&t| {
+                t == "</txt>"
+            }) {
+                let end = j + 1 + rel;
+                let crossed_boundary = toks[j + 1..end]
+                    .iter()
+                    .any(|&t| matches!(t, "<sys>" | "<page>" | "<eos>"));
+                if !crossed_boundary {
+                    j = end + 1;
+                    continue;
+                }
+            }
+            j += 1;
+            continue;
+        }
+        if matches!(
+            tk,
+            "<text_span>"
+                | "<tempo>"
+                | "<dir>"
+                | "<reh>"
+                | "<harm>"
+                | "<fb>"
+                | "<numeral>"
+                | "<part_name>"
+        ) {
+            if span_has_closer_before_boundary(toks, j + 1) {
+                j += 1;
+                while let Some(&t) = toks.get(j) {
+                    j += 1;
+                    if t == "</text_span>" {
+                        break;
+                    }
+                }
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if matches!(
+            tk,
+            "<fret-grid>"
+                | "<tempo-eq>"
+                | "key-custom-open"
+                | "volta-open"
+                | "<harm-open>"
+                | "<tempo-open>"
+        ) {
+            let closer = match tk {
+                "<fret-grid>" => "</fret-grid>",
+                "<tempo-eq>" => "</tempo-eq>",
+                "key-custom-open" => "key-custom-close",
+                "volta-open" => "volta-close",
+                "<harm-open>" => "<harm-close>",
+                _ => "<tempo-close>",
+            };
+            j += 1;
+            while let Some(&t) = toks.get(j) {
+                j += 1;
+                if t == closer {
+                    break;
+                }
+            }
+            continue;
+        }
+        if tk == "<caut>" || tk == "<bar-mid>" {
+            j += 1;
+            if let Some(&nt) = toks.get(j) {
+                if nt == "time-open" || nt == "key-custom-open" {
+                    let closer = if nt == "time-open" {
+                        "time-close"
+                    } else {
+                        "key-custom-close"
+                    };
+                    j += 1;
+                    while let Some(&t) = toks.get(j) {
+                        j += 1;
+                        if t == closer {
+                            break;
+                        }
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        if is_barline_token(tk) {
+            flush_staff(
+                &mut cur_voices,
+                &mut cur_spans,
+                &mut cur_pending_spans,
+                &mut cur_max,
+            );
+            if cur_max.0 > 0 {
+                measures.push(cur_max);
+            }
+            cur_max = (0, 1);
+            cur_seg = 0;
+            cur_grace = false;
+            cur_grace_run = false;
+            cur_chord = false;
+            j += 1;
+            continue;
+        }
+        if tk == "<staff>" {
+            flush_staff(
+                &mut cur_voices,
+                &mut cur_spans,
+                &mut cur_pending_spans,
+                &mut cur_max,
+            );
+            cur_seg = 0;
+            cur_grace = false;
+            cur_grace_run = false;
+            cur_chord = false;
+            j += 1;
+            continue;
+        }
+        if tk == "<sys>" || tk == "<page>" {
+            cur_grace = false;
+            cur_grace_run = false;
+            cur_chord = false;
+            j += 1;
+            continue;
+        }
+        if tk == "<brest>" {
+            cur_grace = false;
+            cur_grace_run = false;
+            cur_chord = false;
+            j += 1;
+            if toks.get(j).and_then(|s| s.parse::<u32>().ok()).is_some() {
+                j += 1;
+            }
+            continue;
+        }
+        if tk == "bar-rest" || tk == "bar-rest-hidden" {
+            cur_grace = false;
+            cur_grace_run = false;
+            cur_chord = false;
+            j += 1;
+            continue;
+        }
+        if let Some(rest) = tk.strip_prefix("voice-") {
+            if let Ok(n) = rest.parse::<usize>() {
+                if (1..=MAX_VOICES).contains(&n) {
+                    cur_seg = n - 1;
+                    while cur_voices.len() <= cur_seg {
+                        cur_voices.push((0, 1));
+                    }
+                    while cur_spans.len() <= cur_seg {
+                        cur_spans.push(Vec::new());
+                    }
+                }
+            }
+            j += 1;
+            continue;
+        }
+        if matches!(
+            tk,
+            "grace" | "grace-slash" | "grace-after" | "grace-after-slash"
+        ) {
+            cur_grace = true;
+            j += 1;
+            continue;
+        }
+        if tk == "chord" || tk == "<chord>" {
+            cur_chord = true;
+            j += 1;
+            continue;
+        }
+        if let Some(rest) = tk.strip_prefix("tuplet-start-") {
+            let mut p = rest.split('-');
+            if let (Some(a), Some(n)) = (
+                p.next().and_then(|s| s.parse::<u32>().ok()),
+                p.next().and_then(|s| s.parse::<u32>().ok()),
+            ) {
+                if (1..=MAX_TUPLET_RATIO).contains(&a) && (1..=MAX_TUPLET_RATIO).contains(&n) {
+                    cur_pending_spans.push((a, n));
+                }
+            }
+            j += 1;
+            continue;
+        }
+        if let Some(rest) = tk.strip_prefix("tup-open-") {
+            if let Some((a, n)) = rest.split_once(':').and_then(|(a_s, n_s)| {
+                let a = a_s
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v))?;
+                let n = n_s
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v))?;
+                Some((a, n))
+            }) {
+                cur_pending_spans.push((a, n));
+            }
+            j += 1;
+            continue;
+        }
+        if tk == "tup-open" {
+            let raw_a = toks.get(j + 1).and_then(|s| s.parse::<u32>().ok());
+            let has_sep = matches!(toks.get(j + 2).copied(), Some(":" | "/"));
+            let n_off = if has_sep { 3 } else { 2 };
+            let raw_n = toks.get(j + n_off).and_then(|s| s.parse::<u32>().ok());
+            if let (Some(a), Some(n)) = (
+                raw_a.filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v)),
+                raw_n.filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v)),
+            ) {
+                cur_pending_spans.push((a, n));
+                j += n_off + 1;
+            } else if lenient {
+                j += 1;
+            } else {
+                j += 1;
+            }
+            continue;
+        }
+        if tk == "tuplet-stop" || tk == "tup-close" {
+            cur_spans[cur_seg].pop();
+            j += 1;
+            continue;
+        }
+        if tk == "rest" || tk == "rest-hidden" {
+            let is_chord = cur_chord;
+            cur_chord = false;
+            let is_grace = if is_chord {
+                cur_grace_run
+            } else {
+                let g = cur_grace;
+                cur_grace = false;
+                cur_grace_run = g;
+                g
+            };
+            j += 1;
+            if toks
+                .get(j)
+                .is_some_and(|s| matches!(*s, "A" | "B" | "C" | "D" | "E" | "F" | "G"))
+                && toks
+                    .get(j + 1)
+                    .and_then(|o| o.parse::<i32>().ok())
+                    .is_some()
+                && toks.get(j + 2).is_some_and(|d| written_dur_whole(d).is_some())
+            {
+                j += 2;
+            }
+            let Some(base) = toks.get(j).and_then(|d| written_dur_whole(d)) else {
+                continue;
+            };
+            j += 1;
+            let mut dots = 0u32;
+            while toks.get(j) == Some(&"dot") {
+                dots += 1;
+                j += 1;
+            }
+            if !is_chord {
+                cur_spans[cur_seg].append(&mut cur_pending_spans);
+                if !is_grace {
+                    let dur = apply_dur(base, dots, &cur_spans[cur_seg]);
+                    cur_voices[cur_seg] = crate::rat_add(cur_voices[cur_seg], dur);
+                }
+            }
+            continue;
+        }
+        if let Some(base) = written_dur_whole(tk) {
+            let is_chord = cur_chord;
+            cur_chord = false;
+            let is_grace = if is_chord {
+                cur_grace_run
+            } else {
+                let g = cur_grace;
+                cur_grace = false;
+                cur_grace_run = g;
+                g
+            };
+            j += 1;
+            if toks
+                .get(j)
+                .is_some_and(|s| matches!(*s, "A" | "B" | "C" | "D" | "E" | "F" | "G"))
+                && toks
+                    .get(j + 1)
+                    .and_then(|o| o.parse::<i32>().ok())
+                    .is_some()
+            {
+                j += 2;
+                skip_pitch_accs(toks, &mut j);
+            }
+            let mut dots = 0u32;
+            while toks.get(j) == Some(&"dot") {
+                dots += 1;
+                j += 1;
+            }
+            if !is_chord {
+                cur_spans[cur_seg].append(&mut cur_pending_spans);
+                if !is_grace {
+                    let dur = apply_dur(base, dots, &cur_spans[cur_seg]);
+                    cur_voices[cur_seg] = crate::rat_add(cur_voices[cur_seg], dur);
+                }
+            }
+            continue;
+        }
+        if cur_chord && matches!(tk, "A" | "B" | "C" | "D" | "E" | "F" | "G") {
+            cur_chord = false;
+            j += 1;
+            continue;
+        }
+        j += 1;
+    }
+
+    flush_staff(
+        &mut cur_voices,
+        &mut cur_spans,
+        &mut cur_pending_spans,
+        &mut cur_max,
+    );
+    if cur_max.0 > 0 {
+        measures.push(cur_max);
+    }
+    crate::modal_measure_time_sig(&measures)
+}
+
 fn written_dur(token: &str) -> Option<f64> {
     match token {
         "maxima" => Some(32.0),
@@ -1159,7 +1620,7 @@ fn reconcile_tab_pitches_with_options(
             if note.rest {
                 continue;
             }
-            if !allow_heuristics && note.pitch.is_some() {
+            if !allow_heuristics && explicit_tuning.is_none() && note.pitch.is_some() {
                 continue;
             }
             if explicit_tuning.is_none()
@@ -4875,6 +5336,15 @@ fn decode_inner_toks(
                     );
                     initial_sys_staff_map = Some(sys0_map);
                 }
+            }
+        }
+    }
+
+    if !time_set {
+        if let Some(derived) = prescan_implicit_time_sig(&toks[i..], lenient) {
+            time = derived;
+            if initial_time_symbol.is_none() {
+                initial_time_symbol = Some("hidden");
             }
         }
     }
@@ -16001,6 +16471,94 @@ mod tests {
     }
 
     #[test]
+    fn tab_explicit_tuning_pitch_bijection_runs_under_learned_first_v47() {
+        let v47_strict = super::DecodeOptions {
+            learned_first_v47: true,
+            ..Default::default()
+        };
+        // Explicit `tuning-guitar-std` + `(str-6, fret-3)` overrides wrong `F 2` -> `G2`,
+        // while valid enharmonic spelling `Gb2` on `(str-6, fret-2)` is preserved.
+        let stream = "<schema:full> <part> <staff-def> lines-6 tuning-guitar-std clef-T-5 key+0 time-4-4 \
+            voice-1 quarter F 2 str-6 fret-3 quarter G 2 a-1 str-6 fret-2 bar";
+        let (dec, _) =
+            super::decode_bekern_with_decode_options(stream, v47_strict).expect("decode v47 TAB");
+        let pitches: Vec<Option<&str>> = dec.parts[0]
+            .notes
+            .iter()
+            .map(|n| n.pitch.as_deref())
+            .collect();
+        assert_eq!(
+            pitches,
+            vec![Some("G2"), Some("Gb2")],
+            "explicit tuning must enforce algebraic pitch bijection even when learned_first_v47=true"
+        );
+
+        // Untuned TAB under `learned_first_v47=true` keeps heuristic inference disabled.
+        let untuned = "<schema:full> <part> <staff-def> lines-6 clef-T-5 key+0 time-4-4 \
+            voice-1 quarter F 3 fret-2 str-4 bar";
+        let (dec_untuned, _) =
+            super::decode_bekern_with_decode_options(untuned, v47_strict).expect("decode untuned v47 TAB");
+        assert_eq!(dec_untuned.parts[0].notes[0].pitch.as_deref(), Some("F3"));
+    }
+
+    #[test]
+    fn implicit_continuation_meter_derives_5_4_and_preserves_explicit_errata() {
+        // Omitted `time-*` on a 5/4 continuation page derives `5/4` + `<time print-object="no">`
+        // with zero bogus 4/4 voice-wrapping.
+        let cont_5_4 = "<schema:full> <part> <staff-def> clef-G-2 key+0 \
+            voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 quarter G 4 bar \
+            voice-1 half A 4 half B 4 quarter C 5 bar";
+        let dec = super::decode_bekern_unmerged_lenient(cont_5_4)
+            .expect("decode implicit 5/4")
+            .0;
+        assert_eq!(
+            dec.time.map(|t| (t.beats, t.beat_type)),
+            Some((5, 4)),
+            "expected derived 5/4 meter"
+        );
+        assert_eq!(
+            dec.measure_attrs[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.time_symbol.as_deref()),
+            Some("hidden")
+        );
+        assert!(
+            dec.parts[0].notes.iter().all(|n| n.voice == 1),
+            "must not wrap 5/4 notes onto secondary voices: {:?}",
+            dec.parts[0].notes
+        );
+        let (score, mut losses) = crate::parse_score(&dec).expect("parse implicit 5/4");
+        let xml = crate::to_musicxml(&score, &mut losses);
+        assert!(
+            xml.contains("<time print-object=\"no\"><beats>5</beats><beat-type>4</beat-type></time>"),
+            "expected hidden 5/4 <time> in MusicXML:\n{xml}"
+        );
+
+        // Explicit `time-4-4` with 5 printed beats MUST stay verbatim (`beats=4, beat_type=4`).
+        let errata_4_4 = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 quarter G 4 bar";
+        let (dec_err, _) = super::decode_bekern_with_decode_options(
+            errata_4_4,
+            super::DecodeOptions {
+                preserve_errata: true,
+                lenient: true,
+                ..Default::default()
+            },
+        )
+        .expect("decode explicit 4/4 errata");
+        assert_eq!(dec_err.time.map(|t| (t.beats, t.beat_type)), Some((4, 4)));
+        assert_eq!(
+            dec_err
+                .measure_attrs
+                .first()
+                .and_then(|a| a.full.as_deref())
+                .and_then(|f| f.time_symbol.as_deref()),
+            None
+        );
+    }
+
+    #[test]
     fn xstaff_parser_supports_dynamic_range_1_to_64() {
         let stream = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
             voice-1 quarter C 4 xstaff-24 quarter D 4 xstaff-64 bar";
@@ -18658,7 +19216,7 @@ mod tests {
                 .is_some_and(|f| f.pickup && f.pickup_beats == Some(1.0))
         );
 
-        // 7. clef-T-2 -> T-5 rewrite & reconcile_tab_pitches Some(pitch) overwrite bypassed.
+        // 7. clef-T-2 -> T-5 rewrite bypassed; explicit tuning-guitar-std pitch bijection still executes.
         let tab_stream = "<schema:full> <part> <staff-def> lines-6 tuning-guitar-std clef-T-2 key+0 time-4-4 \
             voice-1 quarter F 3 fret-2 str-4 bar";
         let legacy_tab = super::decode_bekern_unmerged(tab_stream).unwrap();
@@ -18667,7 +19225,7 @@ mod tests {
         let (v47_tab, _) =
             super::decode_bekern_with_decode_options(tab_stream, v47_strict).unwrap();
         assert_eq!(v47_tab.parts[0].clef_line, Some(2));
-        assert_eq!(v47_tab.parts[0].notes[0].pitch.as_deref(), Some("F3"));
+        assert_eq!(v47_tab.parts[0].notes[0].pitch.as_deref(), Some("E3"));
 
         // 8. post-barline volta-stop re-binding bypassed.
         let volta_stream = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \

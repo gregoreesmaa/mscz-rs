@@ -1186,7 +1186,8 @@ pub fn staff_headers(xml: &str) -> Result<Vec<StaffHeader>, String> {
         let mut staff_lines: Option<u32> = None;
         let mut staff_tuning: Option<String> = None;
         let mut transpose: Option<(i32, i32)> = None;
-        for meas in elements(part_xml, "measure") {
+        let measures = elements(part_xml, "measure");
+        for meas in &measures {
             for it in measure_items(meas) {
                 match it {
                     Item::Attributes(a) => {
@@ -1228,6 +1229,7 @@ pub fn staff_headers(xml: &str) -> Result<Vec<StaffHeader>, String> {
                 }
             }
         }
+        let time = time.or_else(|| derive_modal_time_from_measures(&measures, 1));
         let (part_id, part_name, group_start, group_stop) = pl_meta
             .get(pidx)
             .cloned()
@@ -1339,6 +1341,7 @@ pub fn staff_headers_at_measure(xml: &str, start_measure: u32) -> Result<Vec<Sta
                 }
             }
         }
+        let time = time.or_else(|| derive_modal_time_from_measures(&measures, start));
         let (part_id, part_name, group_start, group_stop) = pl_meta
             .get(pidx)
             .cloned()
@@ -1359,6 +1362,63 @@ pub fn staff_headers_at_measure(xml: &str, start_measure: u32) -> Result<Vec<Sta
         staff_base += part_staves;
     }
     Ok(emit_headers(&parts))
+}
+
+/// Derive a modal [`TimeSig`] from a part's measures starting at 1-based
+/// `start_measure` when `<time>` is omitted. Tracks `<divisions>` from measure 1
+/// onward, excludes grace notes, chord tones, and whole-bar rests, and stops
+/// before any explicit `<time>` change after `start_measure`.
+fn derive_modal_time_from_measures(measures: &[&str], start_measure: u32) -> Option<TimeSig> {
+    let start = start_measure.max(1);
+    let mut divisions: u32 = 1;
+    let mut durations: Vec<(u128, u128)> = Vec::new();
+    for (ordinal0, meas) in measures.iter().enumerate() {
+        let meas_num = ordinal0 as u32 + 1;
+        let mut cur_dur: (u128, u128) = (0, 1);
+        let mut max_dur: (u128, u128) = (0, 1);
+        let mut stop_after_bar = false;
+        for it in measure_items(meas) {
+            match it {
+                Item::Attributes(a) => {
+                    if let Some(d) = a.divisions.filter(|&v| v > 0) {
+                        divisions = d;
+                    }
+                    if meas_num > start && a.time.is_some() {
+                        stop_after_bar = true;
+                        break;
+                    }
+                }
+                Item::Note(n) if meas_num >= start => {
+                    if n.grace || n.chord || n.measure_rest {
+                        continue;
+                    }
+                    if let Some(d) = n.duration.filter(|&v| v > 0) {
+                        let delta = crate::rat_reduce(d as u128, 4u128 * divisions.max(1) as u128);
+                        cur_dur = crate::rat_add(cur_dur, delta);
+                        if crate::rat_gt(cur_dur, max_dur) {
+                            max_dur = cur_dur;
+                        }
+                    }
+                }
+                Item::Backup(ticks) if meas_num >= start && ticks > 0 => {
+                    let delta = crate::rat_reduce(ticks as u128, 4u128 * divisions.max(1) as u128);
+                    cur_dur = crate::rat_sub_sat(cur_dur, delta);
+                }
+                Item::Forward(ticks) if meas_num >= start && ticks > 0 => {
+                    let delta = crate::rat_reduce(ticks as u128, 4u128 * divisions.max(1) as u128);
+                    cur_dur = crate::rat_add(cur_dur, delta);
+                }
+                _ => {}
+            }
+        }
+        if stop_after_bar {
+            break;
+        }
+        if meas_num >= start && max_dur.0 > 0 {
+            durations.push(max_dur);
+        }
+    }
+    crate::modal_measure_time_sig(&durations)
 }
 
 /// Expand per-part header state into document-global [`StaffHeader`]s.
@@ -8045,6 +8105,37 @@ mod tests {
         let h3 = staff_headers_at_measure(xml, 3).expect("headers at measure 3");
         assert_eq!(h3.len(), 1);
         assert_eq!((h3[0].clef_sign, h3[0].clef_line), ('G', 2));
+    }
+
+    #[test]
+    fn staff_headers_missing_time_derives_modal_5_4_and_skips_pickup() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Flute</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>12</duration><voice>1</voice><type>half</type><dot/></note>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>F</step><octave>5</octave></pitch><duration>20</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let h = staff_headers(xml).expect("staff_headers missing <time>");
+        assert_eq!((h[0].beats, h[0].beat_type), (5, 4));
+
+        let h2 = staff_headers_at_measure(xml, 2).expect("staff_headers_at_measure missing <time>");
+        assert_eq!((h2[0].beats, h2[0].beat_type), (5, 4));
     }
 
     #[test]

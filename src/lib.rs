@@ -2997,9 +2997,9 @@ fn write_clef_xml(
         'T' => out.push_str("TAB"),
         _ => out.push(sign),
     }
-    // Canonical MusicXML TAB clef line is 5 (6-line guitar/5-line TAB); line 2 is
-    // the G-clef default fallback that leaks when `<line>` is omitted or mispredicted.
-    let eff_line = if sign == 'T' && line == 2 { 5 } else { line };
+    // Canonical MusicXML 3.1 TAB clef line is 5 (`<staff-details><staff-lines>`
+    // carries the physical line count separately).
+    let eff_line = if sign == 'T' { 5 } else { line };
     let _ = write!(out, "</sign><line>{eff_line}</line>");
     if let Some(oct) = octave_change {
         if oct != 0 {
@@ -7164,6 +7164,139 @@ fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
         b = t;
     }
     a.max(1)
+}
+
+pub(crate) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+pub(crate) fn rat_reduce(num: u128, den: u128) -> (u128, u128) {
+    if num == 0 || den == 0 {
+        return (0, 1);
+    }
+    let g = gcd_u128(num, den);
+    (num / g, den / g)
+}
+
+pub(crate) fn rat_add(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+    if a.0 == 0 {
+        return rat_reduce(b.0, b.1);
+    }
+    if b.0 == 0 {
+        return rat_reduce(a.0, a.1);
+    }
+    let g = gcd_u128(a.1, b.1);
+    let b_scale = b.1 / g;
+    let a_scale = a.1 / g;
+    let (Some(n1), Some(n2), Some(den)) = (
+        a.0.checked_mul(b_scale),
+        b.0.checked_mul(a_scale),
+        a.1.checked_mul(b_scale),
+    ) else {
+        return a;
+    };
+    match n1.checked_add(n2) {
+        Some(num) => rat_reduce(num, den),
+        None => a,
+    }
+}
+
+pub(crate) fn rat_sub_sat(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+    if b.0 == 0 || a.0 == 0 {
+        return a;
+    }
+    let g = gcd_u128(a.1, b.1);
+    let b_scale = b.1 / g;
+    let a_scale = a.1 / g;
+    let (Some(n1), Some(n2), Some(den)) = (
+        a.0.checked_mul(b_scale),
+        b.0.checked_mul(a_scale),
+        a.1.checked_mul(b_scale),
+    ) else {
+        return (0, 1);
+    };
+    if n1 <= n2 {
+        (0, 1)
+    } else {
+        rat_reduce(n1 - n2, den)
+    }
+}
+
+pub(crate) fn rat_gt(a: (u128, u128), b: (u128, u128)) -> bool {
+    let g = gcd_u128(a.1, b.1);
+    let lhs = a.0.checked_mul(b.1 / g);
+    let rhs = b.0.checked_mul(a.1 / g);
+    match (lhs, rhs) {
+        (Some(l), Some(r)) => l > r,
+        _ => (a.0 as f64 / a.1.max(1) as f64) > (b.0 as f64 / b.1.max(1) as f64),
+    }
+}
+
+/// Derive a canonical [`TimeSig`] from chronological positive measure durations
+/// expressed as exact rational whole notes (`quarter_beats / 4`).
+///
+/// Picks the modal measure duration (ignoring a single leading anacrusis/pickup
+/// bar when `>= 2` non-pickup measures agree on a larger modal duration and bar 0
+/// differs from bar 1; ties break by earliest bar), scaling denominators `< 4` up
+/// to `beat_type = 4`. Returns `None` if no valid measures exist or the winning
+/// duration cannot be represented with `beat_type in {1, 2, 4, 8, 16, 32}` and
+/// `beats in 1..=32`.
+pub(crate) fn modal_measure_time_sig(raw_measures: &[(u128, u128)]) -> Option<TimeSig> {
+    let measures: Vec<(u128, u128)> = raw_measures
+        .iter()
+        .filter_map(|&(n, d)| {
+            let r = rat_reduce(n, d);
+            (r.0 > 0).then_some(r)
+        })
+        .collect();
+    if measures.is_empty() {
+        return None;
+    }
+    let mode_of = |slice: &[(u128, u128)]| -> Option<((u128, u128), usize)> {
+        let mut counts: Vec<((u128, u128), usize, usize)> = Vec::new();
+        for (idx, &dur) in slice.iter().enumerate() {
+            if let Some(entry) = counts.iter_mut().find(|e| e.0 == dur) {
+                entry.1 += 1;
+            } else {
+                counts.push((dur, 1, idx));
+            }
+        }
+        counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
+            .map(|(dur, cnt, _)| (dur, cnt))
+    };
+    let (win_num, win_den) = if measures.len() >= 3 && measures[0] != measures[1] {
+        let (rest_dur, rest_cnt) = mode_of(&measures[1..])?;
+        if rest_cnt >= 2 && rat_gt(rest_dur, measures[0]) {
+            rest_dur
+        } else {
+            mode_of(&measures)?.0
+        }
+    } else {
+        mode_of(&measures)?.0
+    };
+    if !matches!(win_den, 1 | 2 | 4 | 8 | 16 | 32) {
+        return None;
+    }
+    let (beats, beat_type) = if win_den < 4 {
+        let scale = 4 / win_den;
+        (win_num.checked_mul(scale)?, 4u32)
+    } else {
+        (win_num, win_den as u32)
+    };
+    if beats == 0 || beats > 32 {
+        return None;
+    }
+    Some(TimeSig {
+        beats: beats as u32,
+        beat_type,
+    })
 }
 
 /// Exact reduced rational fraction of a whole note (`1/1` = whole, `1/4` = quarter).
@@ -12684,14 +12817,37 @@ mod tests {
             );
         }
 
-        // Explicit 4-line bass TAB (`clef-T-4`) must be preserved as `<line>4</line>`.
+        // All TAB clef exports canonicalize to `<line>5</line>` in MusicXML 3.1,
+        // while `<staff-details><staff-lines>` preserves physical line count (e.g. 4).
         let bass_stream = "<schema:full> <part> <staff-def> lines-4 clef-T-4 key+0 time-4-4 voice-1 quarter E 2 bar";
         let bass_input = crate::decode::decode_bekern(bass_stream).expect("decode TAB-4 stream");
         let (bass_score, _) = parse_score(&bass_input).expect("parse TAB-4 score");
         let bass_xml = to_musicxml(&bass_score, &mut LossTable::default());
         assert!(
-            bass_xml.contains("<clef><sign>TAB</sign><line>4</line></clef>"),
-            "explicit clef-T-4 must preserve <line>4</line>:\n{bass_xml}"
+            bass_xml.contains("<clef><sign>TAB</sign><line>5</line></clef>"),
+            "clef-T-4 must export canonical <line>5</line>:\n{bass_xml}"
+        );
+        assert!(
+            bass_xml.contains("<staff-lines>4</staff-lines>"),
+            "clef-T-4 must keep <staff-lines>4</staff-lines> untouched:\n{bass_xml}"
+        );
+
+        // `clef-T-6` also exports canonical `<line>5</line>` with `<staff-lines>6</staff-lines>`.
+        let six_stream = "<schema:full> <part> <staff-def> lines-6 clef-T-6 key+0 time-4-4 voice-1 quarter E 4 bar";
+        let six_input = crate::decode::decode_bekern(six_stream).expect("decode TAB-6 stream");
+        let (six_score, _) = parse_score(&six_input).expect("parse TAB-6 score");
+        let six_xml = to_musicxml(&six_score, &mut LossTable::default());
+        assert!(
+            six_xml.contains("<clef><sign>TAB</sign><line>5</line></clef>"),
+            "clef-T-6 must export canonical <line>5</line>:\n{six_xml}"
+        );
+        assert!(
+            six_xml.contains("<staff-lines>6</staff-lines>"),
+            "clef-T-6 must keep <staff-lines>6</staff-lines> untouched:\n{six_xml}"
+        );
+        assert!(
+            !six_xml.contains("<sign>TAB</sign><line>6</line>"),
+            "must not emit non-canonical <line>6</line> for TAB:\n{six_xml}"
         );
 
         // MusicXML import of `<clef><sign>TAB</sign></clef>` without `<line>` defaults to line 5.
