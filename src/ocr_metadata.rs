@@ -4228,12 +4228,230 @@ fn is_reh_chord_false_positive(s: &str) -> bool {
     if s.chars().count() <= 1 {
         return false;
     }
-    // Rehearsal subsection labels like A1, B2, C1
+    // Rehearsal subsection labels like A1, A2, B2, C5, C8, C10, C12.
+    // Only standard chord-extension numbers {6, 7, 9, 11, 13} fall through to chord matching.
     let b = s.as_bytes();
-    if b.len() == 2 && matches!(b[0], b'A'..=b'G') && matches!(b[1], b'1'..=b'4') {
-        return false;
+    if b.len() >= 2 && matches!(b[0], b'A'..=b'G') && b[1..].iter().all(u8::is_ascii_digit) {
+        let ext = s[1..].parse::<u64>().ok();
+        if !matches!(ext, Some(6 | 7 | 9 | 11 | 13)) {
+            return false;
+        }
     }
     is_valid_harm_chord(s)
+}
+
+fn is_reh_dynamic_token(inner: &str) -> bool {
+    let nodot = inner.trim_end_matches('.');
+    if nodot.is_empty() {
+        return false;
+    }
+    // Single-letter dynamics (f, p) are lowercase; uppercase F/P are rehearsal letters.
+    if nodot == "f" || nodot == "p" {
+        return true;
+    }
+    let low = nodot.to_lowercase();
+    low != "f" && low != "p" && CLOSED_SET_DYNAMICS.contains(&low.as_str())
+}
+
+fn is_reh_non_rehearsal_token(inner: &str) -> bool {
+    let nodot = inner.trim_end_matches('.');
+    let b = nodot.as_bytes();
+    // Uppercase letter + digits (e.g. A1, A2, B2) are rehearsal labels, not orchestral 'a2'.
+    if b.len() >= 2 && b[0].is_ascii_uppercase() && b[1..].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let low = nodot.to_lowercase();
+    NON_REHEARSAL_MUSICAL_TOKENS.contains(&low.as_str())
+}
+
+fn has_reh_prose_noise(inner: &str) -> bool {
+    inner.contains("//") || inner.contains("***") || inner.trim_end().ends_with(['?', '!'])
+}
+
+fn has_reh_embedded_repeat(inner: &str) -> bool {
+    // Matches `\b[1-9]\d*\s*[x\u00d7]\b` (case-insensitive).
+    for (idx, ch) in inner.char_indices() {
+        if !matches!(ch, '1'..='9') {
+            continue;
+        }
+        let prev_ok = inner[..idx].chars().next_back().is_none_or(|c| !is_word_char(c));
+        if !prev_ok {
+            continue;
+        }
+        let mut rest = &inner[idx + ch.len_utf8()..];
+        let d_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        rest = &rest[d_len..];
+        let ws_trimmed = rest.trim_start();
+        let Some(x_ch) = ws_trimmed.chars().next() else {
+            continue;
+        };
+        if !matches!(x_ch, 'x' | 'X' | '×') {
+            continue;
+        }
+        let after_x = &ws_trimmed[x_ch.len_utf8()..];
+        if after_x.chars().next().is_none_or(|c| !is_word_char(c)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_reh_embedded_ending(inner: &str) -> bool {
+    // Matches `\b\d+(?:st|nd|rd|th)\s+ending\b` (case-insensitive).
+    let lower = inner.to_lowercase();
+    for (idx, _) in lower.match_indices("ending") {
+        let after = &lower[idx + "ending".len()..];
+        if !after.chars().next().is_none_or(|c| !is_word_char(c)) {
+            continue;
+        }
+        let before = &lower[..idx];
+        let before_ws = before.trim_end();
+        // Require at least one whitespace char before "ending".
+        if before_ws.len() == before.len() {
+            continue;
+        }
+        let Some(pre_ord) = ["st", "nd", "rd", "th"]
+            .iter()
+            .find_map(|suf| before_ws.strip_suffix(suf))
+        else {
+            continue;
+        };
+        let mut dig_start = pre_ord.len();
+        for (i, c) in pre_ord.char_indices().rev() {
+            if c.is_ascii_digit() {
+                dig_start = i;
+            } else {
+                break;
+            }
+        }
+        if dig_start == pre_ord.len() {
+            continue;
+        }
+        let prev_ok = pre_ord[..dig_start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        if prev_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_reh_structured_delim(clean: &str) -> bool {
+    clean
+        .chars()
+        .any(|c| matches!(c, '-' | ':' | '/' | '+' | '(' | ')'))
+}
+
+fn is_reh_roman_prefix(clean: &str) -> bool {
+    // Matches `^[IVXLCDM]+\.\s+\S`.
+    let Some((head, tail)) = clean.split_once('.') else {
+        return false;
+    };
+    if head.is_empty()
+        || !head
+            .chars()
+            .all(|c| matches!(c, 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M'))
+    {
+        return false;
+    }
+    let Some(first) = tail.chars().next() else {
+        return false;
+    };
+    first.is_whitespace() && !tail.trim_start().is_empty()
+}
+
+fn is_reh_ordinal_prefix(clean: &str) -> bool {
+    // Matches `^\d+(?:st|nd|rd|th)\s+[A-Za-z]`.
+    let d_len = clean.bytes().take_while(u8::is_ascii_digit).count();
+    if d_len == 0 {
+        return false;
+    }
+    let after_digits = &clean[d_len..];
+    let Some(after_suf) = ["st", "nd", "rd", "th"]
+        .iter()
+        .find_map(|suf| after_digits.strip_prefix(suf))
+    else {
+        return false;
+    };
+    let Some(first) = after_suf.chars().next() else {
+        return false;
+    };
+    if !first.is_whitespace() {
+        return false;
+    }
+    after_suf
+        .trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+}
+
+fn is_reh_dotted_label(clean: &str) -> bool {
+    // Matches `^[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+$`.
+    if !clean.contains('.') {
+        return false;
+    }
+    clean
+        .split('.')
+        .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+fn is_valid_reh_text(clean: &str) -> bool {
+    if is_boilerplate_text(clean) {
+        return false;
+    }
+    let is_boxed = (clean.starts_with('[') && clean.ends_with(']'))
+        || (clean.starts_with('(') && clean.ends_with(')'));
+    let inner = if is_boxed {
+        clean[1..clean.len() - 1].trim()
+    } else {
+        clean
+    };
+    if inner.is_empty() || !inner.chars().any(char::is_alphanumeric) {
+        return false;
+    }
+    if inner.contains('_') || has_reh_prose_noise(inner) {
+        return false;
+    }
+    if is_reh_dynamic_token(inner) || is_reh_non_rehearsal_token(inner) {
+        return false;
+    }
+    if is_reh_repeat_volta_nav(inner) || is_musical_tempo_marking(inner) {
+        return false;
+    }
+    if is_reh_chord_false_positive(inner) {
+        return false;
+    }
+    if !is_reh_multiword_allow(inner)
+        && (has_reh_embedded_repeat(inner) || has_reh_embedded_ending(inner))
+    {
+        return false;
+    }
+    if inner.is_ascii() && inner.bytes().all(|b| b.is_ascii_digit()) {
+        return matches!(inner.parse::<u64>(), Ok(1..=9999));
+    }
+    if is_boxed {
+        return clean.chars().count() <= 32;
+    }
+    if clean.chars().count() <= 6 {
+        return true;
+    }
+    if clean.chars().count() <= 32 && clean.contains(' ') && is_reh_multiword_allow(clean) {
+        return true;
+    }
+    if clean.chars().count() <= 36
+        && clean.split_whitespace().count() <= 6
+        && inner.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+        && (has_reh_structured_delim(clean)
+            || is_reh_roman_prefix(clean)
+            || is_reh_ordinal_prefix(clean)
+            || is_reh_dotted_label(clean))
+    {
+        return true;
+    }
+    false
 }
 
 fn is_dir_repeat_count(clean: &str) -> bool {
@@ -4461,43 +4679,7 @@ pub fn validate_ocr_text_for_tag_with_opts(tag: &str, text: &str, _fixed_geom: b
             let compact = normalize_harm_chord_candidate(&clean);
             !compact.is_empty() && is_valid_harm_chord(&compact)
         }
-        "<reh>" => {
-            let is_boxed = (clean.starts_with('[') && clean.ends_with(']'))
-                || (clean.starts_with('(') && clean.ends_with(')'));
-            let inner = if is_boxed {
-                clean[1..clean.len() - 1].trim()
-            } else {
-                clean.as_str()
-            };
-            let inner_low = inner.trim_end_matches('.').to_lowercase();
-            if is_boilerplate_text(&clean)
-                || CLOSED_SET_DYNAMICS.contains(&inner_low.as_str())
-                || NON_REHEARSAL_MUSICAL_TOKENS.contains(&inner_low.as_str())
-                || is_reh_repeat_volta_nav(inner)
-                || is_reh_chord_false_positive(inner)
-            {
-                return false;
-            }
-            if inner.is_ascii()
-                && inner.bytes().all(|b| b.is_ascii_digit())
-                && inner.parse::<u64>().ok() == Some(0)
-            {
-                return false;
-            }
-            if !inner.chars().any(char::is_alphanumeric) {
-                return false;
-            }
-            if is_boxed {
-                if inner.contains(' ') {
-                    return clean.chars().count() <= 32 && is_reh_multiword_allow(inner);
-                }
-                return inner.chars().count() <= 6 || is_reh_multiword_allow(inner);
-            }
-            if clean.chars().count() <= 6 {
-                return true;
-            }
-            clean.chars().count() <= 32 && clean.contains(' ') && is_reh_multiword_allow(&clean)
-        }
+        "<reh>" => is_valid_reh_text(&clean),
         "<part_name>" => {
             if clean.chars().count() > 48
                 || is_boilerplate_text(&clean)
@@ -8639,6 +8821,117 @@ mod tests {
         assert!(!validate_ocr_text_for_tag("<reh>", "Cmaj7"));
         assert!(!validate_ocr_text_for_tag("<reh>", "D.C. al Fine"));
         assert!(!validate_ocr_text_for_tag("<reh>", "pp"));
+
+        // Q42 structural <reh> parity (commit 883a508)
+        for valid_reh in [
+            "1",
+            "38",
+            "F",
+            "P",
+            "[F]",
+            "(P)",
+            "A2",
+            "[A2]",
+            "C5",
+            "A5",
+            "C8",
+            "C10",
+            "C12",
+            "[Couplet]",
+            "Octave down (altisimo G)",
+            "Basic tune:",
+            "Decorated:",
+            "B-SiBemol",
+            "D-romanian Flute",
+            "Instr - Brass",
+            "1: Dukkha",
+            "Repeat + no clef change",
+            "Verse A / B",
+            "B (Chorus)",
+            "C (Addl. verses, basic melody)",
+            "I. Little Red Riding Hood",
+            "II. The Wolf",
+            "III. The Wolf and Red Meet",
+            "1st Part",
+            "2nd Part",
+            "3rd Part",
+            "No. 30: diminished 3rd",
+            "A.1.2.3",
+        ] {
+            assert!(
+                validate_ocr_text_for_tag("<reh>", valid_reh),
+                "expected valid <reh>: {valid_reh:?}"
+            );
+        }
+        for bad_reh in [
+            "",
+            "   ",
+            "</text_span>",
+            "@0",
+            "(",
+            "\u{2019}",
+            "...",
+            "---",
+            "[]",
+            "[.]",
+            "_____________////________________////______________",
+            "[THIS_IS_OVER_16_C]",
+            "0",
+            "1234567",
+            "f",
+            "p",
+            "f.",
+            "p.",
+            "[f]",
+            "(p)",
+            "pp",
+            "mf",
+            "sfz",
+            "a2",
+            "a 2",
+            "rit.",
+            "Solo",
+            "C7",
+            "Cm7",
+            "Bb6",
+            "Dm",
+            "N.C.",
+            "1.",
+            "1/4",
+            "2nd",
+            "x4",
+            "To Coda",
+            "Allegro",
+            "Copyright 1950",
+            "// Là su per le montagne, fra boschi e valli d'or,",
+            "Was there e'er such a lassie as I?",
+            "************** repete",
+            "Note: Everyone else plays samba, thirdo sticks to original notes for 16 ba",
+            "This is an overly long prose sentence that is not a rehearsal label.",
+            "Jeannie",
+            "Section 1",
+            "score.pdf",
+        ] {
+            assert!(
+                !validate_ocr_text_for_tag("<reh>", bad_reh),
+                "expected invalid <reh>: {bad_reh:?}"
+            );
+        }
+        assert!(!validate_ocr_text_for_tag_with_opts(
+            "<reh>",
+            "   </text_span>  ",
+            true
+        ));
+        assert!(!validate_ocr_text_for_tag_with_opts(
+            "<reh>",
+            "score.pdf",
+            true
+        ));
+        assert!(validate_ocr_text_for_tag_with_opts(
+            "<reh>",
+            "[Couplet]",
+            true
+        ));
 
         assert!(validate_ocr_text_for_tag(
             "<part_name>",
