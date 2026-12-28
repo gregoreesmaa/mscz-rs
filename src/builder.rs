@@ -231,6 +231,7 @@ impl ScoreBuilder {
             notes: Vec::new(),
             part_name: None,
             measure_attrs: self.measure_attrs,
+            learned_first_v47: false,
         }
     }
 

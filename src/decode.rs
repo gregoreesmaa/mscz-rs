@@ -1645,7 +1645,7 @@ fn assign_segments_to_staves(
 /// When `m_st >= k` or the cutaway run has neither pitched notes nor explicit
 /// clefs, falls back to positional identity `0..m_st.min(k)`.
 #[allow(clippy::too_many_arguments)]
-fn align_cutaway_staves(
+fn align_cutaway_staves_with_options(
     local_clefs: &[Option<(char, u32, Option<i32>)>],
     local_mean_midi: &[Option<f64>],
     local_has_pitched: &[bool],
@@ -1654,6 +1654,7 @@ fn align_cutaway_staves(
     running_staff_midi: &[Option<f64>],
     local_part_names: &[Option<&str>],
     score_part_names: &[Option<&str>],
+    use_wordlists: bool,
 ) -> Vec<usize> {
     let m_st = local_clefs.len();
     let k = score_clefs.len();
@@ -1682,7 +1683,7 @@ fn align_cutaway_staves(
             local_part_names.get(s).copied().flatten(),
             score_part_names.get(t).copied().flatten(),
         ) {
-            if !part_names_match(lp, sp) {
+            if !part_names_match_with_options(lp, sp, use_wordlists) {
                 cost += 200.0;
             }
         }
@@ -1875,7 +1876,18 @@ struct SysHeaderGroup<'a> {
 /// alignment matches e.g. `Pno.` <-> `Piano`, `Vln.` <-> `Violin`,
 /// `Vla.` <-> `Viola`, `Vc.` <-> `Violoncello`, `Solo` <-> `Solo Voice`,
 /// `Sop.` <-> `Soprano`.
-fn normalize_part_name(name: &str) -> String {
+///
+/// When `use_wordlists` is false (`learned_first_v47 == true`), skips the
+/// English/Italian/German instrument alias table and only collapses whitespace
+/// + lowercases.
+fn normalize_part_name_with_options(name: &str, use_wordlists: bool) -> String {
+    if !use_wordlists {
+        return name
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     let tokens: Vec<String> = name
         .split_whitespace()
         .map(|w| {
@@ -1904,14 +1916,47 @@ fn normalize_part_name(name: &str) -> String {
     }
 }
 
-fn part_names_match(a: &str, b: &str) -> bool {
-    let na = normalize_part_name(a);
-    let nb = normalize_part_name(b);
+fn part_names_match_with_options(a: &str, b: &str, use_wordlists: bool) -> bool {
+    let na = normalize_part_name_with_options(a, use_wordlists);
+    let nb = normalize_part_name_with_options(b, use_wordlists);
     !na.is_empty() && na == nb
 }
 
-fn is_choir_part_name(name: &str) -> bool {
-    let norm = normalize_part_name(name);
+#[cfg(test)]
+fn part_names_match(a: &str, b: &str) -> bool {
+    part_names_match_with_options(a, b, true)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn align_cutaway_staves(
+    local_clefs: &[Option<(char, u32, Option<i32>)>],
+    local_mean_midi: &[Option<f64>],
+    local_has_pitched: &[bool],
+    score_clefs: &[(char, u32, Option<i32>)],
+    active_in_full: &[bool],
+    running_staff_midi: &[Option<f64>],
+    local_part_names: &[Option<&str>],
+    score_part_names: &[Option<&str>],
+) -> Vec<usize> {
+    align_cutaway_staves_with_options(
+        local_clefs,
+        local_mean_midi,
+        local_has_pitched,
+        score_clefs,
+        active_in_full,
+        running_staff_midi,
+        local_part_names,
+        score_part_names,
+        true,
+    )
+}
+
+fn is_choir_part_name_with_options(name: &str, use_wordlists: bool) -> bool {
+    if !use_wordlists {
+        return false;
+    }
+    let norm = normalize_part_name_with_options(name, true);
     let words: Vec<&str> = norm.split_whitespace().collect();
     if words.iter().any(|w| {
         matches!(
@@ -1946,11 +1991,14 @@ fn is_choir_part_name(name: &str) -> bool {
         })
 }
 
-fn is_vocal_part_name(name: &str) -> bool {
-    if is_choir_part_name(name) {
+fn is_vocal_part_name_with_options(name: &str, use_wordlists: bool) -> bool {
+    if !use_wordlists {
+        return false;
+    }
+    if is_choir_part_name_with_options(name, true) {
         return true;
     }
-    let norm = normalize_part_name(name);
+    let norm = normalize_part_name_with_options(name, true);
     norm.split_whitespace().any(|w| {
         matches!(
             w,
@@ -1976,6 +2024,7 @@ fn is_vocal_part_name(name: &str) -> bool {
 ///    across two 1-staff parts like Alto + Bass).
 /// 3. Active-vocal preference when a 1-staff vocal part has no exact name match or matches
 ///    a tacet all-`bar-rest` choir slot while another vocal slot (e.g. `Solo`) was active.
+#[allow(clippy::too_many_arguments)]
 fn align_named_cutaway_blocks(
     parsed_groups: &[SysHeaderGroup<'_>],
     leading_clefs: &[(char, u32, Option<i32>)],
@@ -1985,6 +2034,7 @@ fn align_named_cutaway_blocks(
     leading_part_ext: &[Option<Box<FullPartExt>>],
     active_before: &[bool],
     rewrite_t2_to_t5: bool,
+    use_wordlists: bool,
 ) -> Vec<usize> {
     let n_canon = leading_clefs.len();
     let n_vis = parsed_groups.len();
@@ -2090,7 +2140,7 @@ fn align_named_cutaway_blocks(
             let c_name = leading_part_names.get(s).and_then(|x| x.as_deref());
             let name_matches = matches!(
                 (b_name, c_name),
-                (Some(bn), Some(cn)) if part_names_match(bn, cn)
+                (Some(bn), Some(cn)) if part_names_match_with_options(bn, cn, use_wordlists)
             );
 
             if w >= 2 {
@@ -2110,19 +2160,23 @@ fn align_named_cutaway_blocks(
                     rewrite_t2_to_t5,
                 )
                 .ok();
-                let has_active_vocal_for_clef = (0..n_canon).any(|cs| {
-                    canon_part_len[cs] == 1
-                        && active_before.get(cs).copied().unwrap_or(false)
-                        && b_clef.is_some()
-                        && b_clef == Some(leading_clefs[cs])
-                        && leading_part_names
-                            .get(cs)
-                            .and_then(|x| x.as_deref())
-                            .is_some_and(is_vocal_part_name)
-                });
-                let b_is_vocal_or_unnamed = b_name.is_none_or(is_vocal_part_name);
-                let c_is_choir = c_name.is_some_and(is_choir_part_name);
-                let c_is_vocal = c_name.is_some_and(is_vocal_part_name);
+                let has_active_vocal_for_clef = use_wordlists
+                    && (0..n_canon).any(|cs| {
+                        canon_part_len[cs] == 1
+                            && active_before.get(cs).copied().unwrap_or(false)
+                            && b_clef.is_some()
+                            && b_clef == Some(leading_clefs[cs])
+                            && leading_part_names
+                                .get(cs)
+                                .and_then(|x| x.as_deref())
+                                .is_some_and(|n| is_vocal_part_name_with_options(n, use_wordlists))
+                    });
+                let b_is_vocal_or_unnamed =
+                    b_name.is_none_or(|n| is_vocal_part_name_with_options(n, use_wordlists));
+                let c_is_choir =
+                    c_name.is_some_and(|n| is_choir_part_name_with_options(n, use_wordlists));
+                let c_is_vocal =
+                    c_name.is_some_and(|n| is_vocal_part_name_with_options(n, use_wordlists));
                 let s_active = active_before.get(s).copied().unwrap_or(false);
 
                 if name_matches {
@@ -2140,7 +2194,7 @@ fn align_named_cutaway_blocks(
                 {
                     cost += if c_is_choir { 20.0 } else { 10.0 };
                 } else if b_is_vocal_or_unnamed
-                    && b_name.is_some_and(|bn| !is_choir_part_name(bn))
+                    && b_name.is_some_and(|bn| !is_choir_part_name_with_options(bn, use_wordlists))
                     && !has_active_vocal_for_clef
                     && c_is_vocal
                     && !c_is_choir
@@ -2637,7 +2691,10 @@ fn sys_groups_to_canon_specs(
 /// subsequent `<sys>`/`<page>` headers so expanding cutaways (e.g. `Sys 0 = [Piano (2st)]`
 /// -> `Sys 1 = [Solo (1st), Piano (2st)]`) and shrinking cutaways (`7 -> 3`) both
 /// map against the full canonical part list from measure 0 onward.
-fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaffSpec>, bool) {
+fn build_canonical_part_union(
+    systems: &[Vec<CanonStaffSpec>],
+    use_wordlists: bool,
+) -> (Vec<CanonStaffSpec>, bool) {
     if systems.len() <= 1 || systems[0].is_empty() {
         return (systems.first().cloned().unwrap_or_default(), false);
     }
@@ -2684,8 +2741,8 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
     let sys0_blocks = blocks_per_sys[0].len();
 
     let part_names_similar = |an: &str, bn: &str| -> bool {
-        let na = normalize_part_name(an);
-        let nb = normalize_part_name(bn);
+        let na = normalize_part_name_with_options(an, use_wordlists);
+        let nb = normalize_part_name_with_options(bn, use_wordlists);
         if na == nb {
             return true;
         }
@@ -2706,12 +2763,12 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
             }
             match (a.part_name.as_deref(), b.part_name.as_deref()) {
                 (Some(an), Some(bn)) => {
-                    if part_names_match(an, bn) {
+                    if part_names_match_with_options(an, bn, use_wordlists) {
                         return true;
                     }
                     if a.staves.len() == 1
-                        && is_vocal_part_name(an)
-                        && is_vocal_part_name(bn)
+                        && is_vocal_part_name_with_options(an, use_wordlists)
+                        && is_vocal_part_name_with_options(bn, use_wordlists)
                         && a.staves[0].clef.0 == b.staves[0].clef.0
                     {
                         return true;
@@ -2769,10 +2826,10 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                 if let Some(ci) = (0..canon_blocks.len()).find(|&c| {
                     canon_blocks[c].staves.len() == blk.staves.len()
                         && canon_blocks[c].part_name.as_deref().is_some_and(|cn| {
-                            part_names_match(bn, cn)
+                            part_names_match_with_options(bn, cn, use_wordlists)
                                 || (blk.staves.len() == 1
-                                    && is_vocal_part_name(bn)
-                                    && is_vocal_part_name(cn))
+                                    && is_vocal_part_name_with_options(bn, use_wordlists)
+                                    && is_vocal_part_name_with_options(cn, use_wordlists))
                         })
                 }) {
                     matched_canon_idx[bi] = Some(ci);
@@ -2786,7 +2843,7 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                     canon_blocks[c]
                         .part_name
                         .as_deref()
-                        .is_some_and(|cn| part_names_match(bn, cn))
+                        .is_some_and(|cn| part_names_match_with_options(bn, cn, use_wordlists))
                 }) {
                     matched_canon_idx[bi] = Some(ci);
                 }
@@ -2799,10 +2856,16 @@ fn build_canonical_part_union(systems: &[Vec<CanonStaffSpec>]) -> (Vec<CanonStaf
                 }
                 // Never split a vocal/choir cover label into a phantom extra staff.
                 if blk.staves.len() == 1
-                    && blk.part_name.as_deref().is_some_and(is_vocal_part_name)
+                    && blk
+                        .part_name
+                        .as_deref()
+                        .is_some_and(|n| is_vocal_part_name_with_options(n, use_wordlists))
                     && canon_blocks.iter().any(|cb| {
                         cb.staves.len() == 1
-                            && cb.part_name.as_deref().is_some_and(is_vocal_part_name)
+                            && cb
+                                .part_name
+                                .as_deref()
+                                .is_some_and(|n| is_vocal_part_name_with_options(n, use_wordlists))
                     })
                 {
                     continue;
@@ -2866,7 +2929,11 @@ fn select_continuo_bass_staff(
     part_names: &[Option<String>],
     part_ext: &[Option<Box<FullPartExt>>],
     seg_clefs: &[SegClefEntry],
+    use_wordlists: bool,
 ) -> Option<usize> {
+    if !use_wordlists {
+        return None;
+    }
     let k = clefs.len();
     if k <= 1 {
         return None;
@@ -4231,6 +4298,7 @@ fn decode_inner_toks(
                     ScoreInput {
                         divisions: SCORE_DIVISIONS,
                         time: Some(time),
+                        learned_first_v47: opts.learned_first_v47,
                         ..Default::default()
                     },
                     warnings,
@@ -4756,7 +4824,8 @@ fn decode_inner_toks(
             scan_pos += 1;
         }
         if all_sys_specs.len() > 1 {
-            let (canon_specs, expanded) = build_canonical_part_union(&all_sys_specs);
+            let (canon_specs, expanded) =
+                build_canonical_part_union(&all_sys_specs, !opts.learned_first_v47);
             if expanded && !canon_specs.is_empty() {
                 canon_expanded = true;
                 leading_clefs = canon_specs.iter().map(|s| s.clef).collect();
@@ -4802,6 +4871,7 @@ fn decode_inner_toks(
                         &leading_part_ext,
                         &active_none,
                         rewrite_t2_to_t5,
+                        !opts.learned_first_v47,
                     );
                     initial_sys_staff_map = Some(sys0_map);
                 }
@@ -7082,7 +7152,13 @@ fn decode_inner_toks(
                                             && parsed_groups[t]
                                                 .part_name
                                                 .as_deref()
-                                                .is_some_and(|np| part_names_match(np, op))
+                                                .is_some_and(|np| {
+                                                    part_names_match_with_options(
+                                                        np,
+                                                        op,
+                                                        !opts.learned_first_v47,
+                                                    )
+                                                })
                                     })
                                 })
                                 .or_else(|| {
@@ -7092,7 +7168,13 @@ fn decode_inner_toks(
                                                 && parsed_groups[t]
                                                     .part_name
                                                     .as_deref()
-                                                    .is_some_and(|np| part_names_match(np, op))
+                                                    .is_some_and(|np| {
+                                                        part_names_match_with_options(
+                                                            np,
+                                                            op,
+                                                            !opts.learned_first_v47,
+                                                        )
+                                                    })
                                         })
                                     })
                                 })
@@ -7107,7 +7189,11 @@ fn decode_inner_toks(
                                                     && !old_pname
                                                         .zip(parsed_groups[t].part_name.as_deref())
                                                         .is_some_and(|(op, np)| {
-                                                            !part_names_match(np, op)
+                                                            !part_names_match_with_options(
+                                                                np,
+                                                                op,
+                                                                !opts.learned_first_v47,
+                                                            )
                                                         })
                                             })
                                         })
@@ -7126,7 +7212,13 @@ fn decode_inner_toks(
                                                 || parsed_groups[t].tr_tok == old_tr)
                                             && !old_pname
                                                 .zip(parsed_groups[t].part_name.as_deref())
-                                                .is_some_and(|(op, np)| !part_names_match(np, op))
+                                                .is_some_and(|(op, np)| {
+                                                    !part_names_match_with_options(
+                                                        np,
+                                                        op,
+                                                        !opts.learned_first_v47,
+                                                    )
+                                                })
                                     })
                                 })
                                 .or_else(|| {
@@ -7136,7 +7228,13 @@ fn decode_inner_toks(
                                             && old_clef == new_clefs[t]
                                             && !old_pname
                                                 .zip(parsed_groups[t].part_name.as_deref())
-                                                .is_some_and(|(op, np)| !part_names_match(np, op))
+                                                .is_some_and(|(op, np)| {
+                                                    !part_names_match_with_options(
+                                                        np,
+                                                        op,
+                                                        !opts.learned_first_v47,
+                                                    )
+                                                })
                                     })
                                 })
                                 .or_else(|| {
@@ -7197,7 +7295,7 @@ fn decode_inner_toks(
                             .iter()
                             .map(|g| g.part_name.as_deref())
                             .collect();
-                        align_cutaway_staves(
+                        align_cutaway_staves_with_options(
                             &old_clefs_opt,
                             &old_mean_midi,
                             &old_has_p,
@@ -7206,6 +7304,7 @@ fn decode_inner_toks(
                             &no_running,
                             &old_part_names,
                             &new_part_names,
+                            !opts.learned_first_v47,
                         )
                     };
 
@@ -7415,6 +7514,7 @@ fn decode_inner_toks(
                         &leading_part_ext,
                         &active_before,
                         rewrite_t2_to_t5,
+                        !opts.learned_first_v47,
                     );
                     sys_staff_map = Some(mapped.clone());
                     sys_mapped_measures.insert(measure);
@@ -9444,7 +9544,7 @@ fn decode_inner_toks(
         }
         let mut note_performed = performed;
         let mut note_tuplet = cur_tuplet;
-        if !is_grace && !preserve_errata && !partial_bar_measure && barlen > 1e-6 {
+        if !is_grace && !(preserve_errata || opts.learned_first_v47) && !partial_bar_measure && barlen > 1e-6 {
             if !chord && (voices[seg] >= barlen - 1e-6 || voices[seg] + performed > barlen + 1e-6) {
                 if voices[seg] > 1e-6 {
                     // Lenient overflow wrap: when a voice cursor reaches or would exceed
@@ -10476,7 +10576,7 @@ fn decode_inner_toks(
         type ImplicitSplitSlotMap = std::collections::BTreeMap<(usize, usize), (usize, u32)>;
         let mut implicit_split_maps: std::collections::BTreeMap<u32, ImplicitSplitSlotMap> =
             std::collections::BTreeMap::new();
-        if k >= 2 && !(opts.learned_first_v47 && schema_full) {
+        if k >= 2 && !opts.learned_first_v47 {
             let clef_gap = if k == 2 {
                 (clef_center_midi(clefs[0].0, clefs[0].1, clefs[0].2)
                     - clef_center_midi(clefs[1].0, clefs[1].1, clefs[1].2))
@@ -10784,7 +10884,7 @@ fn decode_inner_toks(
                             }
                         })
                         .collect();
-                    let aligned = align_cutaway_staves(
+                    let aligned = align_cutaway_staves_with_options(
                         &local_clefs,
                         &local_mean_midi,
                         &local_has_pitched,
@@ -10793,6 +10893,7 @@ fn decode_inner_toks(
                         &running_staff_midi,
                         &[],
                         &[],
+                        !opts.learned_first_v47,
                     );
                     for slot in &mut maps[m..end] {
                         *slot = aligned.clone();
@@ -10892,7 +10993,7 @@ fn decode_inner_toks(
                             .get(m as usize)
                             .map(Vec::as_slice)
                             .unwrap_or(&clefs);
-                        align_cutaway_staves(
+                        align_cutaway_staves_with_options(
                             &hdr_clefs,
                             &vec![None; n_hdr],
                             &vec![false; n_hdr],
@@ -10901,6 +11002,7 @@ fn decode_inner_toks(
                             &vec![None; k],
                             &[],
                             &[],
+                            !opts.learned_first_v47,
                         )
                     };
                     header_clef_maps.insert(m, hmap);
@@ -10913,8 +11015,13 @@ fn decode_inner_toks(
             }
             map_staff_seg(m, explicit_st, s_idx)
         };
-        let fb_bass_staff =
-            select_continuo_bass_staff(&clefs, &leading_part_names, &leading_part_ext, &seg_clefs);
+        let fb_bass_staff = select_continuo_bass_staff(
+            &clefs,
+            &leading_part_names,
+            &leading_part_ext,
+            &seg_clefs,
+            !opts.learned_first_v47,
+        );
         let mut part_measure_attrs: Vec<Vec<MeasureAttr>> = vec![Vec::new(); k];
         for (m, explicit_st, s_idx, sign, line, oct) in seg_clefs {
             let st = map_header_seg(m, explicit_st, s_idx);
@@ -11168,6 +11275,7 @@ fn decode_inner_toks(
             &leading_part_names,
             &leading_part_ext,
             &seg_clefs,
+            !opts.learned_first_v47,
         );
         let mut part_measure_attrs: Vec<Vec<MeasureAttr>> = vec![Vec::new(); k];
         let staff_of = |m: u32, seg_idx: usize| -> usize {
@@ -11424,6 +11532,7 @@ fn decode_inner_toks(
             key_fifths,
             parts,
             measure_attrs,
+            learned_first_v47: opts.learned_first_v47,
             ..Default::default()
         },
         warnings,
@@ -18650,5 +18759,117 @@ mod tests {
         assert!(!crate::has_errors(&crate::validate_musicxml(&v5_xml)));
         assert!(v5_xml.contains("<divisions>1440</divisions>") || v5_xml.contains("<time-modification>"));
         assert!(v5_xml.contains("<measure-repeat type=\"start\">1</measure-repeat>"));
+    }
+
+    #[test]
+    fn learned_first_v47_gates_wordlists_continuo_implicit_split_and_overflow_wrap() {
+        let legacy_opts = super::DecodeOptions {
+            merge_ties: false,
+            lenient: true,
+            preserve_errata: false,
+            learned_first_v47: false,
+        };
+        let v47_opts = super::DecodeOptions {
+            merge_ties: false,
+            lenient: true,
+            preserve_errata: false,
+            learned_first_v47: true,
+        };
+
+        // 1. Lenient overflow voice-wrap & beat clamping bypassed when learned_first_v47 = true
+        //    even if preserve_errata = false.
+        let overfill = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 half C 4 half D 4 quarter E 4 bar-light-heavy";
+        let (dec_over_leg, _) =
+            super::decode_bekern_with_decode_options(overfill, legacy_opts).unwrap();
+        assert!(!dec_over_leg.learned_first_v47);
+        assert_eq!(dec_over_leg.parts[0].notes.len(), 3);
+        assert_eq!(dec_over_leg.parts[0].notes[2].voice, 5);
+        assert!(approx(dec_over_leg.parts[0].notes[2].onset, 0.0));
+
+        let (dec_over_v47, _) =
+            super::decode_bekern_with_decode_options(overfill, v47_opts).unwrap();
+        assert!(dec_over_v47.learned_first_v47);
+        assert_eq!(dec_over_v47.parts[0].notes.len(), 3);
+        assert_eq!(dec_over_v47.parts[0].notes[2].voice, 1);
+        assert!(approx(dec_over_v47.parts[0].notes[2].onset, 4.0));
+
+        // 2. Non-<schema:full> implicit_split_maps bypassed when learned_first_v47 = true.
+        let implicit_split = "clef-G-2 clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            voice-1 whole D 5 voice-2 whole D 3 bar-light-heavy";
+        let (dec_split_leg, _) =
+            super::decode_bekern_with_decode_options(implicit_split, legacy_opts).unwrap();
+        assert_eq!(dec_split_leg.parts[1].notes.len(), 2);
+        assert_eq!(dec_split_leg.parts[1].notes[1].pitch.as_deref(), Some("D3"));
+
+        let (dec_split_v47, _) =
+            super::decode_bekern_with_decode_options(implicit_split, v47_opts).unwrap();
+        assert_eq!(dec_split_v47.parts[1].notes.len(), 1);
+        assert_eq!(dec_split_v47.parts[1].notes[0].pitch.as_deref(), Some("C3"));
+
+        // 3. Cutaway English/Italian/German instrument/choir wordlists bypassed when
+        //    learned_first_v47 = true (`Pno.` != `Piano` without alias table, and
+        //    choir/vocal tacet overrides do not remap `Soprano` onto `Solo`).
+        let alias_cutaway = "<schema:full> \
+            <part> <part_name> Organ </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <staff-def> clef-F-4 key+0 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 \
+            <staff> voice-1 whole E 4 <staff> voice-1 whole G 2 bar \
+            <sys> \
+            <part> <part_name> Pno. </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole F 4 <staff> voice-1 whole A 2 bar";
+        let (dec_cut_leg, _) =
+            super::decode_bekern_with_decode_options(alias_cutaway, legacy_opts).unwrap();
+        assert_eq!(dec_cut_leg.parts.len(), 4);
+        assert!(dec_cut_leg.parts[2]
+            .notes
+            .iter()
+            .any(|n| n.pitch.as_deref() == Some("F4")));
+        let (dec_cut_v47, _) =
+            super::decode_bekern_with_decode_options(alias_cutaway, v47_opts).unwrap();
+        assert_eq!(dec_cut_v47.parts.len(), 4);
+        assert!(
+            !dec_cut_v47.parts[2]
+                .notes
+                .iter()
+                .any(|n| n.pitch.as_deref() == Some("F4")),
+            "without instrument alias wordlist, Pno. must not alias-match Piano (parts[2])"
+        );
+
+        // 4. select_continuo_bass_staff bypassed when learned_first_v47 = true.
+        let continuo = "<schema:full> \
+            <part> <part_name> Violin </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Continuo </text_span> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole D 5 <staff> voice-1 whole G 2 bar \
+            <fb> @0 6 </text_span>";
+        let (dec_fb_leg, _) =
+            super::decode_bekern_with_decode_options(continuo, legacy_opts).unwrap();
+        assert!(dec_fb_leg.parts[0]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .all(|te| te.kind != "fb"));
+        assert!(dec_fb_leg.parts[1]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .any(|te| te.kind == "fb" && te.value == "6"));
+
+        let (dec_fb_v47, _) =
+            super::decode_bekern_with_decode_options(continuo, v47_opts).unwrap();
+        assert!(dec_fb_v47.parts[0]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .any(|te| te.kind == "fb" && te.value == "6"));
+        assert!(dec_fb_v47.parts[1]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .all(|te| te.kind != "fb"));
     }
 }

@@ -579,6 +579,7 @@ fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
             key_fifths: input.key_fifths,
             parts: Vec::new(),
             measure_attrs: Vec::new(),
+            learned_first_v47: input.learned_first_v47,
         };
         let mscz = pack_mscz(&empty_score, &mscx)?;
         let losses = LossTable::default();

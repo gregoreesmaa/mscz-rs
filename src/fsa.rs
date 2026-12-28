@@ -2772,8 +2772,8 @@ impl MusicState {
         self.first_sys_staves.max(MAX_HEADER_STAVES_DEFAULT)
     }
 
-    fn single_staff_hdr_repeat_capped(&self) -> bool {
-        if !self.header_open || self.first_sys_staves != 1 {
+    fn single_staff_hdr_repeat_capped(&self, opts: &FsaOptions) -> bool {
+        if opts.pure_cfg_rational || !self.header_open || self.first_sys_staves != 1 {
             return false;
         }
         let total = self.completed_hdr_tuples.len() + usize::from(self.cur_hdr_tuple.is_some());
@@ -2793,27 +2793,27 @@ impl MusicState {
         tail.windows(2).all(|w| w[0] == w[1])
     }
 
-    fn header_clef_ok(&self) -> bool {
+    fn header_clef_ok(&self, opts: &FsaOptions) -> bool {
         if !self.header_open {
             return self.midbar_clefs < 1;
         }
         if self.header_clefs >= self.header_staff_cap() {
             return false;
         }
-        !self.single_staff_hdr_repeat_capped()
+        !self.single_staff_hdr_repeat_capped(opts)
     }
 
-    fn header_key_ok(&self) -> bool {
+    fn header_key_ok(&self, opts: &FsaOptions) -> bool {
         if !self.header_open {
             return self.midbar_keys < 1;
         }
         if self.header_keys >= self.header_staff_cap() {
             return false;
         }
-        !self.single_staff_hdr_repeat_capped()
+        !self.single_staff_hdr_repeat_capped(opts)
     }
 
-    fn header_time_ok(&self) -> bool {
+    fn header_time_ok(&self, opts: &FsaOptions) -> bool {
         if self.last_was_time {
             return self.consec_time_count < 2;
         }
@@ -2823,7 +2823,7 @@ impl MusicState {
         if self.header_times >= self.header_staff_cap() {
             return false;
         }
-        !self.single_staff_hdr_repeat_capped()
+        !self.single_staff_hdr_repeat_capped(opts)
     }
 
     fn active_tsig_rat(&self) -> Option<Rat> {
@@ -2965,8 +2965,8 @@ impl MusicState {
         used.add_cmp_gt(min_ev, limit, opts.pure_cfg_rational)
     }
 
-    fn short_pickup_time_ok(&self, vocab: &VocabIndex) -> bool {
-        if self.header_open {
+    fn short_pickup_time_ok(&self, vocab: &VocabIndex, opts: &FsaOptions) -> bool {
+        if opts.pure_cfg_rational || self.header_open {
             return true;
         }
         if let Some(ts) = self.active_tsig_rat() {
@@ -4508,7 +4508,7 @@ impl BekernFsa {
         if self.state.staff_def_awaiting_header_tok {
             return Err("consecutive bare <staff-def> forbidden before header token".to_string());
         }
-        if self.state.sys_staff_defs >= MAX_STAVES_SYNTAX_ONLY {
+        if !self.opts.pure_cfg_rational && self.state.sys_staff_defs >= MAX_STAVES_SYNTAX_ONLY {
             return Err(format!(
                 "<staff-def> count ({}) reached MAX_STAVES_SYNTAX_ONLY={}",
                 self.state.sys_staff_defs, MAX_STAVES_SYNTAX_ONLY
@@ -4526,7 +4526,8 @@ impl BekernFsa {
                 "consecutive bare <part> forbidden before <staff-def> or <part_name>".to_string(),
             );
         }
-        if !self.state.staff_def_awaiting_header_tok
+        if !self.opts.pure_cfg_rational
+            && !self.state.staff_def_awaiting_header_tok
             && self.state.sys_staff_defs >= MAX_STAVES_SYNTAX_ONLY
         {
             return Err(format!(
@@ -6058,7 +6059,7 @@ impl BekernFsa {
                     self.state.ms.mode
                 ));
             }
-            if !self.opts.syntax_only && (!self.attr_ok() || !self.state.ms.header_time_ok()) {
+            if !self.opts.syntax_only && (!self.attr_ok() || !self.state.ms.header_time_ok(&self.opts)) {
                 return Err("time-open not allowed in current header/bar state".to_string());
             }
             if matches!(
@@ -6288,7 +6289,7 @@ impl BekernFsa {
             if !self.state.ms.is_safe_span_mode() {
                 return Err("key-custom-open not allowed in current mode".to_string());
             }
-            if !self.opts.syntax_only && (!self.attr_ok() || !self.state.ms.header_key_ok()) {
+            if !self.opts.syntax_only && (!self.attr_ok() || !self.state.ms.header_key_ok(&self.opts)) {
                 return Err("key-custom-open not allowed in current header/bar state".to_string());
             }
             if matches!(
@@ -7350,7 +7351,7 @@ impl BekernFsa {
                 if !self.state.ms.header_attr_ok(&self.opts) {
                     return Err("spurious mid-bar time header".to_string());
                 }
-                if !self.state.ms.header_time_ok() {
+                if !self.state.ms.header_time_ok(&self.opts) {
                     return Err("consecutive or capped time header".to_string());
                 }
             }
@@ -7388,7 +7389,7 @@ impl BekernFsa {
                     let si = self.current_staff_idx();
                     self.state.tab_staves.insert(si);
                 }
-                if !self.opts.syntax_only && !self.state.ms.header_clef_ok() {
+                if !self.opts.syntax_only && !self.state.ms.header_clef_ok(&self.opts) {
                     return Err(format!("header/mid-bar clef cap exceeded {tok:?}"));
                 }
                 if self.state.ms.header_open {
@@ -7405,7 +7406,7 @@ impl BekernFsa {
                 return Ok(());
             }
             if (f & TF_KEY) != 0 {
-                if !self.opts.syntax_only && !self.state.ms.header_key_ok() {
+                if !self.opts.syntax_only && !self.state.ms.header_key_ok(&self.opts) {
                     return Err(format!("header/mid-bar key cap exceeded {tok:?}"));
                 }
                 if self.state.ms.header_open {
@@ -7425,11 +7426,11 @@ impl BekernFsa {
             }
             // TF_TIME_TOK
             if !self.opts.syntax_only {
-                if !self.state.ms.header_time_ok() {
+                if !self.state.ms.header_time_ok(&self.opts) {
                     return Err(format!("consecutive or capped time token {tok:?}"));
                 }
                 if self.vocab.is_pickup_short_time[id]
-                    && !self.state.ms.short_pickup_time_ok(&self.vocab)
+                    && !self.state.ms.short_pickup_time_ok(&self.vocab, &self.opts)
                 {
                     return Err(format!("spurious mid-bar pickup time {tok:?}"));
                 }
@@ -8987,7 +8988,7 @@ impl BekernFsa {
                 }
             }
 
-            if self.opts.syntax_only || self.state.ms.header_clef_ok() {
+            if self.opts.syntax_only || self.state.ms.header_clef_ok(&self.opts) {
                 for i in 0..n {
                     if (self.vocab.flags[i] & TF_CLEF) != 0 {
                         set_id(mask, i);
@@ -8997,7 +8998,7 @@ impl BekernFsa {
 
             let attr_ok = self.attr_ok();
             if attr_ok {
-                if self.opts.syntax_only || self.state.ms.header_key_ok() {
+                if self.opts.syntax_only || self.state.ms.header_key_ok(&self.opts) {
                     for i in 0..n {
                         if (self.vocab.flags[i] & TF_KEY) != 0 {
                             set_id(mask, i);
@@ -9009,9 +9010,9 @@ impl BekernFsa {
                         }
                     }
                 }
-                if self.opts.syntax_only || self.state.ms.header_time_ok() {
-                    let short_ok =
-                        self.opts.syntax_only || self.state.ms.short_pickup_time_ok(&self.vocab);
+                if self.opts.syntax_only || self.state.ms.header_time_ok(&self.opts) {
+                    let short_ok = self.opts.syntax_only
+                        || self.state.ms.short_pickup_time_ok(&self.vocab, &self.opts);
                     for i in 0..n {
                         if (self.vocab.flags[i] & TF_TIME_TOK) != 0
                             && (short_ok || !self.vocab.is_pickup_short_time[i])
@@ -9067,7 +9068,7 @@ impl BekernFsa {
             }
 
             if self.tab_clef_allowed()
-                && (self.opts.syntax_only || self.state.ms.header_clef_ok())
+                && (self.opts.syntax_only || self.state.ms.header_clef_ok(&self.opts))
             {
                 for i in 0..n {
                     if (self.vocab.flags[i] & TF_TAB_CLEF) != 0 {
@@ -11209,5 +11210,87 @@ mod tests {
         let _ = dead_fsa.select_next_token(&dead_logits, &opts);
         assert_eq!(dead_fsa.last_legal_count(), 0);
         assert!(dead_fsa.had_zero_legal_continuations());
+    }
+
+    #[test]
+    fn pure_cfg_rational_bypasses_header_repeat_pickup_and_56_staff_caps() {
+        // 1. single_staff_hdr_repeat_capped bypassed in pure_cfg_rational mode
+        //    (triggers on system 2+ when first_sys_staves == 1).
+        let mut leg_hdr = build_fsa(FsaOptions {
+            strict: true,
+            pure_cfg_rational: false,
+            ..Default::default()
+        });
+        let mut pcr_hdr = build_fsa(FsaOptions {
+            strict: true,
+            pure_cfg_rational: true,
+            ..Default::default()
+        });
+        let hdr_seq = [
+            "clef-G-2", "key+0", "time-4-4", "whole", "C", "4", "bar", "<sys>",
+            "clef-G-2", "key+0", "time-4-4", "clef-G-2", "key+0", "time-4-4",
+        ];
+        for t in hdr_seq {
+            leg_hdr.step_token(t).unwrap();
+            pcr_hdr.step_token(t).unwrap();
+        }
+        assert!(leg_hdr.step_token("clef-G-2").is_err());
+        assert!(pcr_hdr.step_token("clef-G-2").is_ok());
+
+        // 2. short_pickup_time_ok bypassed in pure_cfg_rational mode (`time-1-16`).
+        let mut pick_toks = test_vocab_tokens();
+        if !pick_toks.contains(&"time-1-16") {
+            pick_toks.push("time-1-16");
+        }
+        let pick_vocab = VocabIndex::from_tokens(&pick_toks).unwrap();
+        let mut leg_pick = BekernFsa::new(
+            Arc::clone(&pick_vocab),
+            FsaOptions {
+                strict: true,
+                pure_cfg_rational: false,
+                ..Default::default()
+            },
+        );
+        let mut pcr_pick = BekernFsa::new(
+            pick_vocab,
+            FsaOptions {
+                strict: true,
+                pure_cfg_rational: true,
+                ..Default::default()
+            },
+        );
+        for t in ["clef-G-2", "key+0", "time-4-4", "whole", "C", "4"] {
+            leg_pick.step_token(t).unwrap();
+            pcr_pick.step_token(t).unwrap();
+        }
+        assert!(leg_pick.step_token("time-1-16").is_err());
+        assert!(pcr_pick.step_token("time-1-16").is_ok());
+
+        // 3. MAX_STAVES_SYNTAX_ONLY (56) cap in staff_def_allowed_now/part_allowed_now
+        //    bypassed in pure_cfg_rational mode.
+        let mut leg_st = build_fsa(FsaOptions {
+            strict: true,
+            pure_cfg_rational: false,
+            ..Default::default()
+        });
+        let mut pcr_st = build_fsa(FsaOptions {
+            strict: true,
+            pure_cfg_rational: true,
+            ..Default::default()
+        });
+        leg_st.step_token("<schema:full>").unwrap();
+        pcr_st.step_token("<schema:full>").unwrap();
+        for _ in 0..MAX_STAVES_SYNTAX_ONLY {
+            for t in ["<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"] {
+                leg_st.step_token(t).unwrap();
+                pcr_st.step_token(t).unwrap();
+            }
+        }
+        assert!(leg_st.step_token("<part>").is_err());
+        for _ in 0..2 {
+            for t in ["<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"] {
+                pcr_st.step_token(t).unwrap();
+            }
+        }
     }
 }

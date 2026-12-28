@@ -132,6 +132,7 @@ fn score_inputs_from_doc(doc: Doc) -> Vec<PageScore> {
                     notes: Vec::new(),
                     part_name: None,
                     measure_attrs: doc.measure_attrs.clone(),
+                    learned_first_v47: false,
                 },
             }
         })

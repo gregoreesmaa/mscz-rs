@@ -582,6 +582,10 @@ pub struct ScoreInput {
     /// score carries none.
     #[serde(default)]
     pub measure_attrs: Vec<MeasureAttr>,
+    /// When true, bypasses post-hoc model-masking heuristics during serialization
+    /// (set from `DecodeOptions::learned_first_v47`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub learned_first_v47: bool,
 }
 
 impl Default for ScoreInput {
@@ -601,6 +605,7 @@ impl Default for ScoreInput {
             notes: Vec::new(),
             part_name: None,
             measure_attrs: Vec::new(),
+            learned_first_v47: false,
         }
     }
 }
@@ -678,6 +683,7 @@ pub struct Score {
     pub key_fifths: i32,
     pub parts: Vec<Part>,
     pub measure_attrs: Vec<MeasureAttr>,
+    pub learned_first_v47: bool,
 }
 
 impl Default for Score {
@@ -696,6 +702,7 @@ impl Default for Score {
             key_fifths: 0,
             parts: Vec::new(),
             measure_attrs: Vec::new(),
+            learned_first_v47: false,
         }
     }
 }
@@ -1573,6 +1580,7 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
         key_fifths: input.key_fifths,
         parts,
         measure_attrs,
+        learned_first_v47: input.learned_first_v47,
     };
     if score.measure_count_bounded(Score::MAX_MEASURES).is_err() {
         return Err(format!(
@@ -4519,7 +4527,7 @@ fn resolve_group_cross_staff_ottava_stops(
 ) -> CrossStaffOttavaResolution {
     let mut res = CrossStaffOttavaResolution::default();
     let len = group_parts.len();
-    if len < 2 || n_measures == 0 {
+    if score.learned_first_v47 || len < 2 || n_measures == 0 {
         return res;
     }
 
@@ -4809,6 +4817,7 @@ fn push_voice_with_timed_events(
     timed: &[(i64, &TimedEvent)],
     active_clef_sign: &mut char,
     acc_state: &mut MeasureAccState,
+    learned_first_v47: bool,
 ) {
     let mut ti = 0usize;
     let mut cur_off = 0i64;
@@ -4819,7 +4828,8 @@ fn push_voice_with_timed_events(
         if !s.chord {
             // Flush events at or before this note's onset right at `cur_off`.
             while ti < timed.len() && timed[ti].0 <= seg_off {
-                if !(is_percussion_clef(*active_clef_sign)
+                if !(!learned_first_v47
+                    && is_percussion_clef(*active_clef_sign)
                     && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony" | "harm_v5"))
                 {
                     let delta = timed[ti].0 - cur_off;
@@ -4874,7 +4884,8 @@ fn push_voice_with_timed_events(
                         | "fb"
                 )
             {
-                if !(is_percussion_clef(*active_clef_sign)
+                if !(!learned_first_v47
+                    && is_percussion_clef(*active_clef_sign)
                     && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony" | "harm_v5"))
                 {
                     let delta = timed[ti].0 - cur_off;
@@ -4906,7 +4917,8 @@ fn push_voice_with_timed_events(
         }
     }
     while ti < timed.len() {
-        if !(is_percussion_clef(*active_clef_sign)
+        if !(!learned_first_v47
+            && is_percussion_clef(*active_clef_sign)
             && matches!(timed[ti].1.kind.as_str(), "harm" | "harmony" | "harm_v5"))
         {
             write_timed_event_xml(out, timed[ti].1, staff_num, None);
@@ -5967,8 +5979,8 @@ pub fn to_musicxml_version(
                     let is_perc_staff_lines =
                         part.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
                     for &(_, te) in &timed {
-                        let suppress_harm = (is_percussion_clef(active_clef_sign)
-                            || is_perc_staff_lines)
+                        let suppress_harm = !score.learned_first_v47
+                            && (is_percussion_clef(active_clef_sign) || is_perc_staff_lines)
                             && matches!(te.kind.as_str(), "harm" | "harmony" | "harm_v5");
                         if !suppress_harm {
                             write_timed_event_xml(&mut out, te, None, None);
@@ -6024,6 +6036,7 @@ pub fn to_musicxml_version(
                                 &timed,
                                 &mut active_clef_sign,
                                 &mut acc_state,
+                                score.learned_first_v47,
                             );
                             active_key = acc_state.key_fifths;
                         }
@@ -6075,13 +6088,17 @@ pub fn to_musicxml_version(
             let layout_hi = layout_part(score, part_hi, &windows, losses);
             let layout_lo = layout_part(score, part_lo, &windows, losses);
             let n_measures = layout_hi.len().max(layout_lo.len());
-            let ottava_res = resolve_group_cross_staff_ottava_stops(
-                score,
-                &score.parts[start..start + 2],
-                n_measures,
-                true,
-                losses,
-            );
+            let ottava_res = if score.learned_first_v47 {
+                CrossStaffOttavaResolution::default()
+            } else {
+                resolve_group_cross_staff_ottava_stops(
+                    score,
+                    &score.parts[start..start + 2],
+                    n_measures,
+                    true,
+                    losses,
+                )
+            };
 
             let _ = writeln!(out, "  <part id=\"P{p_id}\">");
             let mut measure_repeat_open = false;
@@ -6412,8 +6429,8 @@ pub fn to_musicxml_version(
                     let is_perc_hi_lines =
                         part_hi.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
                     for &(_, te) in &timed1 {
-                        let suppress_harm = (is_percussion_clef(active_clef_hi)
-                            || is_perc_hi_lines)
+                        let suppress_harm = !score.learned_first_v47
+                            && (is_percussion_clef(active_clef_hi) || is_perc_hi_lines)
                             && matches!(te.kind.as_str(), "harm" | "harmony" | "harm_v5");
                         if !suppress_harm {
                             write_timed_event_xml(&mut out, te, Some(1), None);
@@ -6469,6 +6486,7 @@ pub fn to_musicxml_version(
                                 &timed1,
                                 &mut active_clef_hi,
                                 &mut acc_state_hi,
+                                score.learned_first_v47,
                             );
                             active_key_hi = acc_state_hi.key_fifths;
                         }
@@ -6504,8 +6522,8 @@ pub fn to_musicxml_version(
                     let is_perc_lo_lines =
                         part_lo.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
                     for &(_, te) in &timed2 {
-                        let suppress_harm = (is_percussion_clef(active_clef_lo)
-                            || is_perc_lo_lines)
+                        let suppress_harm = !score.learned_first_v47
+                            && (is_percussion_clef(active_clef_lo) || is_perc_lo_lines)
                             && matches!(te.kind.as_str(), "harm" | "harmony" | "harm_v5");
                         if !suppress_harm {
                             write_timed_event_xml(&mut out, te, Some(2), None);
@@ -6561,6 +6579,7 @@ pub fn to_musicxml_version(
                                 &timed2,
                                 &mut active_clef_lo,
                                 &mut acc_state_lo,
+                                score.learned_first_v47,
                             );
                             active_key_lo = acc_state_lo.key_fifths;
                         }
@@ -6619,13 +6638,17 @@ pub fn to_musicxml_version(
                 .map(|p| layout_part(score, p, &windows, losses))
                 .collect();
             let n_measures = layouts.iter().map(Vec::len).max().unwrap_or(0);
-            let ottava_res = resolve_group_cross_staff_ottava_stops(
-                score,
-                group_parts,
-                n_measures,
-                true,
-                losses,
-            );
+            let ottava_res = if score.learned_first_v47 {
+                CrossStaffOttavaResolution::default()
+            } else {
+                resolve_group_cross_staff_ottava_stops(
+                    score,
+                    group_parts,
+                    n_measures,
+                    true,
+                    losses,
+                )
+            };
             let _ = writeln!(out, "  <part id=\"P{p_id}\">");
             let mut active_clefs: Vec<char> = group_parts
                 .iter()
@@ -6939,8 +6962,8 @@ pub fn to_musicxml_version(
                         let is_perc_si_lines =
                             sp.full.as_deref().and_then(|f| f.staff_lines) == Some(1);
                         for &(_, te) in &timed_si {
-                            let suppress_harm = (is_percussion_clef(active_clefs[si])
-                                || is_perc_si_lines)
+                            let suppress_harm = !score.learned_first_v47
+                                && (is_percussion_clef(active_clefs[si]) || is_perc_si_lines)
                                 && matches!(te.kind.as_str(), "harm" | "harmony" | "harm_v5");
                             if !suppress_harm {
                                 write_timed_event_xml(&mut out, te, Some(st_num), None);
@@ -7004,6 +7027,7 @@ pub fn to_musicxml_version(
                                 &timed_si,
                                 &mut active_clefs[si],
                                 &mut acc_states[si],
+                                score.learned_first_v47,
                             );
                             active_keys[si] = acc_states[si].key_fifths;
                         }
@@ -8569,7 +8593,7 @@ fn to_mscx_inner(
     let group_ottava_resolutions: Vec<Option<CrossStaffOttavaResolution>> = part_groups
         .iter()
         .map(|&(start, len)| {
-            (len >= 2).then(|| {
+            (len >= 2 && !score.learned_first_v47).then(|| {
                 resolve_group_cross_staff_ottava_stops(
                     score,
                     &score.parts[start..start + len],
@@ -9385,9 +9409,10 @@ fn to_mscx_inner(
                             let tick = (te.onset_beats * score.divisions as f64).round() as i64;
                             match te.kind.as_str() {
                                 "harm" | "harmony" | "harm_v5" => {
-                                    if !is_percussion_clef(cur_clef_sign)
-                                        && part.full.as_deref().and_then(|f| f.staff_lines)
-                                            != Some(1)
+                                    if score.learned_first_v47
+                                        || (!is_percussion_clef(cur_clef_sign)
+                                            && part.full.as_deref().and_then(|f| f.staff_lines)
+                                                != Some(1))
                                     {
                                         m_harms.push((tick, te.kind.as_str(), te.value.as_str()));
                                     }
@@ -15214,5 +15239,123 @@ mod tests {
             "score_style.mss should also emit <hideEmptyStaves>1</hideEmptyStaves>:\n{:?}",
             contents.style_mss
         );
+    }
+
+    #[test]
+    fn learned_first_v47_gates_percussion_harmony_and_cross_staff_ottava() {
+        // 1. Percussion harmony suppression in MusicXML and MSCX is gated on !learned_first_v47.
+        let make_perc_input = |learned_first_v47: bool| ScoreInput {
+            divisions: 480,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            learned_first_v47,
+            parts: vec![PartInput {
+                name: "Snare".to_string(),
+                clef_sign: Some('P'),
+                clef_line: Some(2),
+                notes: vec![NoteInput::rest(0.0, 4.0)],
+                measure_attrs: vec![MeasureAttr {
+                    measure: 1,
+                    timed_events: vec![TimedEvent {
+                        onset_beats: 0.0,
+                        kind: "harm".to_string(),
+                        value: "C".to_string(),
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let (sc_leg, mut losses_leg) = parse_score(&make_perc_input(false)).unwrap();
+        let xml_leg = to_musicxml(&sc_leg, &mut losses_leg);
+        let mscx_leg = to_mscx(&sc_leg, &mut losses_leg);
+        assert!(!xml_leg.contains("<harmony>"));
+        assert!(!mscx_leg.contains("<Harmony>"));
+
+        let (sc_v47, mut losses_v47) = parse_score(&make_perc_input(true)).unwrap();
+        let xml_v47 = to_musicxml(&sc_v47, &mut losses_v47);
+        let mscx_v47 = to_mscx(&sc_v47, &mut losses_v47);
+        assert!(xml_v47.contains("<harmony>"));
+        assert!(mscx_v47.contains("<Harmony>"));
+
+        // 2. Cross-staff ottava stop retargeting is gated on !learned_first_v47.
+        let make_ottava_input = |learned_first_v47: bool| ScoreInput {
+            divisions: 480,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            learned_first_v47,
+            parts: vec![
+                PartInput {
+                    name: "Piano".to_string(),
+                    clef_sign: Some('G'),
+                    clef_line: Some(2),
+                    notes: vec![NoteInput::note("C5", 0.0, 4.0)],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        timed_events: vec![TimedEvent {
+                            onset_beats: 0.0,
+                            kind: "ottava".to_string(),
+                            value: "8va".to_string(),
+                        }],
+                        ..Default::default()
+                    }],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        group_symbol: Some("brace".to_string()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Piano".to_string(),
+                    clef_sign: Some('F'),
+                    clef_line: Some(4),
+                    notes: vec![NoteInput::note("C3", 0.0, 4.0)],
+                    measure_attrs: vec![MeasureAttr {
+                        measure: 1,
+                        timed_events: vec![TimedEvent {
+                            onset_beats: 2.0,
+                            kind: "ottava".to_string(),
+                            value: "stop".to_string(),
+                        }],
+                        ..Default::default()
+                    }],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (ott_leg, mut ott_losses_leg) = parse_score(&make_ottava_input(false)).unwrap();
+        let ott_xml_leg = to_musicxml(&ott_leg, &mut ott_losses_leg);
+        let _ott_mscx_leg = to_mscx(&ott_leg, &mut ott_losses_leg);
+        assert!(ott_xml_leg.contains("<octave-shift type=\"stop\""));
+        assert!(ott_losses_leg
+            .entries
+            .iter()
+            .any(|e| e.kind == "cross-staff-ottava-stop-retargeted"));
+
+        let (ott_v47, mut ott_losses_v47) = parse_score(&make_ottava_input(true)).unwrap();
+        let ott_xml_v47 = to_musicxml(&ott_v47, &mut ott_losses_v47);
+        let _ott_mscx_v47 = to_mscx(&ott_v47, &mut ott_losses_v47);
+        assert!(
+            ott_losses_v47
+                .entries
+                .iter()
+                .all(|e| e.kind != "cross-staff-ottava-stop-retargeted"),
+            "learned_first_v47=true must NOT retarget cross-staff ottava stops"
+        );
+        // Orphan stop remains on staff 2 rather than retargeted onto staff 1.
+        assert!(ott_xml_v47.contains("<octave-shift type=\"stop\""));
     }
 }

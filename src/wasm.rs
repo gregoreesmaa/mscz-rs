@@ -1460,7 +1460,9 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2_decode_options(
         (inp, map)
     };
     metadata.apply_to(&mut decoded);
-    resolve_named_instruments(&mut decoded, bekern_text_has_schema_full(bekern_text));
+    if !learned_first_v47 {
+        resolve_named_instruments(&mut decoded, bekern_text_has_schema_full(bekern_text));
+    }
     if is_empty_score_input(&decoded) {
         let title_str = decoded.title.as_deref().unwrap_or("Untitled");
         let mscx = to_empty_mscx_with_meta(title_str, &decoded);
@@ -1483,7 +1485,9 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2_decode_options(
 
 /// Opt-in `learned_first_v47` counterpart to
 /// [`compile_bekern_to_mscz_and_musicxml_with_metadata_v2`] (bypasses post-hoc
-/// model-masking repair heuristics while keeping `preserve_errata = false`).
+/// model-masking repair heuristics and preserves literal errata when
+/// `learned_first_v47 == true`, while keeping `learned_first_v47 == false`
+/// bit-identical to legacy defaults).
 pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2_learned_v47(
     bekern_text: &str,
     metadata: &ScoreMetadata,
@@ -1494,7 +1498,7 @@ pub fn compile_bekern_to_mscz_and_musicxml_with_metadata_v2_learned_v47(
         bekern_text,
         metadata,
         lenient,
-        false,
+        learned_first_v47,
         learned_first_v47,
     )
 }
@@ -5481,6 +5485,48 @@ mod tests {
         assert!(!has_errors(&validate_mscz(&mscz_v47)));
         assert!(!has_errors(&validate_musicxml(&xml_v47)));
         assert!(!xml_v47.contains("<rest measure=\"yes\"/>"));
+
+        // learned_first_v47=false matches v2 bit-for-bit on named-instrument resolution,
+        // whereas learned_first_v47=true skips resolve_named_instruments and preserves errata.
+        let clarinet_errata = "<part> <part_name> Clarinet in Bb </text_span> \
+            <staff-def> clef-G-2 key+2 time-4-4 \
+            voice-1 half C 5 quarter D 5 quarter E 5 eighth F 5 bar-light-heavy";
+        let (mscz_cl_v2, xml_cl_v2, meta_cl_v2) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2(clarinet_errata, &meta, true)
+                .expect("v2 clarinet compiles");
+        let (mscz_cl_leg, xml_cl_leg, meta_cl_leg) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2_learned_v47(
+                clarinet_errata,
+                &meta,
+                true,
+                false,
+            )
+            .expect("v2_learned_v47=false clarinet compiles");
+        assert_eq!(mscz_cl_v2, mscz_cl_leg);
+        assert_eq!(xml_cl_v2, xml_cl_leg);
+        assert_eq!(meta_cl_v2, meta_cl_leg);
+        assert!(
+            xml_cl_leg.contains("<transpose>"),
+            "legacy v2 must resolve Clarinet in Bb transpose:\n{xml_cl_leg}"
+        );
+        assert!(!xml_cl_leg.contains("printed_meter_mismatch"));
+
+        let (_mscz_cl_v47, xml_cl_v47, _) =
+            compile_bekern_to_mscz_and_musicxml_with_metadata_v2_learned_v47(
+                clarinet_errata,
+                &meta,
+                true,
+                true,
+            )
+            .expect("v2_learned_v47=true clarinet compiles");
+        assert!(
+            !xml_cl_v47.contains("<transpose>"),
+            "learned_first_v47=true must NOT run resolve_named_instruments:\n{xml_cl_v47}"
+        );
+        assert!(
+            xml_cl_v47.contains("printed_meter_mismatch"),
+            "learned_first_v47=true must preserve literal 4.5-beat errata:\n{xml_cl_v47}"
+        );
     }
 
     #[test]

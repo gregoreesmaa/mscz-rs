@@ -1377,6 +1377,7 @@ pub fn import_mscx(xml: &str) -> Result<ScoreInput, String> {
         notes: Vec::new(),
         part_name: None,
         measure_attrs: Vec::new(),
+        learned_first_v47: false,
     })
 }
 
