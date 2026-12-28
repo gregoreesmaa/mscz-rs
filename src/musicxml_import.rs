@@ -9,7 +9,7 @@
 //! skipped; `<print new-page>` tracks pagination; a tie chain crossing a
 //! page break merges onto its start page.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -517,6 +517,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                     }
                     Item::NewSystem => {}
                     Item::Direction(_)
+                    | Item::SoundTempo { .. }
                     | Item::Barline(_)
                     | Item::Harmony { .. }
                     | Item::FretGrid { .. }
@@ -639,7 +640,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                         .full
                         .get_or_insert_with(|| Box::new(FullMeasureExt::default()));
                     f.pickup = true;
-                    f.pickup_beats = Some(actual);
+                    f.pickup_beats = Some(f.pickup_beats.map_or(actual, |prev| prev.max(actual)));
                 }
                 cursor_beats = mend_beats.max(cursor_beats);
                 nominal_beats += barlen_beats;
@@ -825,6 +826,17 @@ struct DirEv {
     offset: i64,
     /// Optional 1-based part-local `<staff>` target (`None` when absent).
     staff: Option<u32>,
+    /// True when `<direction placement="above">`.
+    placement_above: bool,
+    /// True when this direction contains `<sound tempo="..."/>` or `<metronome>`.
+    has_tempo_marker: bool,
+    /// Index in `text_spans` of the fallback `<words>` `<dir>` span eligible for
+    /// structural co-located `<tempo>` promotion at `(measure, onset)`.
+    words_dir_span_idx: Option<usize>,
+    /// True when this direction's fallback `<words>` `<dir>` span is eligible for
+    /// opening-measure (`measure == 1 && onset == 0`) `<tempo>` promotion
+    /// (`placement="above"` and not in `is_non_tempo_dir`).
+    opening_above_tempo_eligible: bool,
 }
 
 /// A `<barline>` element: `left` is the `location="left"` attribute,
@@ -2077,7 +2089,30 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         f.text_spans.extend(d.text_spans);
                     }
                 };
-            for it in measure_items(meas) {
+            let items = measure_items(meas);
+            let mut tempo_marker_onsets: HashSet<i64> = HashSet::new();
+            {
+                let mut sim_cursor = 0i64;
+                for it in &items {
+                    match it {
+                        Item::Backup(d) => sim_cursor -= *d,
+                        Item::Forward(d) => sim_cursor += *d,
+                        Item::Note(n) => {
+                            if !n.chord && !n.grace {
+                                sim_cursor += n.duration.unwrap_or(0);
+                            }
+                        }
+                        Item::Direction(d) if d.has_tempo_marker => {
+                            tempo_marker_onsets.insert((sim_cursor + d.offset).max(0));
+                        }
+                        Item::SoundTempo { offset } => {
+                            tempo_marker_onsets.insert((sim_cursor + *offset).max(0));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for it in items {
                 match it {
                     Item::Attributes(a) => {
                         if let Some(d) = a.divisions {
@@ -2146,7 +2181,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             cur_transpose = tr;
                         }
                     }
-                    Item::NewPage(_) | Item::NewSystem => {}
+                    Item::NewPage(_) | Item::NewSystem | Item::SoundTempo { .. } => {}
                     it @ (Item::Harmony { .. }
                     | Item::FretGrid { .. }
                     | Item::FiguredBass { .. }) => {
@@ -2212,6 +2247,22 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         }
                     }
                     Item::Direction(mut d) => {
+                        let dir_onset_ticks = (cursor + d.offset).max(0);
+                        let is_opening_tempo_pos = measure == 1 && dir_onset_ticks == 0;
+                        let promote_colocated = tempo_marker_onsets.contains(&dir_onset_ticks)
+                            && d.opening_above_tempo_eligible;
+                        let promote_opening =
+                            is_opening_tempo_pos && d.opening_above_tempo_eligible;
+                        if d.placement_above
+                            && d.staff.is_none_or(|s| s == 1)
+                            && (promote_colocated || promote_opening)
+                        {
+                            if let Some(idx) = d.words_dir_span_idx {
+                                if let Some(span) = d.text_spans.get_mut(idx) {
+                                    span.0 = "<tempo>".to_string();
+                                }
+                            }
+                        }
                         let offset = d.offset;
                         let gstaff = d.staff.map(|s| staff_base + s.max(1) - 1);
                         if offset < 0 {
@@ -3115,6 +3166,7 @@ pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
                     | Item::NewPage(_)
                     | Item::NewSystem
                     | Item::Direction(_)
+                    | Item::SoundTempo { .. }
                     | Item::Barline(_)
                     | Item::Harmony { .. }
                     | Item::FretGrid { .. }
@@ -3238,6 +3290,7 @@ pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
                     Item::Attributes(_)
                     | Item::NewPage(_)
                     | Item::NewSystem
+                    | Item::SoundTempo { .. }
                     | Item::Barline(_)
                     | Item::Harmony { .. }
                     | Item::FretGrid { .. }
@@ -3347,6 +3400,9 @@ enum Item {
     Forward(i64),
     Note(NoteEv),
     Direction(DirEv),
+    SoundTempo {
+        offset: i64,
+    },
     Barline(BarEv),
     Harmony {
         text: String,
@@ -3589,6 +3645,27 @@ fn measure_items(meas: &str) -> Vec<Item> {
                     None => break,
                 },
             }
+        } else if rest.starts_with("<sound")
+            && is_tag_boundary(rest.as_bytes().get("<sound".len()).copied())
+        {
+            let Some(gt) = rest.find('>') else {
+                break;
+            };
+            let end = if rest[..=gt].ends_with("/>") {
+                gt + 1
+            } else if let Some(cend) = rest[gt + 1..].find("</sound>") {
+                gt + 1 + cend + "</sound>".len()
+            } else {
+                gt + 1
+            };
+            let blk = &rest[..end];
+            if attr_value(&rest[..=gt], "tempo").is_some() {
+                let offset = tag_text(blk, "offset")
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                out.push(Item::SoundTempo { offset });
+            }
+            rest = &rest[end..];
         } else {
             // Unknown element: skip one tag.
             match rest.find('>') {
@@ -5833,8 +5910,28 @@ fn notation_dyn_token_name(tag: &str) -> Option<String> {
 }
 
 fn parse_direction(s: &str) -> DirEv {
+    let offset = tag_text(s, "offset")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let staff = tag_text(s, "staff")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&st| st >= 1);
+    let placement_above = s
+        .find('>')
+        .is_some_and(|q| attr_value(&s[..=q], "placement").as_deref() == Some("above"));
+    let has_metronome = !blocks_inclusive(s, "metronome").is_empty();
+    let has_sound_tempo = blocks_inclusive(s, "sound").iter().any(|sb| {
+        sb.find('>')
+            .is_some_and(|q| attr_value(&sb[..=q], "tempo").is_some())
+    });
+    let has_tempo_marker = has_metronome || has_sound_tempo;
     if is_hidden_element(s) {
-        return DirEv::default();
+        return DirEv {
+            has_tempo_marker,
+            offset,
+            staff,
+            ..Default::default()
+        };
     }
     let dir_types = blocks_inclusive(s, "direction-type");
     let visible_containers: Vec<&str> = if dir_types.is_empty() {
@@ -5856,6 +5953,8 @@ fn parse_direction(s: &str) -> DirEv {
     let mut pedal = None;
     let mut navigation = Vec::new();
     let mut text_spans = Vec::new();
+    let mut words_dir_span_idx: Option<usize> = None;
+    let mut opening_above_tempo_eligible = false;
     let mut v4_directions: Vec<String> = Vec::new();
     let is_v4_dyn = |tok: &str| {
         matches!(
@@ -6518,7 +6617,6 @@ fn parse_direction(s: &str) -> DirEv {
                     | "staccato"
                     | "ten."
                     | "tenuto"
-                    | "con"
                     | "senza"
                     | "col"
                     | "sul"
@@ -6562,7 +6660,10 @@ fn parse_direction(s: &str) -> DirEv {
                     | "con sord"
                     | "senza sord"
                     | "con sordino"
+                    | "con sordini"
                     | "senza sordino"
+                    | "con ped"
+                    | "con pedale"
                     | "col legno"
                     | "sul pont"
                     | "sul ponticello"
@@ -6685,18 +6786,15 @@ fn parse_direction(s: &str) -> DirEv {
                         | "up-tempo"
                         | "laid-back"
                         | "molto tranquillo"
-                )
-                || (is_above && !is_non_tempo_dir);
+                );
             let tag = if is_tempo { "<tempo>" } else { "<dir>" };
+            if tag == "<dir>" {
+                words_dir_span_idx = Some(text_spans.len());
+                opening_above_tempo_eligible = is_above && !is_non_tempo_dir;
+            }
             text_spans.push((tag.to_string(), wt.to_string()));
         }
     }
-    let offset = tag_text(s, "offset")
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(0);
-    let staff = tag_text(s, "staff")
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&st| st >= 1);
     DirEv {
         dynamic,
         v2_dynamic,
@@ -6713,6 +6811,10 @@ fn parse_direction(s: &str) -> DirEv {
         v4_directions,
         offset,
         staff,
+        placement_above,
+        has_tempo_marker,
+        words_dir_span_idx,
+        opening_above_tempo_eligible,
     }
 }
 
@@ -7279,6 +7381,52 @@ mod tests {
         assert_eq!((notes[0].onset, notes[0].dur), (0.0, 0.5));
         assert_eq!((notes[1].onset, notes[1].dur), (4.0, 1.0));
         assert_eq!((notes[2].onset, notes[2].dur), (5.0, 1.0));
+    }
+
+    #[test]
+    fn import_multipart_pickup_beats_takes_max() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Flute</part-name></score-part>
+    <score-part id="P2"><part-name>Oboe</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="0" implicit="yes">
+      <attributes>
+        <divisions>1</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="1">
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="0" implicit="yes">
+      <attributes>
+        <divisions>1</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="1">
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let input = score_input_from_musicxml(xml).expect("multipart pickup parses");
+        let m1_ext = input
+            .measure_attrs
+            .iter()
+            .find(|m| m.measure == 1)
+            .and_then(|m| m.full.as_deref())
+            .expect("measure 1 full attrs");
+        assert!(m1_ext.pickup);
+        assert_eq!(m1_ext.pickup_beats, Some(2.0));
     }
 
     #[test]
@@ -8921,7 +9069,6 @@ mod tests {
             "Sehr langsam",
             "Allegro ma non troppo",
             "Con brio",
-            "Bright jazz",
             "Poco sostenuto",
         ] {
             let xml = format!(
@@ -8934,6 +9081,32 @@ mod tests {
                 "expected <tempo> for {tempo_txt:?}"
             );
         }
+        // Non-keyword `placement="above"` `<words>` ("Bright jazz") promotes to `<tempo>`
+        // strictly at opening tempo position (measure 1, onset 0), and stays `<dir>` mid-piece.
+        let bright_jazz_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <direction placement="above"><direction-type><words>Bright jazz</words></direction-type></direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <direction placement="above"><direction-type><words>Bright jazz</words></direction-type></direction>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let bj_evs = super::bekern_events(bright_jazz_xml).expect("bright jazz bekern_events");
+        assert_eq!(
+            bj_evs[0].full.as_deref().unwrap().text_spans,
+            vec![("<tempo>".to_string(), "Bright jazz".to_string())]
+        );
+        assert_eq!(
+            bj_evs[1].full.as_deref().unwrap().text_spans,
+            vec![("<dir>".to_string(), "Bright jazz".to_string())]
+        );
     }
 
     #[test]
@@ -9647,5 +9820,341 @@ mod tests {
 </score-partwise>"#;
         let doc_inner = super::parse_document(xml_inner_id).expect("parse missing part id");
         assert_eq!(doc_inner.parts[0].name, "Part");
+    }
+
+    #[test]
+    fn colocated_above_words_with_sibling_sound_tempo_or_metronome_roundtrips_to_staff1_above() {
+        use crate::bekern::{to_bekern_full, to_bekern_v5};
+        use crate::decode::decode_bekern_unmerged;
+        use crate::{parse_score, to_musicxml};
+
+        // 1. Separate <direction placement="above"><words>Tempo Di Marcia</words></direction>
+        //    (and non-wordlist <words>Con slancio</words>, plus negative controls:
+        //    placement="below", staff=2, and non-colocated beat) at (measure 1, onset 0.25)
+        //    with sibling <sound tempo="120"/> and <metronome> on a 2-staff piano score.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>2</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><rest/><duration>1</duration><voice>1</voice><type>16th</type><staff>1</staff></note>
+      <direction placement="above">
+        <direction-type><words>Tempo Di Marcia</words></direction-type>
+        <staff>1</staff>
+      </direction>
+      <direction placement="above">
+        <direction-type><words>Con slancio</words></direction-type>
+      </direction>
+      <direction placement="below">
+        <direction-type><words>dolce</words></direction-type>
+        <staff>1</staff>
+      </direction>
+      <direction placement="above">
+        <direction-type><words>Con affetto</words></direction-type>
+        <staff>2</staff>
+      </direction>
+      <direction placement="above">
+        <direction-type><words/></direction-type>
+        <staff>1</staff>
+        <sound tempo="120"/>
+      </direction>
+      <direction placement="above">
+        <direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>100</per-minute></metronome></direction-type>
+        <staff>1</staff>
+        <sound tempo="100"/>
+      </direction>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>3</duration><voice>1</voice><type>eighth</type><dot/><staff>1</staff></note>
+      <direction placement="above">
+        <direction-type><words>Con anima</words></direction-type>
+        <staff>1</staff>
+      </direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <backup><duration>8</duration></backup>
+      <note><pitch><step>A</step><octave>2</octave></pitch><duration>4</duration><voice>2</voice><type>quarter</type><staff>2</staff></note>
+      <note><pitch><step>E</step><octave>3</octave></pitch><duration>4</duration><voice>2</voice><type>quarter</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let evs = super::bekern_events(xml).expect("bekern_events");
+        let hds = super::staff_headers(xml).expect("staff_headers");
+
+        let a4 = evs
+            .iter()
+            .find(|e| e.pitch == Some(('A', 4, 0)))
+            .expect("A4 event");
+        let a4_spans = &a4.full.as_deref().expect("A4 full ext").text_spans;
+        assert!(
+            a4_spans.iter().any(|(tag, txt)| tag == "<tempo>" && txt == "Tempo Di Marcia"),
+            "Tempo Di Marcia must encode as <tempo>: {a4_spans:?}"
+        );
+        assert!(
+            a4_spans.iter().any(|(tag, txt)| tag == "<tempo>" && txt == "Con slancio"),
+            "Non-wordlist co-located placement=above <words> with unspecified staff must promote to <tempo>: {a4_spans:?}"
+        );
+        assert!(
+            a4_spans.iter().any(|(tag, txt)| tag == "<dir>" && txt == "dolce"),
+            "placement=below <words> at same onset must remain <dir>: {a4_spans:?}"
+        );
+
+        let a2 = evs
+            .iter()
+            .find(|e| e.pitch == Some(('A', 2, 0)))
+            .expect("A2 event");
+        let a2_spans = &a2.full.as_deref().expect("A2 full ext").text_spans;
+        assert!(
+            a2_spans.iter().any(|(tag, txt)| tag == "<dir>" && txt == "Con affetto"),
+            "staff=2 <words> at same onset must remain <dir>: {a2_spans:?}"
+        );
+
+        let c5 = evs
+            .iter()
+            .find(|e| e.pitch == Some(('C', 5, 0)))
+            .expect("C5 event");
+        let c5_spans = &c5.full.as_deref().expect("C5 full ext").text_spans;
+        assert!(
+            c5_spans.iter().any(|(tag, txt)| tag == "<dir>" && txt == "Con anima"),
+            "Non-colocated <words> at a different onset in the same measure must remain <dir>: {c5_spans:?}"
+        );
+
+        // Round-trip through full and v5 beKern -> decode.rs -> to_musicxml:
+        // Tempo headings must land on staff=1 with placement="above".
+        for (label, toks) in [
+            ("full", to_bekern_full(&evs, &hds).expect("to_bekern_full").0),
+            ("v5", to_bekern_v5(&evs, &hds).expect("to_bekern_v5").0),
+        ] {
+            let stream = toks.join(" ");
+            let dec = decode_bekern_unmerged(&stream).expect("decode");
+            assert!(
+                dec.parts[0].measure_attrs[0].timed_events.iter().any(|te| {
+                    matches!(te.kind.as_str(), "tempo" | "tempo_v5")
+                        && (te.value.contains("Tempo Di Marcia") || te.value.contains("tempo-di-marcia"))
+                }),
+                "{label}: Tempo Di Marcia missing from staff 0 timed_events: {:?}",
+                dec.parts[0].measure_attrs[0].timed_events
+            );
+            assert!(
+                dec.parts[0].measure_attrs[0]
+                    .timed_events
+                    .iter()
+                    .any(|te| te.kind == "tempo" && te.value.contains("Con slancio")),
+                "{label}: Con slancio must decode as kind=\"tempo\" on staff 0: {:?}",
+                dec.parts[0].measure_attrs[0].timed_events
+            );
+            let (score, mut losses) = parse_score(&dec).expect("parse_score");
+            let out_xml = to_musicxml(&score, &mut losses);
+            let expected_con_slancio = if label == "full" {
+                "<direction placement=\"above\"><direction-type><words>Con slancio</words></direction-type><staff>1</staff></direction>"
+            } else {
+                "<direction placement=\"above\"><direction-type><words>Tempo Di Marcia Con slancio</words></direction-type><staff>1</staff></direction>"
+            };
+            assert!(
+                out_xml.contains(expected_con_slancio),
+                "{label}: expected Con slancio on staff=1 placement=above, got:\n{out_xml}"
+            );
+            assert!(
+                out_xml.contains("<direction placement=\"above\">")
+                    && (out_xml.contains("<words>Tempo Di Marcia")
+                        || out_xml.contains("<words>Tempo di marcia")),
+                "{label}: expected Tempo Di Marcia with placement=above, got:\n{out_xml}"
+            );
+            assert!(
+                !out_xml.contains("Tempo Di Marcia</words></direction-type><staff>2</staff>")
+                    && !out_xml.contains("Tempo di marcia</words></direction-type><staff>2</staff>")
+                    && !out_xml.contains("Con slancio</words></direction-type><staff>2</staff>"),
+                "{label}: tempo heading leaked to staff 2:\n{out_xml}"
+            );
+        }
+
+        // 2. Sibling <sound tempo="120"/> without <metronome> AND with <direction print-object="no">
+        //    plus unspecified <staff> where staff=2 note immediately follows.
+        let xml_sound_only = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <direction placement="above">
+        <direction-type><words>Con slancio</words></direction-type>
+      </direction>
+      <direction print-object="no">
+        <sound tempo="120"/>
+      </direction>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>2</voice><type>whole</type><staff>2</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let evs2 = super::bekern_events(xml_sound_only).expect("bekern_events sound only");
+        let hds2 = super::staff_headers(xml_sound_only).expect("staff_headers sound only");
+        let stream2 = to_bekern_v5(&evs2, &hds2).unwrap().0.join(" ");
+        let dec2 = decode_bekern_unmerged(&stream2).expect("decode2");
+        let (sc2, mut l2) = parse_score(&dec2).expect("parse2");
+        let xml2 = to_musicxml(&sc2, &mut l2);
+        assert!(
+            xml2.contains("<direction placement=\"above\"><direction-type><words>Con slancio</words></direction-type><staff>1</staff></direction>"),
+            "unspecified-staff co-located above <words> with sibling <sound tempo> must round-trip to staff=1 placement=above:\n{xml2}"
+        );
+    }
+
+    #[test]
+    fn l46_25_multilingual_above_words_stay_dir_midpiece_and_promote_at_opening_or_colocated() {
+        // 1. Mid-piece multilingual `placement="above"` `<words>` without `<sound tempo>` or
+        //    `<metronome>` MUST stay `<dir>` (zero wordlist gap), while explicit tempo keywords
+        //    ("Allegro") and co-located `<sound tempo>`/`<metronome>` still classify as `<tempo>`,
+        //    and opening position (measure 1, onset 0) promotes non-`is_non_tempo_dir` `<words>`.
+        let midpiece_words = [
+            "rõõmsalt",
+            "hiljaa",
+            "très doux",
+            "śpiewnie",
+            "něžně",
+            "ærbødig",
+            "con cariño",
+        ];
+        for w in midpiece_words {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>2</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <direction placement="above"><direction-type><words>Rõõmsalt, kergelt</words></direction-type></direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>quarter</type></note>
+      <direction placement="above"><direction-type><words>rõõmsalt</words></direction-type></direction>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="2">
+      <direction placement="above"><direction-type><words>{w}</words></direction-type></direction>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="3">
+      <direction placement="above"><direction-type><words>{w}</words></direction-type></direction>
+      <direction print-object="no"><sound tempo="112"/></direction>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="4">
+      <direction placement="above"><direction-type><words>Allegro</words></direction-type></direction>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>"#
+            );
+            let evs = super::bekern_events(&xml).expect("l46_25 bekern_events");
+            assert_eq!(
+                evs[0].full.as_deref().unwrap().text_spans,
+                vec![("<tempo>".to_string(), "Rõõmsalt, kergelt".to_string())],
+                "m1 onset 0 opening fallback failed for {w}"
+            );
+            assert_eq!(
+                evs[1].full.as_deref().unwrap().text_spans,
+                vec![("<dir>".to_string(), "rõõmsalt".to_string())],
+                "m1 beat 2 mid-measure must stay <dir> for {w}"
+            );
+            assert_eq!(
+                evs[2].full.as_deref().unwrap().text_spans,
+                vec![("<dir>".to_string(), w.to_string())],
+                "m2 mid-piece {w:?} without sound/metronome must stay <dir>"
+            );
+            assert_eq!(
+                evs[3].full.as_deref().unwrap().text_spans,
+                vec![("<tempo>".to_string(), w.to_string())],
+                "m3 co-located <sound tempo> must still promote {w:?} to <tempo>"
+            );
+            assert_eq!(
+                evs[4].full.as_deref().unwrap().text_spans,
+                vec![("<tempo>".to_string(), "Allegro".to_string())],
+                "m4 explicit tempo keyword must remain <tempo>"
+            );
+        }
+
+        // 2. Opening measure onset 0 negative controls: `is_non_tempo_dir` ("pizz.", "Solo")
+        //    and `staff=2` must still stay `<dir>` without a co-located `<sound tempo>`/`<metronome>`.
+        for non_tempo in ["pizz.", "Solo", "8va"] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions><time><beats>2</beats><beat-type>4</beat-type></time><staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef><clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <direction placement="above"><direction-type><words>{non_tempo}</words></direction-type><staff>1</staff></direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>2</duration></backup>
+      <direction placement="above"><direction-type><words>Rõõmsalt</words></direction-type><staff>2</staff></direction>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>2</duration><voice>2</voice><type>half</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"#
+            );
+            let evs = super::bekern_events(&xml).expect("opening negative control");
+            assert_eq!(
+                evs[0].full.as_deref().unwrap().text_spans,
+                vec![("<dir>".to_string(), non_tempo.to_string())],
+                "m1 onset 0 {non_tempo:?} must stay <dir>"
+            );
+            assert_eq!(
+                evs[1].full.as_deref().unwrap().text_spans,
+                vec![("<dir>".to_string(), "Rõõmsalt".to_string())],
+                "m1 onset 0 staff=2 must stay <dir>"
+            );
+        }
+
+        // 3. Co-located <sound tempo> must NOT promote non-tempo directions (pizz., Solo, dolce) to <tempo>.
+        for non_tempo in ["pizz.", "Solo", "dolce"] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Violin</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>2</divisions><time><beats>2</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="above"><direction-type><words>{non_tempo}</words></direction-type></direction>
+      <direction print-object="no"><sound tempo="112"/></direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="2">
+      <direction placement="above"><direction-type><words>{non_tempo}</words></direction-type></direction>
+      <direction print-object="no"><sound tempo="120"/></direction>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>"#
+            );
+            let evs = super::bekern_events(&xml).expect("colocated non-tempo negative control");
+            assert_eq!(
+                evs[0].full.as_deref().unwrap().text_spans,
+                vec![("<dir>".to_string(), non_tempo.to_string())],
+                "m1 co-located <sound tempo> must not promote {non_tempo:?} to <tempo>"
+            );
+            assert_eq!(
+                evs[1].full.as_deref().unwrap().text_spans,
+                vec![("<dir>".to_string(), non_tempo.to_string())],
+                "m2 co-located <sound tempo> must not promote {non_tempo:?} to <tempo>"
+            );
+        }
     }
 }
