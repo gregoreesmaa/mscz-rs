@@ -1667,6 +1667,7 @@ pub struct VocabIndex {
     time_slash_id: Option<usize>,
     time_close_id: Option<usize>,
     time_hidden_id: Option<usize>,
+    key_hidden_id: Option<usize>,
     key_custom_open_id: Option<usize>,
     key_custom_close_id: Option<usize>,
     volta_open_id: Option<usize>,
@@ -1802,6 +1803,7 @@ impl VocabIndex {
         let mut time_slash_id = None;
         let mut time_close_id = None;
         let mut time_hidden_id = None;
+        let mut key_hidden_id = None;
         let mut key_custom_open_id = None;
         let mut key_custom_close_id = None;
         let mut volta_open_id = None;
@@ -1980,6 +1982,7 @@ impl VocabIndex {
                 "time-slash" => time_slash_id = Some(i),
                 "time-close" => time_close_id = Some(i),
                 "time-hidden" => time_hidden_id = Some(i),
+                "key-hidden" => key_hidden_id = Some(i),
                 "key-custom-open" => key_custom_open_id = Some(i),
                 "key-custom-close" => key_custom_close_id = Some(i),
                 "volta-open" => volta_open_id = Some(i),
@@ -2320,6 +2323,7 @@ impl VocabIndex {
             time_slash_id,
             time_close_id,
             time_hidden_id,
+            key_hidden_id,
             key_custom_open_id,
             key_custom_close_id,
             volta_open_id,
@@ -2811,6 +2815,48 @@ impl MusicState {
             return false;
         }
         !self.single_staff_hdr_repeat_capped(opts)
+    }
+
+    /// Returns `true` iff the token immediately preceding the current position
+    /// (accounting for whether the current token has already been pushed to `recent`)
+    /// is a key signature declaration that `key-hidden` may modify.
+    fn prev_is_key_sig(&self, vocab: &VocabIndex, post_push: bool) -> bool {
+        let offset = 1 + usize::from(post_push);
+        if self.recent.len() < offset {
+            return false;
+        }
+        let prev = self.recent[self.recent.len() - offset];
+        ((vocab.flags[prev] & TF_KEY) != 0 && Some(prev) != vocab.key_hidden_id)
+            || Some(prev) == vocab.key_custom_close_id
+    }
+
+    fn key_token_allowed(
+        &self,
+        id: usize,
+        vocab: &VocabIndex,
+        opts: &FsaOptions,
+        post_push: bool,
+    ) -> bool {
+        if Some(id) == vocab.key_hidden_id && self.prev_is_key_sig(vocab, post_push) {
+            return true;
+        }
+        self.header_key_ok(opts)
+    }
+
+    /// In non-strict `pure_cfg_rational` mode, allow repeated `bar-rest` tokens in the
+    /// same voice segment while bounded by `beat_limit_rat` (matching `rest` duration rules).
+    /// Strict mode, legacy mode, and unbarred meters keep the single `bar-rest` limit.
+    fn dup_bar_rest_blocked(&self, opts: &FsaOptions) -> bool {
+        if !self.seg_has_bar_rest {
+            return false;
+        }
+        if opts.strict || !opts.pure_cfg_rational {
+            return true;
+        }
+        match self.active_tsig_rat() {
+            Some(ts) => self.blocks_duration(ts, opts),
+            None => true,
+        }
     }
 
     fn header_time_ok(&self, opts: &FsaOptions) -> bool {
@@ -7406,19 +7452,28 @@ impl BekernFsa {
                 return Ok(());
             }
             if (f & TF_KEY) != 0 {
-                if !self.opts.syntax_only && !self.state.ms.header_key_ok(&self.opts) {
-                    return Err(format!("header/mid-bar key cap exceeded {tok:?}"));
-                }
-                if self.state.ms.header_open {
-                    let hdr = self
+                let is_key_hidden_mod = Some(id) == self.vocab.key_hidden_id
+                    && self.state.ms.prev_is_key_sig(&self.vocab, true);
+                if !self.opts.syntax_only
+                    && !self
                         .state
                         .ms
-                        .cur_hdr_tuple
-                        .get_or_insert([None, None, None]);
-                    hdr[1] = Some(id);
-                    self.state.ms.header_keys += 1;
-                } else {
-                    self.state.ms.midbar_keys += 1;
+                        .key_token_allowed(id, &self.vocab, &self.opts, true)
+                {
+                    return Err(format!("header/mid-bar key cap exceeded {tok:?}"));
+                }
+                if !is_key_hidden_mod {
+                    if self.state.ms.header_open {
+                        let hdr = self
+                            .state
+                            .ms
+                            .cur_hdr_tuple
+                            .get_or_insert([None, None, None]);
+                        hdr[1] = Some(id);
+                        self.state.ms.header_keys += 1;
+                    } else {
+                        self.state.ms.midbar_keys += 1;
+                    }
                 }
                 self.state.ms.last_was_time = false;
                 self.state.ms.consec_time_count = 0;
@@ -7882,7 +7937,7 @@ impl BekernFsa {
             }
             // TF_BAR_REST
             if !self.opts.syntax_only {
-                if self.state.ms.seg_has_bar_rest {
+                if self.state.ms.dup_bar_rest_blocked(&self.opts) {
                     return Err("duplicate bar-rest in same voice segment".to_string());
                 }
                 if !self.opts.pure_cfg_rational
@@ -7906,7 +7961,12 @@ impl BekernFsa {
             self.state.ms.onset_last_midi = None;
             if let Some(ts_rat) = self.state.ms.active_tsig_rat() {
                 let seg = self.state.ms.seg;
-                if ts_rat.cmp_rat(self.state.ms.vcurs_rat[seg]) > 0 {
+                if self.state.ms.seg_has_bar_rest
+                    && !self.opts.strict
+                    && self.opts.pure_cfg_rational
+                {
+                    self.state.ms.vcurs_rat[seg] = self.state.ms.vcurs_rat[seg].add(ts_rat);
+                } else if ts_rat.cmp_rat(self.state.ms.vcurs_rat[seg]) > 0 {
                     self.state.ms.vcurs_rat[seg] = ts_rat;
                 }
             }
@@ -8942,7 +9002,7 @@ impl BekernFsa {
             let cur_used =
                 self.state.ms.vcurs_rat[self.state.ms.seg].add(self.state.ms.pending_value_rat());
             let bar_rest_capped = !self.opts.syntax_only
-                && (self.state.ms.seg_has_bar_rest
+                && (self.state.ms.dup_bar_rest_blocked(&self.opts)
                     || (!self.opts.pure_cfg_rational
                         && !self.state.ms.bar_has_pitched
                         && self.state.ms.consec_bar_rest_bars >= MAX_CONSECUTIVE_BAR_REST));
@@ -9008,6 +9068,10 @@ impl BekernFsa {
                         if let Some(koid) = self.vocab.key_custom_open_id {
                             set_id(mask, koid);
                         }
+                    }
+                } else if let Some(khid) = self.vocab.key_hidden_id {
+                    if self.state.ms.prev_is_key_sig(&self.vocab, false) {
+                        set_id(mask, khid);
                     }
                 }
                 if self.opts.syntax_only || self.state.ms.header_time_ok(&self.opts) {
@@ -11292,5 +11356,347 @@ mod tests {
                 pcr_st.step_token(t).unwrap();
             }
         }
+    }
+
+    fn exp145_test_vocab() -> Arc<VocabIndex> {
+        let mut toks = test_vocab_tokens();
+        for extra in [
+            "key+1",
+            "key-hidden",
+            "time-2-4",
+            "bar-double",
+            "bar-none",
+            "rest-hidden",
+            "dot",
+            "<sys_lyr>",
+        ] {
+            if !toks.contains(&extra) {
+                toks.push(extra);
+            }
+        }
+        VocabIndex::from_tokens(&toks).unwrap()
+    }
+
+    #[test]
+    fn pure_cfg_rational_allows_bounded_repeated_bar_rest_in_non_strict_only() {
+        let vocab = exp145_test_vocab();
+        let br_id = vocab.id_of("bar-rest").unwrap();
+        let sel = DecodeSelectOptions::default();
+
+        // 1. Non-strict pure_cfg_rational accepts 2x bar-rest in 4/4, 3/4, 2/4
+        //    and rejects overflow (3rd bar-rest in 4/4 and 3/4).
+        for (time_tok, allow_count) in [("time-4-4", 2usize), ("time-3-4", 2), ("time-2-4", 4)] {
+            let mut fsa = BekernFsa::new(
+                Arc::clone(&vocab),
+                FsaOptions {
+                    strict: false,
+                    pure_cfg_rational: true,
+                    ..Default::default()
+                },
+            );
+            for t in ["<schema:full>", "<part>", "<staff-def>", "clef-G-2", "key+0", time_tok] {
+                fsa.step_token(t).unwrap();
+            }
+            fsa.step_token("voice-1").unwrap();
+            for _ in 0..allow_count {
+                assert!(fsa.allowed_ids(&sel).contains(&br_id));
+                fsa.step_token("bar-rest").unwrap();
+            }
+            assert!(
+                !fsa.allowed_ids(&sel).contains(&br_id),
+                "expected meter-bounded rejection after {allow_count} bar-rests in {time_tok}"
+            );
+            assert!(fsa.step_token("bar-rest").is_err());
+            assert!(fsa.last_legal_count() > 0);
+            assert!(!fsa.had_zero_legal_continuations());
+            fsa.step_token("bar").unwrap();
+            assert!(fsa.allowed_ids(&sel).contains(&br_id));
+        }
+
+        // 2. Repeated bar-rest across <staff> and after time-4-4 matches exp-tabgrid-145 patterns.
+        let mut fsa_ms = BekernFsa::new(
+            Arc::clone(&vocab),
+            FsaOptions {
+                strict: false,
+                pure_cfg_rational: true,
+                ..Default::default()
+            },
+        );
+        for t in [
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "<part>",
+            "<staff-def>",
+            "clef-F-4",
+            "key+0",
+            "time-4-4",
+            "voice-1",
+            "bar-rest",
+            "bar-rest",
+            "<staff>",
+            "voice-1",
+            "bar-rest",
+            "bar-rest",
+            "bar",
+            "voice-1",
+            "bar-rest",
+            "bar-rest",
+            "bar",
+        ] {
+            let tid = vocab.id_of(t).unwrap();
+            assert!(fsa_ms.allowed_ids(&sel).contains(&tid), "mask rejected {t}");
+            fsa_ms.step_token(t).unwrap();
+        }
+        assert!(fsa_ms.can_emit_eos(None, None));
+
+        // 3. Strict pure_cfg_rational, legacy mode, and unbarred meters still reject dup bar-rest.
+        for (opts, time_tok) in [
+            (
+                FsaOptions {
+                    strict: true,
+                    pure_cfg_rational: true,
+                    ..Default::default()
+                },
+                "time-4-4",
+            ),
+            (
+                FsaOptions {
+                    strict: false,
+                    pure_cfg_rational: false,
+                    ..Default::default()
+                },
+                "time-4-4",
+            ),
+            (
+                FsaOptions {
+                    strict: false,
+                    pure_cfg_rational: true,
+                    ..Default::default()
+                },
+                "time-senza-misura",
+            ),
+        ] {
+            let mut fsa = BekernFsa::new(Arc::clone(&vocab), opts);
+            for t in [
+                "<schema:full>",
+                "<part>",
+                "<staff-def>",
+                "clef-G-2",
+                "key+0",
+                time_tok,
+                "voice-1",
+                "bar-rest",
+            ] {
+                fsa.step_token(t).unwrap();
+            }
+            assert!(!fsa.allowed_ids(&sel).contains(&br_id));
+            assert!(fsa.step_token("bar-rest").is_err());
+        }
+    }
+
+    #[test]
+    fn key_hidden_modifier_allowed_after_key_sig_without_weakening_key_caps() {
+        let vocab = exp145_test_vocab();
+        let kh_id = vocab.id_of("key-hidden").unwrap();
+        let k2_id = vocab.id_of("key+2").unwrap();
+        let sel = DecodeSelectOptions::default();
+
+        for strict in [false, true] {
+            let mut fsa = BekernFsa::new(
+                Arc::clone(&vocab),
+                FsaOptions {
+                    strict,
+                    pure_cfg_rational: true,
+                    ..Default::default()
+                },
+            );
+            // Header `key+1 key-hidden` does not double-count `header_keys` (1 declared staff).
+            let seq = [
+                "<schema:full>",
+                "<part>",
+                "<staff-def>",
+                "clef-G-2",
+                "key+1",
+                "key-hidden",
+                "time-4-4",
+                "voice-1",
+                "bar-rest",
+                "bar",
+                "key+1",
+                "key-hidden",
+                "voice-1",
+                "whole",
+                "C",
+                "4",
+                "bar-double",
+                "key-1",
+                "key-hidden",
+                "voice-1",
+                "whole",
+                "D",
+                "4",
+                "bar",
+                "key-custom-open",
+                "key-custom-close",
+                "key-hidden",
+                "voice-1",
+                "whole",
+                "E",
+                "4",
+                "bar",
+            ];
+            for t in seq {
+                let tid = vocab.id_of(t).unwrap();
+                assert!(
+                    fsa.allowed_ids(&sel).contains(&tid),
+                    "strict={strict} mask rejected {t}"
+                );
+                fsa.step_token(t).unwrap();
+            }
+            // Reject duplicate `key-hidden` and second `key+2` immediately after `key+1 key-hidden`.
+            fsa.step_token("key+1").unwrap();
+            assert!(fsa.allowed_ids(&sel).contains(&kh_id));
+            assert!(!fsa.allowed_ids(&sel).contains(&k2_id));
+            assert!(fsa.step_token("key+2").is_err());
+
+            fsa.step_token("key-hidden").unwrap();
+            assert!(!fsa.allowed_ids(&sel).contains(&kh_id));
+            assert!(!fsa.allowed_ids(&sel).contains(&k2_id));
+            assert!(fsa.step_token("key-hidden").is_err());
+            assert!(fsa.step_token("key+2").is_err());
+
+            // Reject `key-hidden` detached from key signature once `midbar_keys == 1`.
+            fsa.step_token("voice-1").unwrap();
+            assert!(!fsa.allowed_ids(&sel).contains(&kh_id));
+            assert!(fsa.step_token("key-hidden").is_err());
+            fsa.step_token("whole").unwrap();
+            fsa.step_token("F").unwrap();
+            fsa.step_token("4").unwrap();
+            fsa.step_token("bar").unwrap();
+            assert!(fsa.can_emit_eos(None, None));
+
+            // Strict mode rejects mid-bar `key-hidden` after a partial beat.
+            if strict {
+                fsa.step_token("voice-1").unwrap();
+                fsa.step_token("quarter").unwrap();
+                fsa.step_token("C").unwrap();
+                fsa.step_token("4").unwrap();
+                assert!(!fsa.allowed_ids(&sel).contains(&kh_id));
+                assert!(fsa.step_token("key-hidden").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn empty_span_sys_boundaries_pass_and_rest_hidden_conserves_meter() {
+        let vocab = exp145_test_vocab();
+        let sel = DecodeSelectOptions::default();
+
+        // 1. Clean empty `<dir> </text_span>` and `bar-none <sys_lyr> </text_span>` allow `<sys>` and `<eos>`.
+        let mut fsa = BekernFsa::new(
+            Arc::clone(&vocab),
+            FsaOptions {
+                strict: false,
+                pure_cfg_rational: true,
+                ..Default::default()
+            },
+        );
+        let seq = [
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "voice-1",
+            "whole",
+            "C",
+            "4",
+            "bar",
+            "<dir>",
+            "</text_span>",
+            "<dir>",
+            "</text_span>",
+            "<sys>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "voice-1",
+            "whole",
+            "D",
+            "4",
+            "bar-none",
+            "<sys_lyr>",
+            "</text_span>",
+            "<sys>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "voice-1",
+            "whole",
+            "E",
+            "4",
+            "bar",
+        ];
+        for t in seq {
+            let tid = vocab.id_of(t).unwrap();
+            assert!(fsa.allowed_ids(&sel).contains(&tid), "mask rejected {t}");
+            fsa.step_token(t).unwrap();
+        }
+        assert!(fsa.can_emit_sys());
+        assert!(fsa.can_emit_eos(None, None));
+
+        // Unclosed text span still blocks `<sys>` and `<eos>`.
+        fsa.step_token("<sys_lyr>").unwrap();
+        assert!(!fsa.can_emit_sys());
+        assert!(!fsa.can_emit_eos(None, None));
+        fsa.step_token("</text_span>").unwrap();
+        assert!(fsa.can_emit_sys());
+
+        // 2. `rest-hidden` conserves exact rational meter capacity (`4 + 6 = 10` in non-strict 4/4):
+        //    overflowing `half` / `dot` / `whole` remain rejected without deadlock.
+        let mut fsa_rh = BekernFsa::new(
+            Arc::clone(&vocab),
+            FsaOptions {
+                strict: false,
+                pure_cfg_rational: true,
+                ..Default::default()
+            },
+        );
+        for t in [
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "voice-1",
+            "bar-rest",
+            "rest-hidden",
+            "whole",
+            "dot",
+        ] {
+            fsa_rh.step_token(t).unwrap();
+        }
+        let half_id = vocab.id_of("half").unwrap();
+        let dot_id = vocab.id_of("dot").unwrap();
+        let bar_id = vocab.id_of("bar").unwrap();
+        let allowed = fsa_rh.allowed_ids(&sel);
+        assert!(allowed.contains(&bar_id));
+        assert!(!allowed.contains(&half_id));
+        assert!(!allowed.contains(&dot_id));
+        assert!(fsa_rh.last_legal_count() > 0);
+        assert!(!fsa_rh.had_zero_legal_continuations());
+        assert!(fsa_rh.step_token("half").is_err());
+        assert!(fsa_rh.step_token("dot").is_err());
+        fsa_rh.step_token("bar").unwrap();
     }
 }
