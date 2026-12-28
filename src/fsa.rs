@@ -16,6 +16,7 @@
 //!   arena ready for WASM / FFI C-ABI wiring.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -26,6 +27,8 @@ pub const MAX_LAYER3_SPAN_TOKENS: usize = 128;
 pub const MAX_TUPLET_VAL: u16 = 32;
 pub const DEFAULT_MAX_TUPLET_DEPTH: usize = 2;
 pub const DEFAULT_MODE_GATE_CONF_THRESH: f32 = 0.75;
+/// Exact LCM quarter-note tick grid matching `decode::MAX_AUTO_DIVISIONS`.
+pub const PURE_CFG_TICK_GRID: i64 = 8_168_160;
 
 const MAX_CHORDS_PER_ONSET: usize = 8;
 const MAX_CONSECUTIVE_GRACE: usize = 8;
@@ -68,7 +71,8 @@ const DIAG_GAP_CAP: f32 = 160.0;
 // ---------------------------------------------------------------------------
 
 /// Configuration flags for [`BekernFsa`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct FsaOptions {
     pub strict: bool,
     pub allow_percussion_tab: bool,
@@ -78,6 +82,8 @@ pub struct FsaOptions {
     pub allow_legacy_harm: bool,
     pub ban_v5_tempo_words: bool,
     pub syntax_only: bool,
+    #[serde(default)]
+    pub pure_cfg_rational: bool,
 }
 
 impl Default for FsaOptions {
@@ -91,6 +97,7 @@ impl Default for FsaOptions {
             allow_legacy_harm: false,
             ban_v5_tempo_words: false,
             syntax_only: false,
+            pure_cfg_rational: false,
         }
     }
 }
@@ -228,6 +235,50 @@ impl Rat {
             num: (1i64 << (shift + 1)) - 1,
             den: 1i64 << shift,
         }
+    }
+
+    /// Returns `true` iff this rational duration quantizes exactly onto [`PURE_CFG_TICK_GRID`].
+    #[inline]
+    pub fn fits_tick_grid(self) -> bool {
+        self.den > 0 && PURE_CFG_TICK_GRID % self.den == 0
+    }
+
+    /// Convert to exact integer ticks on [`PURE_CFG_TICK_GRID`] if divisible without rounding.
+    pub fn to_tick_grid(self) -> Option<i128> {
+        if !self.fits_tick_grid() {
+            return None;
+        }
+        let num = (self.num as i128).checked_mul(PURE_CFG_TICK_GRID as i128)?;
+        let den = self.den as i128;
+        if num % den == 0 {
+            Some(num / den)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn add_cmp_gt(self, addend: Self, limit: Self, use_tick_grid: bool) -> bool {
+        if use_tick_grid {
+            if let (Some(a), Some(b), Some(l)) = (
+                self.to_tick_grid(),
+                addend.to_tick_grid(),
+                limit.to_tick_grid(),
+            ) {
+                return a + b > l;
+            }
+        }
+        self.add(addend).cmp_rat(limit) > 0
+    }
+
+    #[inline]
+    fn cmp_ge(self, other: Self, use_tick_grid: bool) -> bool {
+        if use_tick_grid {
+            if let (Some(a), Some(b)) = (self.to_tick_grid(), other.to_tick_grid()) {
+                return a >= b;
+            }
+        }
+        self.cmp_rat(other) >= 0
     }
 }
 
@@ -2847,7 +2898,7 @@ impl MusicState {
             return true;
         }
         if let Some(ts) = self.active_tsig_rat() {
-            return cur_used.cmp_rat(ts) >= 0;
+            return cur_used.cmp_ge(ts, opts.pure_cfg_rational);
         }
         false
     }
@@ -2860,12 +2911,21 @@ impl MusicState {
             return false;
         };
         let ev_rat = base_rat.mul(self.open_scale_rat());
-        if opts.strict && ((ev_rat.num as f64 * 480.0) / ev_rat.den as f64).round() <= 0.0 {
-            return true;
+        if opts.strict {
+            if opts.pure_cfg_rational {
+                if let Some(ev_ticks) = ev_rat.to_tick_grid() {
+                    if ev_ticks <= 0 {
+                        return true;
+                    }
+                } else if ev_rat.num <= 0 {
+                    return true;
+                }
+            } else if ((ev_rat.num as f64 * 480.0) / ev_rat.den as f64).round() <= 0.0 {
+                return true;
+            }
         }
         let used = self.vcurs_rat[self.seg].add(self.pending_value_rat());
-        let total = used.add(ev_rat);
-        total.cmp_rat(limit) > 0
+        used.add_cmp_gt(ev_rat, limit, opts.pure_cfg_rational)
     }
 
     fn dot_ok(&self, opts: &FsaOptions) -> bool {
@@ -2887,8 +2947,7 @@ impl MusicState {
         let val = base
             .mul(Rat::dot_mult(self.ev_dots + 1))
             .mul(self.open_scale_rat());
-        let total = self.vcurs_rat[self.seg].add(val);
-        total.cmp_rat(limit) <= 0
+        !self.vcurs_rat[self.seg].add_cmp_gt(val, limit, opts.pure_cfg_rational)
     }
 
     fn bar_is_full(&self, opts: &FsaOptions) -> bool {
@@ -2900,10 +2959,10 @@ impl MusicState {
         };
         let used = self.vcurs_rat[self.seg].add(self.pending_value_rat());
         if opts.strict {
-            return used.cmp_rat(limit) >= 0;
+            return used.cmp_ge(limit, opts.pure_cfg_rational);
         }
         let min_ev = Rat { num: 1, den: 32 }.mul(self.open_scale_rat());
-        used.add(min_ev).cmp_rat(limit) > 0
+        used.add_cmp_gt(min_ev, limit, opts.pure_cfg_rational)
     }
 
     fn short_pickup_time_ok(&self, vocab: &VocabIndex) -> bool {
@@ -3155,13 +3214,16 @@ impl MusicState {
             let scale_rat = self.drained_scale_rat();
             if !self.ev_chord && !self.ev_grace && !opts.syntax_only {
                 let val_rat = base_rat.mul(Rat::dot_mult(self.ev_dots)).mul(scale_rat);
-                let new_cur = self.vcurs_rat[self.seg].add(val_rat);
                 if let Some(limit) = self.beat_limit_rat(opts) {
-                    if new_cur.cmp_rat(limit) > 0 {
+                    if self.vcurs_rat[self.seg].add_cmp_gt(
+                        val_rat,
+                        limit,
+                        opts.pure_cfg_rational,
+                    ) {
                         return Err("duration overshoots bar capacity".to_string());
                     }
                 }
-                self.vcurs_rat[self.seg] = new_cur;
+                self.vcurs_rat[self.seg] = self.vcurs_rat[self.seg].add(val_rat);
             }
         }
         self.ev_base_rat = None;
@@ -3397,7 +3459,7 @@ impl MusicState {
     }
 
     fn cycle_forbidden(&self, vocab: &VocabIndex, opts: &FsaOptions) -> Option<usize> {
-        if opts.syntax_only || self.header_open {
+        if opts.syntax_only || opts.pure_cfg_rational || self.header_open {
             return None;
         }
         if let Some(ftok) = self.bar_repeat_forbidden_tok {
@@ -4077,12 +4139,49 @@ impl FsaState {
 // BekernFsa
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Default)]
+struct LegalSignal {
+    last_legal_count: AtomicUsize,
+    had_zero_legal_continuations: AtomicBool,
+}
+
+impl Clone for LegalSignal {
+    fn clone(&self) -> Self {
+        Self {
+            last_legal_count: AtomicUsize::new(self.last_legal_count.load(Ordering::Relaxed)),
+            had_zero_legal_continuations: AtomicBool::new(
+                self.had_zero_legal_continuations.load(Ordering::Relaxed),
+            ),
+        }
+    }
+}
+
+impl LegalSignal {
+    #[inline]
+    fn set(&self, legal_count: usize, had_zero: bool) {
+        self.last_legal_count.store(legal_count, Ordering::Relaxed);
+        self.had_zero_legal_continuations
+            .store(had_zero, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn last_legal_count(&self) -> usize {
+        self.last_legal_count.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn had_zero(&self) -> bool {
+        self.had_zero_legal_continuations.load(Ordering::Relaxed)
+    }
+}
+
 /// Incremental constrained-decoding FSA unifying Python & TypeScript beKern v3/v4/v5.
 #[derive(Debug, Clone)]
 pub struct BekernFsa {
     vocab: Arc<VocabIndex>,
     opts: FsaOptions,
     state: FsaState,
+    legal_signal: LegalSignal,
 }
 
 impl BekernFsa {
@@ -4090,10 +4189,14 @@ impl BekernFsa {
         if opts.max_tuplet_depth == 0 {
             opts.max_tuplet_depth = 1;
         }
+        if opts.pure_cfg_rational {
+            opts.syntax_only = false;
+        }
         Self {
             vocab,
             opts,
             state: FsaState::new(),
+            legal_signal: LegalSignal::default(),
         }
     }
 
@@ -4107,13 +4210,25 @@ impl BekernFsa {
         &self.opts
     }
 
+    #[inline]
+    pub fn last_legal_count(&self) -> usize {
+        self.legal_signal.last_legal_count()
+    }
+
+    #[inline]
+    pub fn had_zero_legal_continuations(&self) -> bool {
+        self.legal_signal.had_zero()
+    }
+
     pub fn reset(&mut self) {
         self.state = FsaState::new();
+        self.legal_signal.set(0, false);
     }
 
     pub fn reset_system(&mut self) {
         self.state
             .reset_system_only(&self.vocab, self.opts.syntax_only);
+        self.legal_signal.set(0, false);
     }
 
     #[inline]
@@ -4214,7 +4329,7 @@ impl BekernFsa {
         if !self.state.ms.is_safe_span_mode() {
             return false;
         }
-        if self.state.ms.sys_count >= MAX_SYSTEMS - 1 {
+        if !self.opts.pure_cfg_rational && self.state.ms.sys_count >= MAX_SYSTEMS - 1 {
             return false;
         }
         if self.state.has_open_tuplet() || self.state.in_text_span {
@@ -4225,6 +4340,9 @@ impl BekernFsa {
         }
         if !self.state.ms.sys_has_event {
             return false;
+        }
+        if self.opts.pure_cfg_rational {
+            return true;
         }
         let canon = self.state.ms.canonical_system_ids(&self.vocab);
         if canon.is_empty() {
@@ -4266,10 +4384,10 @@ impl BekernFsa {
         if self.opts.syntax_only {
             return self.state.ms.is_safe_span_mode();
         }
-        if self.state.ms.sys_count + 1 >= MAX_SYSTEMS {
+        if !self.opts.pure_cfg_rational && self.state.ms.sys_count + 1 >= MAX_SYSTEMS {
             return true;
         }
-        if self.state.ms.sys_is_capped() {
+        if !self.opts.pure_cfg_rational && self.state.ms.sys_is_capped() {
             return true;
         }
         self.state.ms.sys_has_event
@@ -4322,7 +4440,7 @@ impl BekernFsa {
     // -----------------------------------------------------------------------
 
     fn sys_lyr_should_force_close(&self) -> bool {
-        if !self.state.active_text_is_lyr {
+        if self.opts.pure_cfg_rational || !self.state.active_text_is_lyr {
             return false;
         }
         let onset_cap = 40isize.max(2 * (self.state.sys_note_count as isize));
@@ -4356,6 +4474,9 @@ impl BekernFsa {
                 "legacy <harm> span is forbidden in beKern v5; use inline <harm-open>..<harm-close>"
                     .to_string(),
             );
+        }
+        if self.opts.pure_cfg_rational {
+            return Ok(());
         }
         let sb = self.sys_bars();
         if self.state.sys_note_count == 0 && sb == 0 {
@@ -4534,7 +4655,7 @@ impl BekernFsa {
     }
 
     fn spanner_allowed_id(&self, id: usize) -> bool {
-        let cap_opens = self.state.consec_numbered_spanners >= 4;
+        let cap_opens = !self.opts.pure_cfg_rational && self.state.consec_numbered_spanners >= 4;
         let staff = self.state.ms.staves_in_bar;
         let open_slurs = self
             .state
@@ -5474,8 +5595,8 @@ impl BekernFsa {
             return Ok(());
         }
 
-        let bar_tok_capped_now =
-            self.state.ms.tokens_since_bar >= self.state.ms.effective_max_tokens_per_bar();
+        let bar_tok_capped_now = !self.opts.pure_cfg_rational
+            && self.state.ms.tokens_since_bar >= self.state.ms.effective_max_tokens_per_bar();
 
         if self.state.in_staff_def {
             if matches!(tok, "<harm-open>" | "<tempo-open>") {
@@ -5699,7 +5820,9 @@ impl BekernFsa {
                 return Ok(());
             }
             if (f & TF_LAYER3_BODY) != 0 {
-                if self.state.text_span_tokens >= MAX_LAYER3_SPAN_TOKENS {
+                if !self.opts.pure_cfg_rational
+                    && self.state.text_span_tokens >= MAX_LAYER3_SPAN_TOKENS
+                {
                     return Err(format!(
                         "Layer 3 text span exceeded MAX_LAYER3_SPAN_TOKENS={MAX_LAYER3_SPAN_TOKENS}"
                     ));
@@ -7053,6 +7176,7 @@ impl BekernFsa {
                 if (f & TF_ALTER) != 0 {
                     if !self.opts.strict
                         && !self.opts.syntax_only
+                        && !self.opts.pure_cfg_rational
                         && self.state.ms.ev_alters >= MAX_ALTERS_LAX
                     {
                         return Err("alter cap exceeded".to_string());
@@ -7120,7 +7244,10 @@ impl BekernFsa {
                 if (f & TF_LEGACY_MOD) != 0
                     || (self.tab_note_delegate_allowed(f, tok) && (f & TF_UNPITCHED) == 0)
                 {
-                    if !self.opts.syntax_only && self.state.ms.ev_mods >= MAX_MODS_PER_EVENT {
+                    if !self.opts.syntax_only
+                        && !self.opts.pure_cfg_rational
+                        && self.state.ms.ev_mods >= MAX_MODS_PER_EVENT
+                    {
                         return Err("modifier cap exceeded".to_string());
                     }
                     if Some(id) == self.vocab.cue_id {
@@ -7156,7 +7283,10 @@ impl BekernFsa {
                 if (f & TF_LEGACY_MOD) != 0
                     || (self.tab_note_delegate_allowed(f, tok) && (f & TF_UNPITCHED) == 0)
                 {
-                    if !self.opts.syntax_only && self.state.ms.ev_mods >= MAX_MODS_PER_EVENT {
+                    if !self.opts.syntax_only
+                        && !self.opts.pure_cfg_rational
+                        && self.state.ms.ev_mods >= MAX_MODS_PER_EVENT
+                    {
                         return Err("modifier cap exceeded".to_string());
                     }
                     if Some(id) == self.vocab.cue_id {
@@ -7192,7 +7322,10 @@ impl BekernFsa {
                     return Ok(());
                 }
                 if (f & TF_LEGACY_MOD) != 0 {
-                    if !self.opts.syntax_only && self.state.ms.ev_mods >= MAX_MODS_PER_EVENT {
+                    if !self.opts.syntax_only
+                        && !self.opts.pure_cfg_rational
+                        && self.state.ms.ev_mods >= MAX_MODS_PER_EVENT
+                    {
                         return Err("modifier cap exceeded".to_string());
                     }
                     if Some(id) == self.vocab.cue_id {
@@ -7539,10 +7672,15 @@ impl BekernFsa {
             let n = self.vocab.voice_num[id];
             if !self.opts.syntax_only {
                 let len_rec = self.state.ms.recent.len();
-                if len_rec >= 2 && self.state.ms.recent[len_rec - 2] == id {
+                if !self.opts.pure_cfg_rational
+                    && len_rec >= 2
+                    && self.state.ms.recent[len_rec - 2] == id
+                {
                     return Err(format!("duplicate voice marker {tok:?}"));
                 }
-                if self.state.ms.voice_switch_run >= MAX_CONSEC_VOICE_SWITCHES {
+                if !self.opts.pure_cfg_rational
+                    && self.state.ms.voice_switch_run >= MAX_CONSEC_VOICE_SWITCHES
+                {
                     return Err("consecutive voice switch cap exceeded".to_string());
                 }
                 if self.opts.strict
@@ -7619,7 +7757,10 @@ impl BekernFsa {
         }
 
         if (f & TF_GRACE) != 0 {
-            if !self.opts.syntax_only && self.state.ms.grace_run >= MAX_CONSECUTIVE_GRACE {
+            if !self.opts.syntax_only
+                && !self.opts.pure_cfg_rational
+                && self.state.ms.grace_run >= MAX_CONSECUTIVE_GRACE
+            {
                 return Err("grace run cap exceeded".to_string());
             }
             self.state.ms.grace_run += 1;
@@ -7639,9 +7780,10 @@ impl BekernFsa {
                 } else {
                     None
                 };
-                if self.state.ms.dir_run >= MAX_CONSEC_DIR_TOKENS
-                    || self.state.ms.last_dir_tok == Some(id)
-                    || prev_tok == Some(id)
+                if !self.opts.pure_cfg_rational
+                    && (self.state.ms.dir_run >= MAX_CONSEC_DIR_TOKENS
+                        || self.state.ms.last_dir_tok == Some(id)
+                        || prev_tok == Some(id))
                 {
                     return Err(format!("consecutive or capped direction token {tok:?}"));
                 }
@@ -7670,7 +7812,9 @@ impl BekernFsa {
                 if !self.state.ms.seg_last[self.state.ms.seg] {
                     return Err("dangling chord marker".to_string());
                 }
-                if self.state.ms.chords_on_onset >= MAX_CHORDS_PER_ONSET {
+                if !self.opts.pure_cfg_rational
+                    && self.state.ms.chords_on_onset >= MAX_CHORDS_PER_ONSET
+                {
                     return Err("chord cap exceeded".to_string());
                 }
                 if self.opts.enforce_chord_order
@@ -7740,7 +7884,8 @@ impl BekernFsa {
                 if self.state.ms.seg_has_bar_rest {
                     return Err("duplicate bar-rest in same voice segment".to_string());
                 }
-                if !self.state.ms.bar_has_pitched
+                if !self.opts.pure_cfg_rational
+                    && !self.state.ms.bar_has_pitched
                     && self.state.ms.consec_bar_rest_bars >= MAX_CONSECUTIVE_BAR_REST
                 {
                     return Err("consecutive bar-rest cap exceeded".to_string());
@@ -7799,6 +7944,8 @@ impl BekernFsa {
                 }
             }
         }
+        let legal_count = out_mask[..n].iter().filter(|&&m| m != 0).count();
+        self.legal_signal.set(legal_count, legal_count == 0);
         eos_ok
     }
 
@@ -7816,11 +7963,13 @@ impl BekernFsa {
     pub fn select_next_token(&self, logits: &[f32], opts: &DecodeSelectOptions) -> usize {
         let n = logits.len().min(self.vocab.len());
         if n == 0 {
+            self.legal_signal.set(0, true);
             return 0;
         }
         let mut mask = vec![0u8; n];
         self.allowed_mask_into(&mut mask, opts);
 
+        let mut viable_legal_count = 0usize;
         let mut first_legal: Option<usize> = None;
         let mut best_id = None;
         let mut best_val = f32::NEG_INFINITY;
@@ -7832,14 +7981,19 @@ impl BekernFsa {
                 first_legal = Some(i);
             }
             let v = logits[i];
+            if v > f32::NEG_INFINITY {
+                viable_legal_count += 1;
+            }
             if v > best_val {
                 best_val = v;
                 best_id = Some(i);
             }
         }
         if let Some(bid) = best_id {
+            self.legal_signal.set(viable_legal_count, false);
             return bid;
         }
+        self.legal_signal.set(0, true);
         if let Some(fl) = first_legal {
             return fl;
         }
@@ -7865,6 +8019,7 @@ impl BekernFsa {
     ) -> TokenUncertaintyStat {
         let n = logits.len().min(self.vocab.len());
         if n == 0 {
+            self.legal_signal.set(0, true);
             return TokenUncertaintyStat {
                 best_id: 0,
                 second_id: None,
@@ -7881,6 +8036,7 @@ impl BekernFsa {
         let mut mask = vec![0u8; n];
         self.allowed_mask_into(&mut mask, opts);
 
+        let mut viable_legal_count = 0usize;
         let mut first_legal: Option<usize> = None;
         let mut best_id: Option<usize> = None;
         let mut best_val = f32::NEG_INFINITY;
@@ -7895,6 +8051,9 @@ impl BekernFsa {
                 first_legal = Some(i);
             }
             let v = logits[i];
+            if v > f32::NEG_INFINITY {
+                viable_legal_count += 1;
+            }
             if v > best_val {
                 second_val = best_val;
                 second_id = best_id;
@@ -7907,6 +8066,11 @@ impl BekernFsa {
         }
 
         if let Some(bid) = best_id.or(first_legal) {
+            if best_id.is_some() {
+                self.legal_signal.set(viable_legal_count, false);
+            } else {
+                self.legal_signal.set(0, true);
+            }
             let eff_best_val = if best_id.is_some() {
                 best_val
             } else {
@@ -7927,6 +8091,8 @@ impl BekernFsa {
                 stats_opts,
             );
         }
+
+        self.legal_signal.set(0, true);
 
         // Unconstrained fallback if all legal logits were -inf/NaN
         let mut fb_best = 0usize;
@@ -7975,8 +8141,9 @@ impl BekernFsa {
 
         // 1. Active Layer 3 text span
         if self.state.in_text_span {
-            if self.state.text_span_tokens >= MAX_LAYER3_SPAN_TOKENS
-                || self.sys_lyr_should_force_close()
+            if !self.opts.pure_cfg_rational
+                && (self.state.text_span_tokens >= MAX_LAYER3_SPAN_TOKENS
+                    || self.sys_lyr_should_force_close())
             {
                 if let Some(cid) = self.vocab.text_close_id {
                     set_id(mask, cid);
@@ -8485,22 +8652,28 @@ impl BekernFsa {
             return false;
         }
 
-        let bar_tok_capped =
-            self.state.ms.tokens_since_bar >= self.state.ms.effective_max_tokens_per_bar();
-        let sys_capped = self.state.ms.sys_is_capped();
+        let bar_tok_capped = !self.opts.pure_cfg_rational
+            && self.state.ms.tokens_since_bar >= self.state.ms.effective_max_tokens_per_bar();
+        let sys_capped = !self.opts.pure_cfg_rational && self.state.ms.sys_is_capped();
         let not_capped = !sys_capped && !bar_tok_capped;
 
         // Decode anti-loop guards
-        let thresh = if opts.mode_gate_conf_thresh.is_finite() {
-            opts.mode_gate_conf_thresh
+        let text_gate_blocked = if self.opts.pure_cfg_rational {
+            false
         } else {
-            DEFAULT_MODE_GATE_CONF_THRESH
+            let thresh = if opts.mode_gate_conf_thresh.is_finite() {
+                opts.mode_gate_conf_thresh
+            } else {
+                DEFAULT_MODE_GATE_CONF_THRESH
+            };
+            opts.text_gate_prob
+                .is_some_and(|p| p.is_finite() && p < thresh)
         };
-        let text_gate_blocked = opts
-            .text_gate_prob
-            .is_some_and(|p| p.is_finite() && p < thresh);
-        let dir_span_blocked = self.state.consec_dir_spans >= MAX_CONSEC_DIR_SPANS;
-        let blocked_p2_tag_id = {
+        let dir_span_blocked =
+            !self.opts.pure_cfg_rational && self.state.consec_dir_spans >= MAX_CONSEC_DIR_SPANS;
+        let blocked_p2_tag_id = if self.opts.pure_cfg_rational {
+            None
+        } else {
             let r = &self.state.recent_l3_tags;
             let len = r.len();
             if len >= 4
@@ -8535,6 +8708,7 @@ impl BekernFsa {
                     || (!self.state.ms.alter_seen && !self.state.ms.dot_seen))
                     && (self.opts.strict
                         || self.opts.syntax_only
+                        || self.opts.pure_cfg_rational
                         || self.state.ms.ev_alters < MAX_ALTERS_LAX);
                 if alter_ok {
                     if chord_guard {
@@ -8567,7 +8741,10 @@ impl BekernFsa {
                 if let Some(te_id) = self.vocab.tie_stop_id {
                     set_id(mask, te_id);
                 }
-                if self.opts.syntax_only || self.state.ms.ev_mods < MAX_MODS_PER_EVENT {
+                if self.opts.syntax_only
+                    || self.opts.pure_cfg_rational
+                    || self.state.ms.ev_mods < MAX_MODS_PER_EVENT
+                {
                     for i in 0..n {
                         if (self.vocab.flags[i] & TF_LEGACY_MOD) != 0 {
                             set_id(mask, i);
@@ -8583,7 +8760,10 @@ impl BekernFsa {
                 if let Some(te_id) = self.vocab.tie_stop_id {
                     set_id(mask, te_id);
                 }
-                if self.opts.syntax_only || self.state.ms.ev_mods < MAX_MODS_PER_EVENT {
+                if self.opts.syntax_only
+                    || self.opts.pure_cfg_rational
+                    || self.state.ms.ev_mods < MAX_MODS_PER_EVENT
+                {
                     for i in 0..n {
                         if (self.vocab.flags[i] & TF_LEGACY_MOD) != 0 {
                             set_id(mask, i);
@@ -8601,7 +8781,10 @@ impl BekernFsa {
                         set_id(mask, did);
                     }
                 }
-                if self.opts.syntax_only || self.state.ms.ev_mods < MAX_MODS_PER_EVENT {
+                if self.opts.syntax_only
+                    || self.opts.pure_cfg_rational
+                    || self.state.ms.ev_mods < MAX_MODS_PER_EVENT
+                {
                     for i in 0..n {
                         if (self.vocab.flags[i] & TF_LEGACY_MOD) != 0 {
                             set_id(mask, i);
@@ -8700,6 +8883,7 @@ impl BekernFsa {
 
             if !open_tup
                 && (self.opts.syntax_only
+                    || self.opts.pure_cfg_rational
                     || self.state.ms.voice_switch_run < MAX_CONSEC_VOICE_SWITCHES)
             {
                 let last_rec = self.state.ms.recent.last().copied();
@@ -8707,7 +8891,7 @@ impl BekernFsa {
                     if (self.vocab.flags[i] & TF_VOICE) == 0 {
                         continue;
                     }
-                    if !self.opts.syntax_only && last_rec == Some(i) {
+                    if !self.opts.syntax_only && !self.opts.pure_cfg_rational && last_rec == Some(i) {
                         continue;
                     }
                     if !self.opts.syntax_only && self.opts.strict {
@@ -8758,7 +8942,8 @@ impl BekernFsa {
                 self.state.ms.vcurs_rat[self.state.ms.seg].add(self.state.ms.pending_value_rat());
             let bar_rest_capped = !self.opts.syntax_only
                 && (self.state.ms.seg_has_bar_rest
-                    || (!self.state.ms.bar_has_pitched
+                    || (!self.opts.pure_cfg_rational
+                        && !self.state.ms.bar_has_pitched
                         && self.state.ms.consec_bar_rest_bars >= MAX_CONSECUTIVE_BAR_REST));
             let strict_bar_rest_blocked = !self.opts.syntax_only
                 && self.opts.strict
@@ -8789,7 +8974,9 @@ impl BekernFsa {
             }
 
             if (self.opts.syntax_only || placed)
-                && (self.opts.syntax_only || self.state.ms.chords_on_onset < MAX_CHORDS_PER_ONSET)
+                && (self.opts.syntax_only
+                    || self.opts.pure_cfg_rational
+                    || self.state.ms.chords_on_onset < MAX_CHORDS_PER_ONSET)
                 && self.state.ms.can_extend_chord(&self.vocab, &self.opts)
             {
                 if let Some(cid) = self.vocab.chord_id {
@@ -8853,7 +9040,10 @@ impl BekernFsa {
                 }
             }
 
-            if self.opts.syntax_only || self.state.ms.grace_run < MAX_CONSECUTIVE_GRACE {
+            if self.opts.syntax_only
+                || self.opts.pure_cfg_rational
+                || self.state.ms.grace_run < MAX_CONSECUTIVE_GRACE
+            {
                 for i in 0..n {
                     if (self.vocab.flags[i] & TF_GRACE) != 0 {
                         set_id(mask, i);
@@ -8865,9 +9055,10 @@ impl BekernFsa {
             for i in 0..n {
                 if (self.vocab.flags[i] & TF_LEGACY_DIR) != 0
                     && (self.opts.syntax_only
-                        || (self.state.ms.dir_run < MAX_CONSEC_DIR_TOKENS
-                            && self.state.ms.last_dir_tok != Some(i)
-                            && last_rec != Some(i)
+                        || ((self.opts.pure_cfg_rational
+                            || (self.state.ms.dir_run < MAX_CONSEC_DIR_TOKENS
+                                && self.state.ms.last_dir_tok != Some(i)
+                                && last_rec != Some(i)))
                             && !(Some(i) == self.vocab.hairpin_stop_id
                                 && !self.state.ms.in_hairpin)))
                 {
@@ -10781,5 +10972,242 @@ mod tests {
             fsa.select_next_token(&logits, &DecodeSelectOptions::default()),
             eos_id
         );
+    }
+
+    #[test]
+    fn pure_cfg_rational_tick_grid_and_legacy_invariance() {
+        assert_eq!(PURE_CFG_TICK_GRID, 8_168_160);
+        assert!(Rat { num: 1, den: 1 }.fits_tick_grid());
+        assert!(Rat { num: 1, den: 32 }.fits_tick_grid());
+        assert!(Rat::new(1, 3).fits_tick_grid());
+        assert!(Rat::new(1, 7).fits_tick_grid());
+        assert!(Rat::new(1, 11).fits_tick_grid());
+        assert!(Rat::new(1, 13).fits_tick_grid());
+        assert!(Rat::new(1, 17).fits_tick_grid());
+        assert!(!Rat::new(1, 64).fits_tick_grid());
+        assert!(!Rat::new(1, 19).fits_tick_grid());
+
+        let def_opts = FsaOptions::default();
+        assert!(!def_opts.pure_cfg_rational);
+
+        // Legacy mode (pure_cfg_rational == false) still enforces MAX_SYSTEMS,
+        // MAX_CONSECUTIVE_BAR_REST, and MAX_CONSEC_DIR_SPANS.
+        let mut fsa_leg = build_fsa(FsaOptions {
+            strict: true,
+            pure_cfg_rational: false,
+            ..Default::default()
+        });
+        for t in ["<schema:full>", "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"] {
+            fsa_leg.step_token(t).unwrap();
+        }
+        for _ in 0..4 {
+            fsa_leg.step_token("<dir>").unwrap();
+            fsa_leg.step_token("</text_span>").unwrap();
+        }
+        let dir_id = fsa_leg.vocab().id_of("<dir>").unwrap();
+        assert!(
+            !fsa_leg
+                .allowed_ids(&DecodeSelectOptions::default())
+                .contains(&dir_id),
+            "legacy mode must still block 5th consecutive <dir> span"
+        );
+        for _ in 0..MAX_CONSECUTIVE_BAR_REST {
+            fsa_leg.step_token("bar-rest").unwrap();
+            fsa_leg.step_token("bar").unwrap();
+        }
+        assert!(
+            fsa_leg.step_token("bar-rest").is_err(),
+            "legacy mode must still block 65th consecutive bar-rest"
+        );
+    }
+
+    #[test]
+    fn pure_cfg_rational_enforces_conservation_and_declared_staves_while_bypassing_caps() {
+        let mut fsa = build_fsa(FsaOptions {
+            strict: true,
+            syntax_only: true, // pure_cfg_rational must force syntax_only = false
+            pure_cfg_rational: true,
+            ..Default::default()
+        });
+        assert!(!fsa.options().syntax_only);
+
+        // 2-staff <schema:full> header
+        for t in [
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "<part>",
+            "<staff-def>",
+            "clef-F-4",
+            "key+0",
+            "time-4-4",
+        ] {
+            fsa.step_token(t).unwrap();
+        }
+
+        // 1. Rational measure-tick conservation is ACTIVE (whole fills 4/4; quarter/256th blocked).
+        for t in ["whole", "C", "4"] {
+            fsa.step_token(t).unwrap();
+        }
+        let quarter_id = fsa.vocab().id_of("quarter").unwrap();
+        let dur_256_id = fsa.vocab().id_of("256th").unwrap();
+        let allowed_full = fsa.allowed_ids(&DecodeSelectOptions::default());
+        assert!(!allowed_full.contains(&quarter_id));
+        assert!(!allowed_full.contains(&dur_256_id));
+        assert!(fsa.step_token("quarter").is_err());
+
+        // 2. declared_staves structural invariant (2 staves) is PRESERVED: 1st <staff> ok, 2nd <staff> rejected.
+        fsa.step_token("<staff>").unwrap();
+        for t in ["whole", "C", "4"] {
+            fsa.step_token(t).unwrap();
+        }
+        let staff_id = fsa.vocab().id_of("<staff>").unwrap();
+        assert!(!fsa
+            .allowed_ids(&DecodeSelectOptions::default())
+            .contains(&staff_id));
+        assert!(fsa.step_token("<staff>").is_err());
+        fsa.step_token("bar").unwrap();
+
+        // 3. Bypass > MAX_CONSEC_DIR_SPANS (4), DEFAULT_MODE_GATE_CONF_THRESH, and MAX_LAYER3_SPAN_TOKENS (128).
+        let low_gate = DecodeSelectOptions {
+            text_gate_prob: Some(0.01),
+            mode_gate_conf_thresh: 0.99,
+            ..Default::default()
+        };
+        let dir_id = fsa.vocab().id_of("<dir>").unwrap();
+        for _ in 0..6 {
+            assert!(fsa.allowed_ids(&low_gate).contains(&dir_id));
+            fsa.step_token("<dir>").unwrap();
+            fsa.step_token("</text_span>").unwrap();
+        }
+        fsa.step_token("<dir>").unwrap();
+        for _ in 0..(MAX_LAYER3_SPAN_TOKENS + 8) {
+            fsa.step_token("lyr-mid").unwrap();
+        }
+        fsa.step_token("</text_span>").unwrap();
+
+        // 4. Bypass MAX_CONSECUTIVE_GRACE (8), MAX_CHORDS_PER_ONSET (8), MAX_MODS_PER_EVENT (8), MAX_CONSEC_VOICE_SWITCHES (2).
+        for t in ["voice-1", "voice-2", "voice-3", "voice-1"] {
+            fsa.step_token(t).unwrap();
+        }
+        for _ in 0..(MAX_CONSECUTIVE_GRACE + 2) {
+            for t in ["grace", "eighth", "C", "5"] {
+                fsa.step_token(t).unwrap();
+            }
+        }
+        for t in ["whole", "C", "4"] {
+            fsa.step_token(t).unwrap();
+        }
+        for _ in 0..(MAX_MODS_PER_EVENT + 2) {
+            fsa.step_token("stacc").unwrap();
+        }
+        for _ in 0..(MAX_CHORDS_PER_ONSET + 2) {
+            for t in ["chord", "whole", "E", "4"] {
+                fsa.step_token(t).unwrap();
+            }
+        }
+        fsa.step_token("<staff>").unwrap();
+        fsa.step_token("bar-rest").unwrap();
+        fsa.step_token("bar").unwrap();
+
+        // 5. Bypass MAX_CONSECUTIVE_BAR_REST (64) and MAX_BARS_PER_SYSTEM (28).
+        for _ in 0..(MAX_CONSECUTIVE_BAR_REST + 6) {
+            fsa.step_token("bar-rest").unwrap();
+            fsa.step_token("<staff>").unwrap();
+            fsa.step_token("bar-rest").unwrap();
+            fsa.step_token("bar").unwrap();
+        }
+
+        // 6. Bypass MAX_SYSTEMS (24) and identical-system repeat hash cap.
+        for _ in 0..(MAX_SYSTEMS + 2) {
+            assert!(fsa.can_emit_sys());
+            fsa.step_token("<sys>").unwrap();
+            for t in [
+                "<part>",
+                "<staff-def>",
+                "clef-G-2",
+                "key+0",
+                "time-4-4",
+                "<part>",
+                "<staff-def>",
+                "clef-F-4",
+                "key+0",
+                "time-4-4",
+                "whole",
+                "C",
+                "4",
+                "<staff>",
+                "whole",
+                "C",
+                "4",
+                "bar",
+            ] {
+                fsa.step_token(t).unwrap();
+            }
+        }
+        assert!(fsa.can_emit_sys());
+    }
+
+    #[test]
+    fn zero_legal_continuations_signal_reports_empty_mask_and_all_neg_inf_logits() {
+        let fsa = build_fsa(FsaOptions {
+            strict: true,
+            pure_cfg_rational: true,
+            ..Default::default()
+        });
+        let opts = DecodeSelectOptions::default();
+
+        // Normal non-empty legal mask
+        let mut mask = vec![0u8; fsa.vocab().len()];
+        fsa.allowed_mask_into(&mut mask, &opts);
+        assert!(fsa.last_legal_count() > 0);
+        assert!(!fsa.had_zero_legal_continuations());
+
+        // All -inf logits -> select_next_token & select_next_token_with_stats report 0 legal continuations
+        let neg_inf_logits = vec![f32::NEG_INFINITY; fsa.vocab().len()];
+        let _picked = fsa.select_next_token(&neg_inf_logits, &opts);
+        assert_eq!(fsa.last_legal_count(), 0);
+        assert!(fsa.had_zero_legal_continuations());
+
+        let _stat = fsa.select_next_token_with_stats(
+            &neg_inf_logits,
+            &opts,
+            &SelectTokenStatsOptions::default(),
+        );
+        assert_eq!(fsa.last_legal_count(), 0);
+        assert!(fsa.had_zero_legal_continuations());
+
+        // Finite logits restore non-zero legal count
+        let finite_logits = vec![0.0f32; fsa.vocab().len()];
+        let _picked_ok = fsa.select_next_token(&finite_logits, &opts);
+        assert!(fsa.last_legal_count() > 0);
+        assert!(!fsa.had_zero_legal_continuations());
+
+        // Authentic empty mask: `<part>` with a minimal vocab lacking `<staff-def>` and `<part_name>`.
+        let dead_vocab = ["<pad>", "<bos>", "<eos>", "<schema:full>", "<part>"];
+        let dead_idx = VocabIndex::from_tokens(&dead_vocab).unwrap();
+        let mut dead_fsa = BekernFsa::new(
+            dead_idx,
+            FsaOptions {
+                pure_cfg_rational: true,
+                ..Default::default()
+            },
+        );
+        dead_fsa.step_token("<schema:full>").unwrap();
+        dead_fsa.step_token("<part>").unwrap();
+        let mut dead_mask = vec![0u8; dead_vocab.len()];
+        let eos_ok = dead_fsa.allowed_mask_into(&mut dead_mask, &opts);
+        assert!(!eos_ok);
+        assert!(dead_mask.iter().all(|&m| m == 0));
+        assert_eq!(dead_fsa.last_legal_count(), 0);
+        assert!(dead_fsa.had_zero_legal_continuations());
+
+        let dead_logits = vec![1.0f32; dead_vocab.len()];
+        let _ = dead_fsa.select_next_token(&dead_logits, &opts);
+        assert_eq!(dead_fsa.last_legal_count(), 0);
+        assert!(dead_fsa.had_zero_legal_continuations());
     }
 }

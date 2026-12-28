@@ -2158,6 +2158,8 @@ struct FsaOptionsDto {
     ban_v5_tempo_words: bool,
     #[serde(alias = "syntaxOnly")]
     syntax_only: bool,
+    #[serde(alias = "pureCfgRational")]
+    pure_cfg_rational: bool,
 }
 
 impl Default for FsaOptionsDto {
@@ -2172,6 +2174,7 @@ impl Default for FsaOptionsDto {
             allow_legacy_harm: d.allow_legacy_harm,
             ban_v5_tempo_words: d.ban_v5_tempo_words,
             syntax_only: d.syntax_only,
+            pure_cfg_rational: d.pure_cfg_rational,
         }
     }
 }
@@ -2187,6 +2190,7 @@ impl From<FsaOptionsDto> for FsaOptions {
             allow_legacy_harm: d.allow_legacy_harm,
             ban_v5_tempo_words: d.ban_v5_tempo_words,
             syntax_only: d.syntax_only,
+            pure_cfg_rational: d.pure_cfg_rational,
         }
     }
 }
@@ -2294,6 +2298,8 @@ struct FsaStateSummaryDto<'a> {
     open_hairpin_mask: u8,
     active_text_tag: Option<&'a str>,
     cycle_forbidden: Option<&'a str>,
+    last_legal_count: usize,
+    had_zero_legal_continuations: bool,
 }
 
 #[derive(Deserialize)]
@@ -2971,6 +2977,8 @@ pub unsafe extern "C" fn fsa_query_state(
                 open_hairpin_mask: summary.open_hairpin_mask,
                 active_text_tag: fsa.active_text_tag(),
                 cycle_forbidden: fsa.cycle_forbidden(),
+                last_legal_count: fsa.last_legal_count(),
+                had_zero_legal_continuations: fsa.had_zero_legal_continuations(),
             };
             serde_json::to_string(&dto)
                 .map_err(|e| format!("failed to serialize FsaStateSummary: {e}"))
@@ -2978,6 +2986,55 @@ pub unsafe extern "C" fn fsa_query_state(
         match res {
             Ok(json) => set_result(json.into_bytes()),
             Err(e) => set_error(e),
+        }
+    })
+}
+
+/// Return the number of legal continuations observed in the most recent
+/// `fsa_allow_mask`, `fsa_select_next_token`, or `fsa_select_next_token_with_stats` call
+/// (`0` when the mask was empty or all legal logits were `-inf`/NaN).
+/// Returns `-1` on invalid handle.
+#[no_mangle]
+pub extern "C" fn fsa_last_legal_count(handle: u32) -> i32 {
+    ffi_catch(-1, || {
+        match with_fsa_arena(|arena| arena.get(handle).map(|fsa| fsa.last_legal_count())) {
+            Ok(cnt) => match i32::try_from(cnt) {
+                Ok(v) => {
+                    LAST_ERROR.with(|e| e.borrow_mut().clear());
+                    v
+                }
+                Err(_) => {
+                    set_error("last_legal_count exceeds i32::MAX".to_string());
+                    -1
+                }
+            },
+            Err(e) => {
+                set_error(e);
+                -1
+            }
+        }
+    })
+}
+
+/// Return `1` if the most recent `fsa_allow_mask`, `fsa_select_next_token`, or
+/// `fsa_select_next_token_with_stats` call observed zero legal continuations
+/// (empty mask or all legal logits `-inf`/NaN), `0` otherwise, or `-1` on invalid handle.
+#[no_mangle]
+pub extern "C" fn fsa_had_zero_legal_continuations(handle: u32) -> i32 {
+    ffi_catch(-1, || {
+        match with_fsa_arena(|arena| {
+            arena
+                .get(handle)
+                .map(|fsa| fsa.had_zero_legal_continuations())
+        }) {
+            Ok(had_zero) => {
+                LAST_ERROR.with(|e| e.borrow_mut().clear());
+                i32::from(had_zero)
+            }
+            Err(e) => {
+                set_error(e);
+                -1
+            }
         }
     })
 }
@@ -5424,5 +5481,91 @@ mod tests {
         assert!(!has_errors(&validate_mscz(&mscz_v47)));
         assert!(!has_errors(&validate_musicxml(&xml_v47)));
         assert!(!xml_v47.contains("<rest measure=\"yes\"/>"));
+    }
+
+    #[test]
+    fn wasm_fsa_pure_cfg_rational_and_zero_legal_getters() {
+        let vocab = [
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<schema:full>",
+            "<part>",
+            "<dir>",
+            "</text_span>",
+            "whole",
+            "C",
+            "4",
+            "bar",
+        ];
+        let vocab_json = serde_json::to_string(&vocab).unwrap();
+        let opts_json = r#"{"strict":true,"pureCfgRational":true}"#;
+        let h = unsafe {
+            fsa_new(
+                vocab_json.as_ptr(),
+                vocab_json.len(),
+                opts_json.as_ptr(),
+                opts_json.len(),
+            )
+        };
+        assert_ne!(h, 0);
+
+        // Normal logits -> non-zero legal count
+        let finite_logits = vec![0.0f32; vocab.len()];
+        let picked = unsafe {
+            fsa_select_next_token(
+                h,
+                finite_logits.as_ptr(),
+                finite_logits.len(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert!(picked >= 0);
+        assert!(fsa_last_legal_count(h) > 0);
+        assert_eq!(fsa_had_zero_legal_continuations(h), 0);
+
+        // All -inf logits -> 0 legal continuations signaled via getters and query_state JSON
+        let neg_inf_logits = vec![f32::NEG_INFINITY; vocab.len()];
+        let picked_inf = unsafe {
+            fsa_select_next_token(
+                h,
+                neg_inf_logits.as_ptr(),
+                neg_inf_logits.len(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert!(picked_inf >= 0);
+        assert_eq!(fsa_last_legal_count(h), 0);
+        assert_eq!(fsa_had_zero_legal_continuations(h), 1);
+
+        let q_len = unsafe { fsa_query_state(h, std::ptr::null_mut()) };
+        assert!(q_len > 0);
+        let q_str = unsafe { read_last_result_str() };
+        let q_val: serde_json::Value = serde_json::from_str(&q_str).unwrap();
+        assert_eq!(q_val["last_legal_count"], 0);
+        assert_eq!(q_val["had_zero_legal_continuations"], true);
+
+        // Empty mask after <part> (missing <staff-def> / <part_name> in vocab)
+        assert_eq!(fsa_step(h, 3), 1); // <schema:full>
+        assert_eq!(fsa_step(h, 4), 1); // <part>
+        let mut mask = vec![0u8; vocab.len()];
+        let rc = unsafe {
+            fsa_allow_mask(
+                h,
+                mask.as_mut_ptr(),
+                mask.len(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(fsa_last_legal_count(h), 0);
+        assert_eq!(fsa_had_zero_legal_continuations(h), 1);
+
+        assert_eq!(fsa_free(h), 1);
+        assert_eq!(fsa_last_legal_count(h), -1);
+        assert_eq!(fsa_had_zero_legal_continuations(h), -1);
     }
 }
