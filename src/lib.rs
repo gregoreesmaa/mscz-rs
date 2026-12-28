@@ -5915,10 +5915,14 @@ pub fn to_musicxml_version(
                 let volta = p_attrs
                     .and_then(|a| a.volta.as_deref())
                     .or_else(|| s_attrs.and_then(|a| a.volta.as_deref()));
-                if let Some(v) = volta {
+                let left_volta = match (volta, open_volta.as_deref()) {
+                    (Some(v), Some(ov)) if v == ov => None,
+                    (v, _) => v,
+                };
+                if let Some(v) = left_volta {
                     open_volta = Some(v.to_string());
                 }
-                write_left_barline_xml(&mut out, barline_left, volta);
+                write_left_barline_xml(&mut out, barline_left, left_volta);
                 let mut timed: Vec<(i64, &TimedEvent)> = Vec::new();
                 let mut s_has_timed_dyn = false;
                 let mut s_has_timed_hp = false;
@@ -6045,15 +6049,16 @@ pub fn to_musicxml_version(
                 let barline_right = p_attrs
                     .and_then(|a| a.barline_right.as_deref())
                     .or_else(|| s_attrs.and_then(|a| a.barline_right.as_deref()));
-                let next_has_volta = if m + 1 < layout.len() {
+                let next_volta = if m + 1 < layout.len() {
                     let nm1 = (m + 2) as u32;
                     part_measure_attr(part, nm1)
                         .and_then(|a| a.volta.as_deref())
                         .or_else(|| measure_attr(score, nm1).and_then(|a| a.volta.as_deref()))
-                        .is_some()
                 } else {
-                    false
+                    None
                 };
+                let next_has_distinct_volta =
+                    next_volta.is_some() && next_volta != open_volta.as_deref();
                 let explicit_volta_stop = m_full.and_then(|f| f.volta_stop.as_deref());
                 let closing_volta = if let Some(vstop) = explicit_volta_stop {
                     let vnum = open_volta.take().unwrap_or_else(|| "1".to_string());
@@ -6062,7 +6067,7 @@ pub fn to_musicxml_version(
                     if matches!(barline_right, Some("repeat-right" | "repeat-both")) {
                         open_volta.take().map(|v| (v, "stop"))
                     } else if m + 1 == layout.len()
-                        || next_has_volta
+                        || next_has_distinct_volta
                         || matches!(barline_right, Some("light-heavy" | "double"))
                     {
                         open_volta.take().map(|v| (v, "discontinue"))
@@ -6384,10 +6389,14 @@ pub fn to_musicxml_version(
                     .and_then(|a| a.volta.as_deref())
                     .or_else(|| p2_attrs.and_then(|a| a.volta.as_deref()))
                     .or_else(|| s_attrs.and_then(|a| a.volta.as_deref()));
-                if let Some(v) = volta {
+                let left_volta = match (volta, open_volta.as_deref()) {
+                    (Some(v), Some(ov)) if v == ov => None,
+                    (v, _) => v,
+                };
+                if let Some(v) = left_volta {
                     open_volta = Some(v.to_string());
                 }
-                write_left_barline_xml(&mut out, barline_left, volta);
+                write_left_barline_xml(&mut out, barline_left, left_volta);
                 let m0 = windows.get(m).map(|&(a, _)| a).unwrap_or(0);
                 let (timed1, s_has_timed_dyn, s_has_timed_hp, p1_has_timed_dyn, p1_has_timed_hp) =
                     collect_staff_timed_events(
@@ -6589,7 +6598,7 @@ pub fn to_musicxml_version(
                     .and_then(|a| a.barline_right.as_deref())
                     .or_else(|| p2_attrs.and_then(|a| a.barline_right.as_deref()))
                     .or_else(|| s_attrs.and_then(|a| a.barline_right.as_deref()));
-                let next_has_volta = if m + 1 < n_measures {
+                let next_volta = if m + 1 < n_measures {
                     let nm1 = (m + 2) as u32;
                     part_measure_attr(part_hi, nm1)
                         .and_then(|a| a.volta.as_deref())
@@ -6597,10 +6606,11 @@ pub fn to_musicxml_version(
                             part_measure_attr(part_lo, nm1).and_then(|a| a.volta.as_deref())
                         })
                         .or_else(|| measure_attr(score, nm1).and_then(|a| a.volta.as_deref()))
-                        .is_some()
                 } else {
-                    false
+                    None
                 };
+                let next_has_distinct_volta =
+                    next_volta.is_some() && next_volta != open_volta.as_deref();
                 let explicit_volta_stop = m_full.and_then(|f| f.volta_stop.as_deref());
                 let closing_volta = if let Some(vstop) = explicit_volta_stop {
                     let vnum = open_volta.take().unwrap_or_else(|| "1".to_string());
@@ -6609,7 +6619,7 @@ pub fn to_musicxml_version(
                     if matches!(barline_right, Some("repeat-right" | "repeat-both")) {
                         open_volta.take().map(|v| (v, "stop"))
                     } else if m + 1 == n_measures
-                        || next_has_volta
+                        || next_has_distinct_volta
                         || matches!(barline_right, Some("light-heavy" | "double"))
                     {
                         open_volta.take().map(|v| (v, "discontinue"))
@@ -6895,10 +6905,14 @@ pub fn to_musicxml_version(
                     .iter()
                     .find_map(|sp| part_measure_attr(sp, m1).and_then(|a| a.volta.as_deref()))
                     .or_else(|| s_attrs.and_then(|a| a.volta.as_deref()));
-                if let Some(v) = volta {
+                let left_volta = match (volta, open_volta.as_deref()) {
+                    (Some(v), Some(ov)) if v == ov => None,
+                    (v, _) => v,
+                };
+                if let Some(v) = left_volta {
                     open_volta = Some(v.to_string());
                 }
-                write_left_barline_xml(&mut out, barline_left, volta);
+                write_left_barline_xml(&mut out, barline_left, left_volta);
                 if !is_pickup && mlen != nominal_ticks {
                     out.push_str("      <direction><direction-type><other-direction print-object=\"no\">printed_meter_mismatch</other-direction></direction-type></direction>\n");
                 }
@@ -7039,18 +7053,19 @@ pub fn to_musicxml_version(
                         part_measure_attr(sp, m1).and_then(|a| a.barline_right.as_deref())
                     })
                     .or_else(|| s_attrs.and_then(|a| a.barline_right.as_deref()));
-                let next_has_volta = if m + 1 < n_measures {
+                let next_volta = if m + 1 < n_measures {
                     let nm1 = (m + 2) as u32;
-                    group_parts.iter().any(|sp| {
-                        part_measure_attr(sp, nm1)
-                            .and_then(|a| a.volta.as_deref())
-                            .is_some()
-                    }) || measure_attr(score, nm1)
-                        .and_then(|a| a.volta.as_deref())
-                        .is_some()
+                    group_parts
+                        .iter()
+                        .find_map(|sp| {
+                            part_measure_attr(sp, nm1).and_then(|a| a.volta.as_deref())
+                        })
+                        .or_else(|| measure_attr(score, nm1).and_then(|a| a.volta.as_deref()))
                 } else {
-                    false
+                    None
                 };
+                let next_has_distinct_volta =
+                    next_volta.is_some() && next_volta != open_volta.as_deref();
                 let explicit_volta_stop = m_full.and_then(|f| f.volta_stop.as_deref());
                 let closing_volta = if let Some(vstop) = explicit_volta_stop {
                     let vnum = open_volta.take().unwrap_or_else(|| "1".to_string());
@@ -7059,7 +7074,7 @@ pub fn to_musicxml_version(
                     if matches!(barline_right, Some("repeat-right" | "repeat-both")) {
                         open_volta.take().map(|v| (v, "stop"))
                     } else if m + 1 == n_measures
-                        || next_has_volta
+                        || next_has_distinct_volta
                         || matches!(barline_right, Some("light-heavy" | "double"))
                     {
                         open_volta.take().map(|v| (v, "discontinue"))
@@ -9051,12 +9066,14 @@ fn to_mscx_inner(
                     .and_then(|a| a.volta.as_deref())
                     .or_else(|| s_a.and_then(|a| a.volta.as_deref()));
                 if let Some(v) = v_opt {
-                    if let Some((sm, sv)) = open_volta.take() {
-                        let dm = m as i64 - sm as i64;
-                        volta_start.entry(sm).or_default().push((sv, 0, dm, 0));
-                        volta_stop_start.entry(m).or_default().push((-dm, 0));
+                    if open_volta.as_ref().map(|(_, sv)| sv.as_str()) != Some(v) {
+                        if let Some((sm, sv)) = open_volta.take() {
+                            let dm = m as i64 - sm as i64;
+                            volta_start.entry(sm).or_default().push((sv, 0, dm, 0));
+                            volta_stop_start.entry(m).or_default().push((-dm, 0));
+                        }
+                        open_volta = Some((m, v.to_string()));
                     }
-                    open_volta = Some((m, v.to_string()));
                 }
                 let mf = p_a
                     .and_then(|a| a.full.as_deref())
@@ -15357,5 +15374,217 @@ mod tests {
         );
         // Orphan stop remains on staff 2 rather than retargeted onto staff 1.
         assert!(ott_xml_v47.contains("<octave-shift type=\"stop\""));
+    }
+
+    #[test]
+    fn same_number_volta_continuation_and_distinct_voltas() {
+        let mk_parts = |n_staves: usize, n_measures: usize, attrs: Vec<MeasureAttr>| -> Vec<PartInput> {
+            (0..n_staves)
+                .map(|si| {
+                    let pitch = match si {
+                        0 => "C5",
+                        1 => "C4",
+                        _ => "C3",
+                    };
+                    let notes = (0..n_measures)
+                        .map(|m| NoteInput {
+                            pitch: Some(pitch.to_string()),
+                            onset: (m * 4) as f64,
+                            dur: 4.0,
+                            voice: 1,
+                            ..Default::default()
+                        })
+                        .collect();
+                    let full = if n_staves > 1 {
+                        Some(Box::new(FullPartExt {
+                            part_index: Some(0),
+                            group_symbol: (si == 0).then(|| "brace".to_string()),
+                            ..Default::default()
+                        }))
+                    } else {
+                        None
+                    };
+                    PartInput {
+                        name: if n_staves == 1 {
+                            "Flute".to_string()
+                        } else if n_staves == 2 {
+                            "Piano".to_string()
+                        } else {
+                            "Organ".to_string()
+                        },
+                        notes,
+                        measure_attrs: if si == 0 { attrs.clone() } else { Vec::new() },
+                        full,
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Autumn Leaves-style Bars 6-8 Volta 1 (redundant volta-1 on Bar 8 + repeat-right),
+        // followed by Bar 9 Volta 2. Test across 1-staff, 2-staff, and 3-staff MusicXML branches
+        // and MSCX output.
+        let autumn_attrs = vec![
+            MeasureAttr {
+                measure: 6,
+                volta: Some("1".to_string()),
+                ..Default::default()
+            },
+            MeasureAttr {
+                measure: 8,
+                volta: Some("1".to_string()),
+                barline_right: Some("repeat-right".to_string()),
+                ..Default::default()
+            },
+            MeasureAttr {
+                measure: 9,
+                volta: Some("2".to_string()),
+                barline_right: Some("light-heavy".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        for n_staves in [1usize, 2, 3] {
+            let si = ScoreInput {
+                divisions: 4,
+                time: Some(TimeSig {
+                    beats: 4,
+                    beat_type: 4,
+                }),
+                parts: mk_parts(n_staves, 9, autumn_attrs.clone()),
+                ..Default::default()
+            };
+            let (sc, mut losses) = parse_score(&si).expect("parse autumn volta score");
+            let xml = to_musicxml(&sc, &mut losses);
+            assert_eq!(
+                xml.matches("<ending number=\"1\" type=\"start\"/>").count(),
+                1,
+                "n_staves={n_staves}: expected single Volta 1 start:\n{xml}"
+            );
+            assert_eq!(
+                xml.matches("<ending number=\"1\" type=\"stop\"/>").count(),
+                1,
+                "n_staves={n_staves}: expected single Volta 1 stop:\n{xml}"
+            );
+            assert_eq!(
+                xml.matches("<ending number=\"1\" type=\"discontinue\"/>")
+                    .count(),
+                0,
+                "n_staves={n_staves}: redundant volta-1 must not discontinue Volta 1:\n{xml}"
+            );
+            assert_eq!(
+                xml.matches("<ending number=\"2\" type=\"start\"/>").count(),
+                1,
+                "n_staves={n_staves}: expected Volta 2 start:\n{xml}"
+            );
+
+            if n_staves == 1 {
+                let mscx = to_mscx(&sc, &mut losses);
+                assert_eq!(
+                    mscx.matches("<beginText>1.</beginText>").count(),
+                    1,
+                    "mscx: expected single Volta 1 spanner:\n{mscx}"
+                );
+                assert_eq!(
+                    mscx.matches("<beginText>2.</beginText>").count(),
+                    1,
+                    "mscx: expected single Volta 2 spanner:\n{mscx}"
+                );
+                let v1_block = mscx
+                    .split("<Spanner type=\"Volta\">")
+                    .find(|blk| blk.contains("<beginText>1.</beginText>"))
+                    .expect("mscx Volta 1 block");
+                assert!(
+                    v1_block.contains("<endHookType>1</endHookType>"),
+                    "mscx Volta 1 must have endHookType=1:\n{v1_block}"
+                );
+                assert!(
+                    v1_block.contains("<measures>3</measures>"),
+                    "mscx Volta 1 must span 3 measures:\n{v1_block}"
+                );
+            }
+        }
+
+        // 2. Distinct consecutive voltas (volta-1 -> volta-2 without intervening repeat)
+        // must still close Volta 1 and open Volta 2.
+        let distinct_attrs = vec![
+            MeasureAttr {
+                measure: 1,
+                volta: Some("1".to_string()),
+                ..Default::default()
+            },
+            MeasureAttr {
+                measure: 2,
+                volta: Some("2".to_string()),
+                ..Default::default()
+            },
+        ];
+        for n_staves in [1usize, 2, 3] {
+            let si = ScoreInput {
+                divisions: 4,
+                time: Some(TimeSig {
+                    beats: 4,
+                    beat_type: 4,
+                }),
+                parts: mk_parts(n_staves, 2, distinct_attrs.clone()),
+                ..Default::default()
+            };
+            let (sc, mut losses) = parse_score(&si).expect("parse distinct volta score");
+            let xml = to_musicxml(&sc, &mut losses);
+            assert_eq!(xml.matches("<ending number=\"1\" type=\"start\"/>").count(), 1);
+            assert_eq!(
+                xml.matches("<ending number=\"1\" type=\"discontinue\"/>")
+                    .count(),
+                1
+            );
+            assert_eq!(xml.matches("<ending number=\"2\" type=\"start\"/>").count(), 1);
+            if n_staves == 1 {
+                let mscx = to_mscx(&sc, &mut losses);
+                assert_eq!(mscx.matches("<beginText>1.</beginText>").count(), 1);
+                assert_eq!(mscx.matches("<beginText>2.</beginText>").count(), 1);
+                let v1_block = mscx
+                    .split("<Spanner type=\"Volta\">")
+                    .find(|blk| blk.contains("<beginText>1.</beginText>"))
+                    .expect("mscx Volta 1 block");
+                assert!(v1_block.contains("<endHookType>0</endHookType>"));
+                assert!(v1_block.contains("<measures>1</measures>"));
+            }
+        }
+
+        // 3. Volta 1 closed by repeat-right followed by another Volta 1 in a later section
+        // must still open and close two distinct Volta 1 brackets.
+        let repeated_section_attrs = vec![
+            MeasureAttr {
+                measure: 1,
+                volta: Some("1".to_string()),
+                barline_right: Some("repeat-right".to_string()),
+                ..Default::default()
+            },
+            MeasureAttr {
+                measure: 2,
+                volta: Some("1".to_string()),
+                barline_right: Some("repeat-right".to_string()),
+                ..Default::default()
+            },
+        ];
+        for n_staves in [1usize, 2, 3] {
+            let si = ScoreInput {
+                divisions: 4,
+                time: Some(TimeSig {
+                    beats: 4,
+                    beat_type: 4,
+                }),
+                parts: mk_parts(n_staves, 3, repeated_section_attrs.clone()),
+                ..Default::default()
+            };
+            let (sc, mut losses) = parse_score(&si).expect("parse repeated section volta score");
+            let xml = to_musicxml(&sc, &mut losses);
+            assert_eq!(xml.matches("<ending number=\"1\" type=\"start\"/>").count(), 2);
+            assert_eq!(xml.matches("<ending number=\"1\" type=\"stop\"/>").count(), 2);
+            if n_staves == 1 {
+                let mscx = to_mscx(&sc, &mut losses);
+                assert_eq!(mscx.matches("<beginText>1.</beginText>").count(), 2);
+            }
+        }
     }
 }
