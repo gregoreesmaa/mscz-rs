@@ -331,23 +331,7 @@ pub fn is_voice_token(tok: &str) -> bool {
 
 #[inline]
 pub fn is_valid_tuplet_start(tok: &str) -> bool {
-    let Some(rest) = tok.strip_prefix("tuplet-start-") else {
-        return false;
-    };
-    let Some((a_s, n_s)) = rest.split_once('-') else {
-        return false;
-    };
-    if n_s.contains('-')
-        || a_s.is_empty()
-        || n_s.is_empty()
-        || !a_s.bytes().all(|b| b.is_ascii_digit())
-        || !n_s.bytes().all(|b| b.is_ascii_digit())
-    {
-        return false;
-    }
-    let a = a_s.parse::<u32>().ok().unwrap_or(0);
-    let n = n_s.parse::<u32>().ok().unwrap_or(0);
-    a > 0 && n > 0
+    crate::decode_guards::parse_compact_tuplet_prefix(tok).is_some()
 }
 
 /// Header-start token predicate (parity with `wasm.rs::is_header_start`,
@@ -1486,5 +1470,61 @@ mod tests {
         assert!(is_clef_token("clef-F-4-8vb"));
         assert!(!is_clef_token("clef-FOO-2"));
         assert!(!is_clef_token("clef-TAB"));
+    }
+
+    #[test]
+    fn is_valid_tuplet_start_and_classify_accept_compact_forms_only() {
+        for tok in [
+            "tuplet-start-3-2",
+            "tuplet-start-3:2",
+            "tuplet-start-3/2",
+            "tup-open-5-4",
+            "tup-open-5:4",
+            "tup-open-3/2",
+            "tup-7-4",
+            "tup-7:4",
+            "tup-3/2",
+        ] {
+            assert!(is_valid_tuplet_start(tok), "expected valid: {tok}");
+            assert_eq!(classify_bekern_token(tok), CLS_TUPLET_START, "tok={tok}");
+        }
+
+        assert!(!is_valid_tuplet_start("tuplet-start"));
+        assert_eq!(classify_bekern_token("tuplet-start"), CLS_TUPLET_KW);
+        assert!(!is_valid_tuplet_start("tup-open"));
+        assert_eq!(classify_bekern_token("tup-open"), CLS_TUP_OPEN);
+        assert!(!is_valid_tuplet_start("tup-close"));
+        assert_eq!(classify_bekern_token("tup-close"), CLS_TUP_CLOSE);
+
+        for invalid in [
+            "tuplet-start-0-2",
+            "tuplet-start-3:0",
+            "tuplet-start-bad",
+            "tuplet-start-1:2-3",
+            "tup-open-0:2",
+            "tup-open-3:0",
+            "tup-open-bad",
+            "tup-0-2",
+            "tup-3:0",
+            "tup-3:2:1",
+            "tup-norm",
+            "tup-span-open",
+        ] {
+            assert!(!is_valid_tuplet_start(invalid), "expected invalid: {invalid}");
+        }
+        for unknown in [
+            "tuplet-start-0-2",
+            "tuplet-start-3:0",
+            "tuplet-start-bad",
+            "tuplet-start-1:2-3",
+            "tup-open-0:2",
+            "tup-open-3:0",
+            "tup-open-bad",
+            "tup-0-2",
+            "tup-3:0",
+            "tup-3:2:1",
+        ] {
+            assert_eq!(classify_bekern_token(unknown), 0, "tok={unknown}");
+        }
     }
 }
