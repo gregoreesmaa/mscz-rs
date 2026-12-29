@@ -3007,13 +3007,13 @@ fn partition_canon_part_blocks(staves: &[CanonStaffSpec]) -> Vec<CanonPartBlock>
 }
 
 /// Parse a mid-piece / `<sys>` multi-staff header block starting at `start`.
-/// Returns `(parsed_groups, next_idx, malformed_count, saw_part_or_staff_def)`.
+/// Returns `(parsed_groups, next_idx, malformed_count, saw_part_or_staff_def, staff_def_count)`.
 fn parse_sys_header_groups<'a>(
     toks: &[&'a str],
     start: usize,
     fallback_clefs: &[(char, u32, Option<i32>)],
     lenient: bool,
-) -> (Vec<SysHeaderGroup<'a>>, usize, usize, bool) {
+) -> (Vec<SysHeaderGroup<'a>>, usize, usize, bool, usize) {
     let mut scan = start;
     let mut parsed_groups: Vec<SysHeaderGroup<'a>> = Vec::new();
     let mut cur_grp_part_name: Option<String> = None;
@@ -3021,6 +3021,7 @@ fn parse_sys_header_groups<'a>(
     let mut cur_grp_group_sym: Option<String> = None;
     let mut saw_any_staff_def = false;
     let mut saw_any_part_or_staff_def = false;
+    let mut staff_def_count = 0usize;
     let mut malformed = 0usize;
 
     while let Some(&tok) = toks.get(scan) {
@@ -3129,6 +3130,7 @@ fn parse_sys_header_groups<'a>(
             saw_any_part_or_staff_def = true;
             saw_any_staff_def = true;
             saw_staff_def = true;
+            staff_def_count += 1;
             g += 1;
             if toks.get(g) == Some(&"<staff-ossia>") {
                 g += 1;
@@ -3278,7 +3280,91 @@ fn parse_sys_header_groups<'a>(
         scan = g;
     }
 
-    (parsed_groups, scan, malformed, saw_any_part_or_staff_def)
+    (
+        parsed_groups,
+        scan,
+        malformed,
+        saw_any_part_or_staff_def,
+        staff_def_count,
+    )
+}
+
+/// Skip tokens belonging to an excess `<staff>` segment beyond the active
+/// system's `declared_staves` up to (but not consuming) the next measure,
+/// system, page, EOS, or end-of-system Layer-3 boundary.
+fn skip_excess_staff_segment(toks: &[&str], mut i: usize) -> usize {
+    let mut in_txt = false;
+    let mut in_text_span = false;
+    let mut text_span_has_closer = false;
+    while i < toks.len() {
+        let tk = toks[i];
+        if in_txt {
+            if tk == "</txt>" {
+                in_txt = false;
+                i += 1;
+                continue;
+            }
+            if tk == "bar"
+                || barline_right_of(tk).is_some()
+                || matches!(tk, "<sys>" | "<page>" | "<eos>")
+            {
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        if in_text_span {
+            if tk == "</text_span>" {
+                in_text_span = false;
+                text_span_has_closer = false;
+                i += 1;
+                continue;
+            }
+            if matches!(tk, "<sys>" | "<page>" | "<eos>" | "<sys_lyr>" | "<sys_lyr")
+                || tk.starts_with("<sys_lyr:")
+                || (!text_span_has_closer && (tk == "bar" || barline_right_of(tk).is_some()))
+            {
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        if tk == "bar"
+            || barline_right_of(tk).is_some()
+            || matches!(tk, "<sys>" | "<page>" | "<eos>" | "<sys_lyr>" | "<sys_lyr")
+            || tk.starts_with("<sys_lyr:")
+        {
+            break;
+        }
+        if tk == "<txt>" {
+            in_txt = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tk,
+            "<harm>" | "<tempo>" | "<dir>" | "<reh>" | "<fb>" | "<numeral>" | "<part_name>"
+        ) {
+            let has_later_bar_or_staff = toks[i + 1..]
+                .iter()
+                .take_while(|&&nt| !matches!(nt, "<sys>" | "<page>" | "<eos>"))
+                .any(|&nt| {
+                    nt == "bar"
+                        || barline_right_of(nt).is_some()
+                        || nt == "<staff>"
+                        || nt == "<brest>"
+                });
+            if !has_later_bar_or_staff {
+                break;
+            }
+            in_text_span = true;
+            text_span_has_closer = span_has_closer_before_boundary(toks, i + 1);
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    i
 }
 
 fn sys_groups_to_canon_specs(
@@ -4870,6 +4956,7 @@ fn decode_inner_toks(
     let mut pending_group_sym: Option<String> = None;
     let mut pending_staff_lines: Option<u32> = None;
     let mut pending_staff_tuning: Option<String> = None;
+    let mut opening_staff_defs: usize = 0;
     let mut initial_time_symbol: Option<&'static str> = None;
     let mut initial_time_beats_expr: Option<String> = None;
     let mut i = 0;
@@ -5020,6 +5107,7 @@ fn decode_inner_toks(
             continue;
         }
         if t == "<staff-def>" {
+            opening_staff_defs += 1;
             i += 1;
             if let Some(&next) = toks.get(i) {
                 if let Some(lines) = next
@@ -5478,7 +5566,7 @@ fn decode_inner_toks(
                     nt.starts_with("clef-")
                         || matches!(nt, "<group>" | "<part>" | "<staff-def>" | "<part_name>")
                 }) {
-                    let (groups, next_idx, _, saw_part_or_sd) =
+                    let (groups, next_idx, _, saw_part_or_sd, _) =
                         parse_sys_header_groups(toks, hdr_start, &leading_clefs, lenient);
                     if !groups.is_empty() && (saw_part_or_sd || groups.len() >= 2) {
                         all_sys_specs.push(sys_groups_to_canon_specs(&groups, rewrite_t2_to_t5));
@@ -5600,11 +5688,21 @@ fn decode_inner_toks(
         .collect();
     let mut active_time: Option<TimeSig> = Some(time);
     let mut active_key: i32 = key_fifths;
-    let stream_has_explicit_staff = toks[i..]
-        .iter()
-        .take_while(|&&t| !lenient || t != "<eos>")
-        .any(|&t| t == "<staff>" || t == "<brest>");
+    let stream_has_explicit_staff = if (lenient || opts.learned_first_v47)
+        && opening_staff_defs == 1
+        && !canon_expanded
+        && all_sys_specs.iter().all(|s| s.len() <= 1)
+    {
+        false
+    } else {
+        toks[i..]
+            .iter()
+            .take_while(|&&t| !lenient || t != "<eos>")
+            .any(|&t| t == "<staff>" || t == "<brest>")
+    };
     let mut has_explicit_staff = canon_expanded && leading_clefs.len() >= 2;
+    let mut active_declared_staves: usize = opening_staff_defs;
+    let mut last_declared_staves: usize = opening_staff_defs;
     let mut cur_staff_idx: usize = 0;
     let mut max_staff_idx: usize = 0;
     let mut measure_staff_counts: Vec<usize> = vec![1];
@@ -6078,6 +6176,7 @@ fn decode_inner_toks(
             }
             sys_staff_map = None;
             cur_sys_saw_header = false;
+            active_declared_staves = last_declared_staves;
             sys_break_measures.insert(measure);
             if t == "<page>" {
                 page_break_measures.insert(measure);
@@ -6616,12 +6715,6 @@ fn decode_inner_toks(
             }
             cur_staff_has_non_barrest = false;
             measure_max_dur = measure_max_dur.max(cur_max);
-            has_explicit_staff = true;
-            cur_staff_idx += 1;
-            max_staff_idx = max_staff_idx.max(cur_staff_idx);
-            if let Some(cnt) = measure_staff_counts.get_mut(measure as usize) {
-                *cnt = (*cnt).max(cur_staff_idx + 1);
-            }
             voices.clear();
             voices.push(0.0);
             voice_wraps.clear();
@@ -6640,6 +6733,27 @@ fn decode_inner_toks(
             }
             grace_run = false;
             grace_slash_run = false;
+            // Pure structural invariant: when a system declares explicit `<staff-def>`
+            // staves (`active_declared_staves > 0`), never materialize phantom parts
+            // beyond `active_declared_staves` from stray `<staff>` tokens.
+            // Preserves legacy strict `decode_bekern` (`!lenient && !learned_first_v47`)
+            // literal-token behavior for unstack strict-mode assertions.
+            if (lenient || opts.learned_first_v47)
+                && active_declared_staves > 0
+                && cur_staff_idx + 1 >= active_declared_staves
+            {
+                if lenient {
+                    warnings.skipped_tokens += 1;
+                }
+                i = skip_excess_staff_segment(toks, i + 1);
+                continue;
+            }
+            has_explicit_staff = true;
+            cur_staff_idx += 1;
+            max_staff_idx = max_staff_idx.max(cur_staff_idx);
+            if let Some(cnt) = measure_staff_counts.get_mut(measure as usize) {
+                *cnt = (*cnt).max(cur_staff_idx + 1);
+            }
             i += 1;
             continue;
         }
@@ -6673,9 +6787,6 @@ fn decode_inner_toks(
                 }
             }
             seen_event = true;
-            if n_run > 1 || leading_clefs.len() > 1 || cur_staff_idx > 0 {
-                has_explicit_staff = true;
-            }
             if voices.iter().any(|&v| v > 1e-6) {
                 let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
                 if cur_staff_has_non_barrest {
@@ -6683,8 +6794,6 @@ fn decode_inner_toks(
                 }
                 cur_staff_has_non_barrest = false;
                 measure_max_dur = measure_max_dur.max(cur_max);
-                has_explicit_staff = true;
-                cur_staff_idx += 1;
                 voices.clear();
                 voices.push(0.0);
                 voice_wraps.clear();
@@ -6702,6 +6811,34 @@ fn decode_inner_toks(
                     spans.push(Vec::new());
                 }
                 grace_run = false;
+                if (lenient || opts.learned_first_v47)
+                    && active_declared_staves > 0
+                    && cur_staff_idx + 1 >= active_declared_staves
+                {
+                    if lenient {
+                        warnings.skipped_tokens += 1;
+                    }
+                    i = skip_excess_staff_segment(toks, i + 2);
+                    continue;
+                }
+                has_explicit_staff = true;
+                cur_staff_idx += 1;
+            }
+            let n_run = if (lenient || opts.learned_first_v47) && active_declared_staves > 0 {
+                let max_reps = active_declared_staves.saturating_sub(cur_staff_idx);
+                if max_reps == 0 {
+                    if lenient {
+                        warnings.skipped_tokens += 1;
+                    }
+                    i = skip_excess_staff_segment(toks, i + 2);
+                    continue;
+                }
+                n_run.min(max_reps)
+            } else {
+                n_run
+            };
+            if n_run > 1 || leading_clefs.len() > 1 || cur_staff_idx > 0 {
+                has_explicit_staff = true;
             }
             for rep in 0..n_run {
                 if rep > 0 {
@@ -6789,12 +6926,6 @@ fn decode_inner_toks(
                     let cur_max = voices.iter().copied().fold(0.0f64, f64::max);
                     measure_max_dur = measure_max_dur.max(cur_max);
                     cur_staff_has_non_barrest = false;
-                    has_explicit_staff = true;
-                    cur_staff_idx += 1;
-                    max_staff_idx = max_staff_idx.max(cur_staff_idx);
-                    if let Some(cnt) = measure_staff_counts.get_mut(measure as usize) {
-                        *cnt = (*cnt).max(cur_staff_idx + 1);
-                    }
                     voices.clear();
                     voices.push(0.0);
                     voice_wraps.clear();
@@ -6813,6 +6944,22 @@ fn decode_inner_toks(
                     }
                     grace_run = false;
                     grace_slash_run = false;
+                    if (lenient || opts.learned_first_v47)
+                        && active_declared_staves > 0
+                        && cur_staff_idx + 1 >= active_declared_staves
+                    {
+                        if lenient {
+                            warnings.skipped_tokens += 1;
+                        }
+                        i = skip_excess_staff_segment(toks, i);
+                        continue;
+                    }
+                    has_explicit_staff = true;
+                    cur_staff_idx += 1;
+                    max_staff_idx = max_staff_idx.max(cur_staff_idx);
+                    if let Some(cnt) = measure_staff_counts.get_mut(measure as usize) {
+                        *cnt = (*cnt).max(cur_staff_idx + 1);
+                    }
                 }
             }
             continue;
@@ -7743,14 +7890,18 @@ fn decode_inner_toks(
             && cur_staff_idx == 0
             && voices.iter().all(|&v| v <= 1e-6)
         {
-            let (parsed_groups, scan, hdr_malformed, _) =
+            let (parsed_groups, scan, hdr_malformed, _, sys_staff_defs) =
                 parse_sys_header_groups(toks, i, &leading_clefs, lenient);
             warnings.malformed_headers += hdr_malformed;
             let n_staves = leading_clefs.len().max(max_staff_idx + 1).max(1);
             if !parsed_groups.is_empty()
-                && (seen_part_tok || parsed_groups.len() >= 2)
+                && (seen_part_tok || sys_staff_defs > 0 || parsed_groups.len() >= 2)
                 && (parsed_groups.len() <= n_staves || stream_has_explicit_staff)
             {
+                if sys_staff_defs > 0 {
+                    active_declared_staves = parsed_groups.len().max(sys_staff_defs);
+                    last_declared_staves = active_declared_staves;
+                }
                 max_header_staves = max_header_staves.max(parsed_groups.len());
                 // Align reduced-staff cutaway headers via `<part_name>` / clef+key+transpose
                 // when explicit `<part_name>`s are present; for unnamed multi-staff cutaway
@@ -8408,6 +8559,11 @@ fn decode_inner_toks(
             continue;
         }
         if t == "<staff-def>" {
+            if !seen_event && measure == 0 && !cur_sys_saw_header {
+                opening_staff_defs += 1;
+                active_declared_staves = opening_staff_defs;
+                last_declared_staves = opening_staff_defs;
+            }
             i += 1;
             if let Some(&next) = toks.get(i) {
                 if let Some(lines) = next
@@ -19863,9 +20019,9 @@ mod tests {
             learned_first_v47: true,
         };
 
-        // 1. unstack_merged_double_systems bypassed: 4 staves remain 4 parts (not unstacked to 2).
-        let double_sys = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
-            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+        // 1. unstack_merged_double_systems bypassed (without <staff-def>): 4 staves remain 4 parts (not unstacked to 2).
+        let double_sys = "<schema:full> clef-G-2 key+0 time-4-4 \
+            clef-F-4 key+0 time-4-4 \
             voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
             <sys> \
             voice-1 whole D 5 <staff> voice-1 whole D 3 \
@@ -19876,9 +20032,9 @@ mod tests {
             super::decode_bekern_with_decode_options(double_sys, v47_lenient).unwrap();
         assert_eq!(dec_unstack_off.parts.len(), 4);
 
-        // 2. +1 overflow & trailing-staff prune bypassed: 3rd staff stays 3rd part.
-        let plus1_overflow = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
-            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+        // 2. +1 overflow & trailing-staff prune bypassed (without <staff-def>): 3rd staff stays 3rd part.
+        let plus1_overflow = "<schema:full> clef-G-2 key+0 time-4-4 \
+            clef-F-4 key+0 time-4-4 \
             voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
             voice-1 whole D 5 <staff> voice-1 whole D 3 <staff> voice-1 whole G 2 bar \
             voice-1 whole E 5 <staff> voice-1 whole E 3 bar \
@@ -19895,9 +20051,9 @@ mod tests {
             super::decode_bekern_with_decode_options(plus1_overflow, v47_lenient).unwrap();
         assert_eq!(dec_ov.parts.len(), 3);
 
-        // 3. Repair 3A (empty <staff> compaction) & Repair 3B (trailing-staff padding) bypassed.
-        let repair3a = "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 \
-            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+        // 3. Repair 3A (empty <staff> compaction) & Repair 3B (trailing-staff padding) bypassed (without <staff-def>).
+        let repair3a = "<schema:full> clef-G-2 key+0 time-4-4 \
+            clef-F-4 key+0 time-4-4 \
             voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
             voice-1 whole D 5 <staff> <staff> voice-1 whole D 3 bar";
         assert_eq!(
@@ -20791,5 +20947,226 @@ mod tests {
                 "second={second} events={events:?}"
             );
         }
+    }
+
+    #[test]
+    fn declared_staves_drops_stray_3rd_staff_on_two_staff_piano_system() {
+        let piano_with_stray_staff = "<schema:full> \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+4 time-3-4 <staff-def> clef-F-4 key+4 time-3-4 \
+            voice-1 half G 4 quarter G 4 <staff> voice-1 half G 2 quarter D 3 bar \
+            <sys> \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+4 time-3-4 <staff-def> clef-F-4 key+4 time-3-4 \
+            voice-1 half F 4 quarter E 4 <staff> voice-1 half G 2 quarter D 3 bar \
+            voice-1 half D 4 quarter E 4 <staff> voice-1 half G 2 quarter D 3 <staff> voice-1 half G 2 quarter D 3 bar-double \
+            voice-1 half C 4 quarter B 3 <staff> voice-1 half G 2 quarter C 3 bar";
+
+        for opts in [
+            super::DecodeOptions {
+                merge_ties: false,
+                lenient: false,
+                preserve_errata: true,
+                learned_first_v47: true,
+            },
+            super::DecodeOptions {
+                merge_ties: false,
+                lenient: true,
+                preserve_errata: true,
+                learned_first_v47: true,
+            },
+            super::DecodeOptions {
+                merge_ties: false,
+                lenient: true,
+                preserve_errata: false,
+                learned_first_v47: false,
+            },
+        ] {
+            let (dec, _) =
+                super::decode_bekern_with_decode_options(piano_with_stray_staff, opts)
+                    .expect("piano with stray staff decodes");
+            assert_eq!(dec.parts.len(), 2, "must stay strictly 2 staves for {opts:?}");
+            assert_eq!(dec.parts[0].full.as_deref().and_then(|f| f.part_index), Some(0));
+            assert_eq!(dec.parts[1].full.as_deref().and_then(|f| f.part_index), Some(0));
+            assert_eq!(
+                dec.parts[0].notes.iter().filter(|n| !n.rest).count(),
+                8,
+                "all 4 bars of RH notes intact"
+            );
+            assert_eq!(
+                dec.parts[1].notes.iter().filter(|n| !n.rest).count(),
+                8,
+                "stray 3rd staff must not double LH notes or create Staff 3"
+            );
+
+            let (score, mut losses) = crate::parse_score(&dec).expect("parse_score");
+            let xml = crate::to_musicxml(&score, &mut losses);
+            assert_eq!(xml.matches("<score-part ").count(), 1, "strictly 1 MusicXML part:\n{xml}");
+            assert!(xml.contains("<staves>2</staves>"), "strictly 2 staves:\n{xml}");
+            assert!(!xml.contains("Staff 3"), "no phantom Staff 3:\n{xml}");
+            assert!(!crate::has_errors(&crate::validate_musicxml(&xml)));
+        }
+    }
+
+    #[test]
+    fn declared_staves_caps_runaway_50_bar_rest_loop_on_four_staff_system() {
+        let hdr4 = "<schema:full> \
+            <part> <part_name> Violin I </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Violin II </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Viola </text_span> <staff-def> clef-C-3 key+0 time-4-4 \
+            <part> <part_name> Cello </text_span> <staff-def> clef-F-4 key+0 time-4-4";
+        let valid4 = "voice-1 whole C 5 <staff> voice-1 whole G 4 <staff> voice-1 whole E 4 <staff> voice-1 whole C 3";
+        let runaway_50 = " <staff> voice-1 bar-rest".repeat(50);
+        let stream_with_bar = format!("{hdr4} {valid4}{runaway_50} bar-light-heavy");
+        let stream_unbarred = format!("{hdr4} {valid4}{runaway_50}");
+
+        for stream in [&stream_with_bar, &stream_unbarred] {
+            for learned_first_v47 in [false, true] {
+                let opts = super::DecodeOptions {
+                    merge_ties: false,
+                    lenient: true,
+                    preserve_errata: learned_first_v47,
+                    learned_first_v47,
+                };
+                let (dec, _) =
+                    super::decode_bekern_with_decode_options(stream, opts).expect("runaway decodes");
+                assert_eq!(
+                    dec.parts.len(),
+                    4,
+                    "runaway 50x <staff> bar-rest must cap at 4 declared staves (v47={learned_first_v47})"
+                );
+                assert_eq!(dec.parts[0].name, "Violin I");
+                assert_eq!(dec.parts[3].name, "Cello");
+            }
+        }
+
+        // Also check 5-<staff-def> score with 6-7 <staff> occurrences caps at 5 staves.
+        let hdr5 = "<schema:full> \
+            <part> <part_name> S </text_span> <staff-def> clef-G-2 key-3 time-common \
+            <part> <part_name> A </text_span> <staff-def> clef-G-2 key-3 time-common \
+            <part> <part_name> T </text_span> <staff-def> clef-G-2 key-3 time-common \
+            <part> <part_name> B </text_span> <staff-def> clef-G-2 key-3 time-common \
+            <staff-def> clef-F-4 key-3 time-common";
+        let bar7 = "voice-1 whole B 4 <staff> voice-1 whole E 4 <staff> voice-1 whole G 4 \
+            <staff> voice-1 whole B 3 <staff> voice-1 whole G 4 \
+            <staff> voice-1 whole E 4 <staff> voice-1 whole C 3 bar";
+        let stream_5 = format!("{hdr5} {bar7}");
+        let (dec5, _) = super::decode_bekern_with_decode_options(
+            &stream_5,
+            super::DecodeOptions {
+                merge_ties: false,
+                lenient: true,
+                preserve_errata: true,
+                learned_first_v47: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec5.parts.len(), 5, "5 <staff-def>s must cap at 5 staves");
+
+        // Also check 1-<staff-def> single-staff score with stray <staff> keeps measure_attrs on score.
+        let stream_1 = "<schema:full> <part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 <tempo-open> tempo-allegro <tempo-close> whole C 5 <staff> voice-1 whole G 4 bar";
+        let (dec1, _) = super::decode_bekern_with_decode_options(
+            stream_1,
+            super::DecodeOptions {
+                merge_ties: false,
+                lenient: true,
+                preserve_errata: true,
+                learned_first_v47: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec1.parts.len(), 1);
+        assert_eq!(dec1.parts[0].notes.len(), 1);
+        assert_eq!(dec1.parts[0].notes[0].pitch.as_deref(), Some("C5"));
+        assert!(dec1.measure_attrs[0]
+            .timed_events
+            .iter()
+            .any(|te| te.kind == "tempo_v5"));
+    }
+
+    #[test]
+    fn declared_staves_preserves_valid_cutaway_and_headerless_legacy_scores() {
+        // 1. Valid multi-part cutaway score (Sys 0: 2 staves, Sys 1: 4 staves, Sys 2: 2 staves)
+        //    must remain 100% unchanged.
+        let cutaway = "<schema:full> \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            <sys> \
+            <part> <part_name> Solo </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Choir </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole G 5 <staff> voice-1 whole E 5 <staff> voice-1 whole D 5 <staff> voice-1 whole D 3 bar \
+            <sys> \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole E 5 <staff> voice-1 whole E 3 bar";
+        let (dec_cut, _) = super::decode_bekern_with_decode_options(
+            cutaway,
+            super::DecodeOptions {
+                merge_ties: false,
+                lenient: true,
+                preserve_errata: true,
+                learned_first_v47: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec_cut.parts.len(), 4);
+        assert_eq!(dec_cut.parts[0].name, "Solo");
+        assert_eq!(dec_cut.parts[1].name, "Choir");
+        assert_eq!(dec_cut.parts[2].name, "Piano");
+        assert_eq!(dec_cut.parts[3].name, "Piano");
+        assert!(dec_cut.parts[2].notes.iter().any(|n| n.pitch.as_deref() == Some("C5")));
+        assert!(dec_cut.parts[2].notes.iter().any(|n| n.pitch.as_deref() == Some("D5")));
+        assert!(dec_cut.parts[2].notes.iter().any(|n| n.pitch.as_deref() == Some("E5")));
+
+        // 2. Multi-system score where Sys 0 has 2 <staff-def>s and Sys 1 omits its header:
+        //    Sys 1 inherits declared_staves=2, keeping valid 2-staff bars and dropping a 3rd stray <staff>.
+        let inherited = "<schema:full> \
+            <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            <sys> \
+            voice-1 whole D 5 <staff> voice-1 whole D 3 <staff> voice-1 whole G 2 bar";
+        let (dec_inh, _) = super::decode_bekern_with_decode_options(
+            inherited,
+            super::DecodeOptions {
+                merge_ties: false,
+                lenient: true,
+                preserve_errata: true,
+                learned_first_v47: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec_inh.parts.len(), 2);
+        assert_eq!(dec_inh.parts[0].notes.len(), 2);
+        assert_eq!(dec_inh.parts[1].notes.len(), 2);
+
+        // 3. Legacy score with NO <staff-def> declarations preserves normal behavior.
+        let legacy_no_sd = "clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole C 3 bar \
+            voice-1 whole D 5 <staff> voice-1 whole D 3 <staff> voice-1 whole G 2 bar \
+            voice-1 whole E 5 <staff> voice-1 whole E 3 bar \
+            voice-1 whole F 5 <staff> voice-1 whole F 3 bar";
+        assert_eq!(
+            super::decode_bekern_unmerged_lenient(legacy_no_sd)
+                .unwrap()
+                .0
+                .parts
+                .len(),
+            2
+        );
+        assert_eq!(
+            super::decode_bekern_with_decode_options(
+                legacy_no_sd,
+                super::DecodeOptions {
+                    merge_ties: false,
+                    lenient: true,
+                    preserve_errata: false,
+                    learned_first_v47: true,
+                },
+            )
+            .unwrap()
+            .0
+            .parts
+            .len(),
+            3
+        );
     }
 }

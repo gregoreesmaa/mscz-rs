@@ -1456,14 +1456,15 @@ fn split_repeat_half_bar_syncs_bar_start_and_measure_windows_without_wiped_notes
 #[cfg(feature = "bekern")]
 #[test]
 fn resume1_preserves_full_page_sixth_staff_but_folds_mid_system_overflow() {
-    // rwp-beach-prayer pattern: <part> tokens, K=5 declared clefs, genuine 6th staff
-    // (Piano LH missing its leading clef) starting at m0 and present in >= 50% of bars.
+    // rwp-beach-prayer pattern (clef-only header without <staff-def>): <part> tokens,
+    // K=5 declared clefs, genuine 6th staff (Piano LH missing its leading clef) starting
+    // at m0 and present in >= 50% of bars.
     let beach_prayer = "<schema:full> \
-        <part> <staff-def> clef-G-2 time-4-4 \
-        <part> <staff-def> clef-G-2 time-4-4 \
-        <part> <staff-def> clef-C-3 time-4-4 \
-        <part> <staff-def> clef-F-4 time-4-4 \
-        <part> <staff-def> clef-G-2 time-4-4 \
+        <part> clef-G-2 time-4-4 \
+        <part> clef-G-2 time-4-4 \
+        <part> clef-C-3 time-4-4 \
+        <part> clef-F-4 time-4-4 \
+        <part> clef-G-2 time-4-4 \
         whole C 5 <staff> whole G 4 <staff> whole E 4 <staff> whole C 3 <staff> whole E 4 <staff> whole C 2 bar \
         whole D 5 <staff> whole A 4 <staff> whole F 4 <staff> whole D 3 <staff> whole F 4 <staff> whole D 2 bar \
         whole E 5 <staff> whole B 4 <staff> whole G 4 <staff> whole E 3 <staff> whole G 4 <staff> whole E 2 bar \
