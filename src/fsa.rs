@@ -621,14 +621,8 @@ fn parse_voice_num(tok: &str) -> u16 {
 }
 
 fn parse_tuplet_start(tok: &str) -> Option<(u16, u16)> {
-    let rest = tok.strip_prefix("tuplet-start-")?;
-    let (a_s, n_s) = rest.split_once('-')?;
-    let a: u16 = a_s.parse().ok()?;
-    let n: u16 = n_s.parse().ok()?;
-    if a == 0 || n == 0 {
-        return None;
-    }
-    Some((a, n))
+    let (a, n) = crate::decode_guards::parse_compact_tuplet_prefix(tok)?;
+    Some((u16::try_from(a).ok()?, u16::try_from(n).ok()?))
 }
 
 fn is_lyric_open_tag(tok: &str) -> bool {
@@ -11698,5 +11692,102 @@ mod tests {
         assert!(fsa_rh.step_token("half").is_err());
         assert!(fsa_rh.step_token("dot").is_err());
         fsa_rh.step_token("bar").unwrap();
+    }
+
+    #[test]
+    fn parse_tuplet_start_and_fsa_accept_compact_forms_atomically() {
+        for (tok, expected) in [
+            ("tuplet-start-3-2", (3, 2)),
+            ("tuplet-start-3:2", (3, 2)),
+            ("tuplet-start-3/2", (3, 2)),
+            ("tup-open-5-4", (5, 4)),
+            ("tup-open-5:4", (5, 4)),
+            ("tup-open-3/2", (3, 2)),
+            ("tup-7-4", (7, 4)),
+            ("tup-7:4", (7, 4)),
+            ("tup-3/2", (3, 2)),
+        ] {
+            assert_eq!(parse_tuplet_start(tok), Some(expected), "tok={tok}");
+        }
+        for invalid in [
+            "tuplet-start",
+            "tup-open",
+            "tup-close",
+            "tuplet-start-0-2",
+            "tuplet-start-3:0",
+            "tuplet-start-bad",
+            "tuplet-start-1:2-3",
+            "tuplet-start-65536-2",
+            "tup-open-0:2",
+            "tup-open-3:0",
+            "tup-open-bad",
+            "tup-0-2",
+            "tup-3:0",
+            "tup-3:2:1",
+            "tup-2-65536",
+            "tup-norm",
+            "tup-span-open",
+            "tup-+3-2",
+        ] {
+            assert_eq!(parse_tuplet_start(invalid), None, "invalid={invalid}");
+        }
+
+        let mut toks = test_vocab_tokens();
+        toks.extend(["tup-3-2", "tup-open-3:2", "tuplet-start-3/2"]);
+        let vocab = Arc::new(VocabIndex::from_tokens(&toks).unwrap());
+        for compact in ["tup-3-2", "tup-open-3:2", "tuplet-start-3/2"] {
+            let id = vocab.id_of(compact).unwrap();
+            let f = vocab.flags[id];
+            assert_ne!(f & TF_TUPLET_START, 0, "missing TF_TUPLET_START: {compact}");
+            assert_eq!(f & (TF_TUP_OPEN | TF_TUPLET_KW), 0, "bad flags: {compact}");
+            assert_eq!(vocab.tuplet_start_ratio[id], Some((3, 2)), "ratio: {compact}");
+        }
+        let open_id = vocab.id_of("tup-open").unwrap();
+        assert_ne!(vocab.flags[open_id] & TF_TUP_OPEN, 0);
+        assert_eq!(vocab.flags[open_id] & TF_TUPLET_START, 0);
+        assert_eq!(vocab.tuplet_start_ratio[open_id], None);
+        let kw_id = vocab.id_of("tuplet-start").unwrap();
+        assert_ne!(vocab.flags[kw_id] & TF_TUPLET_KW, 0);
+        assert_eq!(vocab.flags[kw_id] & TF_TUPLET_START, 0);
+        assert_eq!(vocab.tuplet_start_ratio[kw_id], None);
+
+        for (opener, closer) in [
+            ("tup-3-2", "tup-close"),
+            ("tup-open-3:2", "tup-close"),
+            ("tuplet-start-3/2", "tuplet-stop"),
+        ] {
+            let mut fsa = BekernFsa::new(
+                Arc::clone(&vocab),
+                FsaOptions {
+                    strict: false,
+                    pure_cfg_rational: true,
+                    ..Default::default()
+                },
+            );
+            for t in [
+                "<schema:full>",
+                "<part>",
+                "<staff-def>",
+                "clef-G-2",
+                "key+0",
+                "time-4-4",
+                "voice-1",
+                opener,
+                "eighth",
+                "C",
+                "4",
+                "eighth",
+                "D",
+                "4",
+                "eighth",
+                "E",
+                "4",
+                closer,
+                "bar",
+            ] {
+                fsa.step_token(t).unwrap();
+            }
+            assert!(fsa.can_emit_sys());
+        }
     }
 }
