@@ -7238,20 +7238,7 @@ pub(crate) fn rat_gt(a: (u128, u128), b: (u128, u128)) -> bool {
 }
 
 fn is_standard_single_bar_meter(beats: u32, beat_type: u32) -> bool {
-    matches!(
-        (beats, beat_type),
-        (2, 4)
-            | (3, 4)
-            | (4, 4)
-            | (5, 4)
-            | (6, 4)
-            | (3, 8)
-            | (5, 8)
-            | (6, 8)
-            | (7, 8)
-            | (9, 8)
-            | (12, 8)
-    )
+    matches!(beat_type, 2 | 4 | 8 | 16) && (2..=12).contains(&beats)
 }
 
 /// Derive a canonical [`TimeSig`] from chronological positive measure durations
@@ -7260,8 +7247,10 @@ fn is_standard_single_bar_meter(beats: u32, beat_type: u32) -> bool {
 /// Requires genuine modal agreement across `>= 2` measures (ignoring a single
 /// leading anacrusis/pickup bar when `>= 2` remaining measures agree on a larger
 /// duration, or when exactly 2 measures form `[pickup, standard full bar]`).
-/// When only 1 active measure exists, restricts strictly to standard meters so
-/// free-cadenza durations (e.g. `20/4`, `17/16`) are never promoted. Scales
+/// When only 1 active measure exists (or `[pickup, standard full bar]`), restricts
+/// strictly to standard dyadic meters (`beat_type in {2, 4, 8, 16}` and
+/// `beats in 2..=12`) so 1-beat anacrusis fragments (e.g. `1/4`, `1/8`, `1/16`)
+/// and free-cadenza durations (e.g. `20/4`, `17/16`) are never promoted. Scales
 /// denominators `< 4` up to `beat_type = 4`. Returns `None` if no valid meter
 /// can be derived with `beat_type in {1, 2, 4, 8, 16, 32}` and `beats in 1..=32`.
 pub(crate) fn modal_measure_time_sig(raw_measures: &[(u128, u128)]) -> Option<TimeSig> {
@@ -15784,6 +15773,22 @@ mod tests {
                 let mscx = to_mscx(&sc, &mut losses);
                 assert_eq!(mscx.matches("<beginText>1.</beginText>").count(), 2);
             }
+        }
+    }
+
+    #[test]
+    fn standard_single_bar_meter_dyadic_predicate() {
+        for (beats, beat_type) in [(3, 2), (4, 2), (6, 16), (9, 16), (4, 4), (12, 8)] {
+            assert!(
+                is_standard_single_bar_meter(beats, beat_type),
+                "{beats}/{beat_type} should pass"
+            );
+        }
+        for (beats, beat_type) in [(1, 4), (1, 8), (1, 16), (20, 4), (17, 16), (4, 32)] {
+            assert!(
+                !is_standard_single_bar_meter(beats, beat_type),
+                "{beats}/{beat_type} should be rejected"
+            );
         }
     }
 }

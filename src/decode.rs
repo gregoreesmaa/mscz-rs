@@ -16734,8 +16734,23 @@ mod tests {
                 .and_then(|f| f.time_symbol.as_deref()),
             Some("hidden")
         );
+        assert_eq!(crate::modal_measure_time_sig(&[(1, 4)]), None);
+        assert_eq!(crate::modal_measure_time_sig(&[(1, 8)]), None);
+        assert_eq!(crate::modal_measure_time_sig(&[(1, 16)]), None);
         assert_eq!(crate::modal_measure_time_sig(&[(20, 4)]), None);
         assert_eq!(crate::modal_measure_time_sig(&[(17, 16)]), None);
+        assert_eq!(
+            crate::modal_measure_time_sig(&[(3, 2)]).map(|t| (t.beats, t.beat_type)),
+            Some((6, 4))
+        );
+        assert_eq!(
+            crate::modal_measure_time_sig(&[(6, 16)]).map(|t| (t.beats, t.beat_type)),
+            Some((3, 8))
+        );
+        assert_eq!(
+            crate::modal_measure_time_sig(&[(9, 16)]).map(|t| (t.beats, t.beat_type)),
+            Some((9, 16))
+        );
         assert_eq!(
             crate::modal_measure_time_sig(&[(20, 4), (17, 16), (13, 8)]),
             None
