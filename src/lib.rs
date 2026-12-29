@@ -7237,15 +7237,33 @@ pub(crate) fn rat_gt(a: (u128, u128), b: (u128, u128)) -> bool {
     }
 }
 
+fn is_standard_single_bar_meter(beats: u32, beat_type: u32) -> bool {
+    matches!(
+        (beats, beat_type),
+        (2, 4)
+            | (3, 4)
+            | (4, 4)
+            | (5, 4)
+            | (6, 4)
+            | (3, 8)
+            | (5, 8)
+            | (6, 8)
+            | (7, 8)
+            | (9, 8)
+            | (12, 8)
+    )
+}
+
 /// Derive a canonical [`TimeSig`] from chronological positive measure durations
 /// expressed as exact rational whole notes (`quarter_beats / 4`).
 ///
-/// Picks the modal measure duration (ignoring a single leading anacrusis/pickup
-/// bar when `>= 2` non-pickup measures agree on a larger modal duration and bar 0
-/// differs from bar 1; ties break by earliest bar), scaling denominators `< 4` up
-/// to `beat_type = 4`. Returns `None` if no valid measures exist or the winning
-/// duration cannot be represented with `beat_type in {1, 2, 4, 8, 16, 32}` and
-/// `beats in 1..=32`.
+/// Requires genuine modal agreement across `>= 2` measures (ignoring a single
+/// leading anacrusis/pickup bar when `>= 2` remaining measures agree on a larger
+/// duration, or when exactly 2 measures form `[pickup, standard full bar]`).
+/// When only 1 active measure exists, restricts strictly to standard meters so
+/// free-cadenza durations (e.g. `20/4`, `17/16`) are never promoted. Scales
+/// denominators `< 4` up to `beat_type = 4`. Returns `None` if no valid meter
+/// can be derived with `beat_type in {1, 2, 4, 8, 16, 32}` and `beats in 1..=32`.
 pub(crate) fn modal_measure_time_sig(raw_measures: &[(u128, u128)]) -> Option<TimeSig> {
     let measures: Vec<(u128, u128)> = raw_measures
         .iter()
@@ -7257,6 +7275,24 @@ pub(crate) fn modal_measure_time_sig(raw_measures: &[(u128, u128)]) -> Option<Ti
     if measures.is_empty() {
         return None;
     }
+    let to_time_sig = |(win_num, win_den): (u128, u128)| -> Option<TimeSig> {
+        if !matches!(win_den, 1 | 2 | 4 | 8 | 16 | 32) {
+            return None;
+        }
+        let (beats, beat_type) = if win_den < 4 {
+            let scale = 4 / win_den;
+            (win_num.checked_mul(scale)?, 4u32)
+        } else {
+            (win_num, win_den as u32)
+        };
+        if beats == 0 || beats > 32 {
+            return None;
+        }
+        Some(TimeSig {
+            beats: beats as u32,
+            beat_type,
+        })
+    };
     let mode_of = |slice: &[(u128, u128)]| -> Option<((u128, u128), usize)> {
         let mut counts: Vec<((u128, u128), usize, usize)> = Vec::new();
         for (idx, &dur) in slice.iter().enumerate() {
@@ -7271,32 +7307,39 @@ pub(crate) fn modal_measure_time_sig(raw_measures: &[(u128, u128)]) -> Option<Ti
             .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
             .map(|(dur, cnt, _)| (dur, cnt))
     };
-    let (win_num, win_den) = if measures.len() >= 3 && measures[0] != measures[1] {
+    if measures.len() == 1 {
+        let ts = to_time_sig(measures[0])?;
+        return is_standard_single_bar_meter(ts.beats, ts.beat_type).then_some(ts);
+    }
+    if measures.len() == 2 {
+        if measures[0] == measures[1] {
+            return to_time_sig(measures[0]);
+        }
+        if rat_gt(measures[1], measures[0]) {
+            let ts = to_time_sig(measures[1])?;
+            return is_standard_single_bar_meter(ts.beats, ts.beat_type).then_some(ts);
+        }
+        return None;
+    }
+    let winner = if measures[0] != measures[1] {
         let (rest_dur, rest_cnt) = mode_of(&measures[1..])?;
         if rest_cnt >= 2 && rat_gt(rest_dur, measures[0]) {
             rest_dur
         } else {
-            mode_of(&measures)?.0
+            let (d, cnt) = mode_of(&measures)?;
+            if cnt < 2 {
+                return None;
+            }
+            d
         }
     } else {
-        mode_of(&measures)?.0
+        let (d, cnt) = mode_of(&measures)?;
+        if cnt < 2 {
+            return None;
+        }
+        d
     };
-    if !matches!(win_den, 1 | 2 | 4 | 8 | 16 | 32) {
-        return None;
-    }
-    let (beats, beat_type) = if win_den < 4 {
-        let scale = 4 / win_den;
-        (win_num.checked_mul(scale)?, 4u32)
-    } else {
-        (win_num, win_den as u32)
-    };
-    if beats == 0 || beats > 32 {
-        return None;
-    }
-    Some(TimeSig {
-        beats: beats as u32,
-        beat_type,
-    })
+    to_time_sig(winner)
 }
 
 /// Exact reduced rational fraction of a whole note (`1/1` = whole, `1/4` = quarter).

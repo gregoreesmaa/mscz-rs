@@ -39,11 +39,25 @@ fn written_dur_whole(token: &str) -> Option<(u128, u128)> {
     }
 }
 
+fn is_mensural_time_token(t: &str) -> bool {
+    matches!(
+        t,
+        "mensur-O"
+            | "mensur-O-dot"
+            | "mensur-C-dot"
+            | "mensur-O-slash"
+            | "mensur-C-rev"
+            | "mensur-C-rev-slash"
+            | "mensur-O-slash-dot"
+    )
+}
+
 fn is_explicit_time_sig_token(t: &str) -> bool {
     if matches!(
         t,
         "time-common" | "time-cut" | "time-senza-misura" | "time-open"
-    ) {
+    ) || is_mensural_time_token(t)
+    {
         return true;
     }
     if let Some(rest) = t.strip_prefix("time-") {
@@ -55,11 +69,28 @@ fn is_explicit_time_sig_token(t: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImplicitTimeScan {
+    Derived(TimeSig),
+    FallbackHidden,
+    SuppressHidden,
+}
+
 /// Lightweight exact-rational pre-scan over `toks` (after `<staff-def>` headers)
 /// to infer an implicit opening meter for continuation pages where `!time_set`.
-/// Stops before any explicit mid-page `time-*` token or `<eos>`.
-fn prescan_implicit_time_sig(toks: &[&str], lenient: bool) -> Option<TimeSig> {
+/// Stops before any explicit mid-page `time-*` / `mensur-*` token or `<eos>`,
+/// suppresses hidden meter synthesis for unmeasured `<cadenza-start>`,
+/// `time-senza-misura`, `mensur-*`, and bar-0 explicit `time-*` (including
+/// sibling-staff explicit `time-*`), and guards against inferring meter from a
+/// single non-`bar-rest` bar when `bar-rest` bars are also present.
+fn prescan_implicit_time_sig(toks: &[&str], lenient: bool) -> ImplicitTimeScan {
     let mut measures: Vec<(u128, u128)> = Vec::new();
+    let mut bar_rest_measure_count: usize = 0;
+    let mut cur_bar_has_bar_rest = false;
+    let mut in_cadenza = false;
+    let mut cur_bar_had_cadenza = false;
+    let mut saw_cadenza = false;
+    let mut stopped_at_explicit_time = false;
     let mut cur_voices: Vec<(u128, u128)> = vec![(0, 1)];
     let mut cur_spans: Vec<Vec<(u32, u32)>> = vec![Vec::new()];
     let mut cur_pending_spans: Vec<(u32, u32)> = Vec::new();
@@ -147,7 +178,31 @@ fn prescan_implicit_time_sig(toks: &[&str], lenient: bool) -> Option<TimeSig> {
             break;
         }
         if is_explicit_time_sig_token(tk) {
+            if measures.is_empty()
+                && (is_mensural_time_token(tk)
+                    || tk == "time-senza-misura"
+                    || bar_rest_measure_count == 0)
+            {
+                return ImplicitTimeScan::SuppressHidden;
+            }
+            stopped_at_explicit_time = true;
             break;
+        }
+        if tk == "<cadenza-start>" {
+            if measures.is_empty() {
+                return ImplicitTimeScan::SuppressHidden;
+            }
+            in_cadenza = true;
+            cur_bar_had_cadenza = true;
+            saw_cadenza = true;
+            j += 1;
+            continue;
+        }
+        if tk == "<cadenza-stop>" {
+            in_cadenza = false;
+            cur_bar_had_cadenza = true;
+            j += 1;
+            continue;
         }
         if tk == "<score_meta>" {
             j += 1;
@@ -254,10 +309,16 @@ fn prescan_implicit_time_sig(toks: &[&str], lenient: bool) -> Option<TimeSig> {
                 &mut cur_pending_spans,
                 &mut cur_max,
             );
-            if cur_max.0 > 0 {
-                measures.push(cur_max);
+            if !cur_bar_had_cadenza {
+                if cur_max.0 > 0 {
+                    measures.push(cur_max);
+                } else if cur_bar_has_bar_rest {
+                    bar_rest_measure_count += 1;
+                }
             }
             cur_max = (0, 1);
+            cur_bar_has_bar_rest = false;
+            cur_bar_had_cadenza = in_cadenza;
             cur_seg = 0;
             cur_grace = false;
             cur_grace_run = false;
@@ -287,6 +348,7 @@ fn prescan_implicit_time_sig(toks: &[&str], lenient: bool) -> Option<TimeSig> {
             continue;
         }
         if tk == "<brest>" {
+            cur_bar_has_bar_rest = true;
             cur_grace = false;
             cur_grace_run = false;
             cur_chord = false;
@@ -297,6 +359,7 @@ fn prescan_implicit_time_sig(toks: &[&str], lenient: bool) -> Option<TimeSig> {
             continue;
         }
         if tk == "bar-rest" || tk == "bar-rest-hidden" {
+            cur_bar_has_bar_rest = true;
             cur_grace = false;
             cur_grace_run = false;
             cur_chord = false;
@@ -470,16 +533,31 @@ fn prescan_implicit_time_sig(toks: &[&str], lenient: bool) -> Option<TimeSig> {
         j += 1;
     }
 
-    flush_staff(
-        &mut cur_voices,
-        &mut cur_spans,
-        &mut cur_pending_spans,
-        &mut cur_max,
-    );
-    if cur_max.0 > 0 {
-        measures.push(cur_max);
+    if !stopped_at_explicit_time {
+        flush_staff(
+            &mut cur_voices,
+            &mut cur_spans,
+            &mut cur_pending_spans,
+            &mut cur_max,
+        );
+        if !cur_bar_had_cadenza {
+            if cur_max.0 > 0 {
+                measures.push(cur_max);
+            } else if cur_bar_has_bar_rest {
+                bar_rest_measure_count += 1;
+            }
+        }
     }
-    crate::modal_measure_time_sig(&measures)
+    if saw_cadenza && measures.is_empty() {
+        return ImplicitTimeScan::SuppressHidden;
+    }
+    if measures.len() == 1 && bar_rest_measure_count >= 1 {
+        return ImplicitTimeScan::FallbackHidden;
+    }
+    match crate::modal_measure_time_sig(&measures) {
+        Some(ts) => ImplicitTimeScan::Derived(ts),
+        None => ImplicitTimeScan::FallbackHidden,
+    }
 }
 
 fn written_dur(token: &str) -> Option<f64> {
@@ -4694,6 +4772,8 @@ fn decode_inner_toks(
         beat_type: 4,
     };
     let mut time_set = false;
+    let mut unmeasured_header = false;
+    let mut pending_staff_hidden_staves: Vec<usize> = Vec::new();
     let mut leading_clefs: Vec<(char, u32, Option<i32>)> = Vec::new();
     let mut leading_keys: Vec<Option<i32>> = Vec::new();
     let mut leading_part_ext: Vec<Option<Box<FullPartExt>>> = Vec::new();
@@ -4911,10 +4991,17 @@ fn decode_inner_toks(
             i += 1;
             continue;
         }
-        if matches!(
-            t,
-            "<staff-ossia>" | "mensur-O" | "mensur-O-dot" | "mensur-C-dot" | "<caut>"
-        ) {
+        if is_mensural_time_token(t) {
+            unmeasured_header = true;
+            i += 1;
+            continue;
+        }
+        if t == "<staff-hidden>" {
+            pending_staff_hidden_staves.push(leading_clefs.len());
+            i += 1;
+            continue;
+        }
+        if matches!(t, "<staff-ossia>" | "<caut>") {
             i += 1;
             continue;
         }
@@ -5340,12 +5427,25 @@ fn decode_inner_toks(
         }
     }
 
-    if !time_set {
-        if let Some(derived) = prescan_implicit_time_sig(&toks[i..], lenient) {
-            time = derived;
-            if initial_time_symbol.is_none() {
-                initial_time_symbol = Some("hidden");
+    // Note: `decode_inner_toks` tracks a single score-level `TimeSig`; if any
+    // staff in the opening header declared `time-*`, `time_set` is already true
+    // so `prescan_implicit_time_sig` never overwrites it with a sibling staff's sum.
+    // Mensural headers (`mensur-*`) and explicit `time-senza-misura` suppress both
+    // implicit meter synthesis and hidden `4/4` fallback.
+    if !time_set && !unmeasured_header && initial_time_symbol != Some("senza-misura") {
+        match prescan_implicit_time_sig(&toks[i..], lenient) {
+            ImplicitTimeScan::Derived(derived) => {
+                time = derived;
+                if initial_time_symbol.is_none() {
+                    initial_time_symbol = Some("hidden");
+                }
             }
+            ImplicitTimeScan::FallbackHidden => {
+                if initial_time_symbol.is_none() {
+                    initial_time_symbol = Some("hidden");
+                }
+            }
+            ImplicitTimeScan::SuppressHidden => {}
         }
     }
 
@@ -5423,6 +5523,20 @@ fn decode_inner_toks(
     let mut cur_measure_had_overflow_wrap = false;
     let mut partial_bar_measure = false;
     let mut sys_staff_map: Option<Vec<usize>> = initial_sys_staff_map;
+    for st in pending_staff_hidden_staves {
+        if leading_clefs.len() <= 1 && !stream_has_explicit_staff {
+            attr_for(&mut measure_attrs, 1)
+                .full
+                .get_or_insert_with(|| Box::new(FullMeasureExt::default()))
+                .staff_hidden = true;
+        } else {
+            let eff_st = sys_staff_map
+                .as_ref()
+                .and_then(|m| m.get(st).copied())
+                .unwrap_or(st);
+            seg_staff_hidden.push((0, Some(eff_st), 0));
+        }
+    }
     let mut last_mapped_sys_map: Option<Vec<usize>> = sys_staff_map.clone();
     let mut cur_sys_saw_header = sys_staff_map.is_some();
     let mut headerless_inherited_ranges: Vec<(u32, u32, Vec<usize>)> = Vec::new();
@@ -16555,6 +16669,203 @@ mod tests {
                 .and_then(|a| a.full.as_deref())
                 .and_then(|f| f.time_symbol.as_deref()),
             None
+        );
+    }
+
+    #[test]
+    fn implicit_meter_skips_mensural_headers_and_cadenza_and_exotic_singles() {
+        // 1. Mensural headers (`mensur-O`, `mensur-C-dot`) must not receive spurious
+        //    modern `<time print-object="no">`.
+        for mensur in ["mensur-O", "mensur-C-dot"] {
+            let stream = format!(
+                "<schema:full> <part> <staff-def> clef-C-1 key+0 {mensur} \
+                 voice-1 breve C 4 whole D 4 bar breve E 4 whole F 4 bar"
+            );
+            let dec = super::decode_bekern_unmerged_lenient(&stream)
+                .expect("decode mensural header")
+                .0;
+            assert_eq!(
+                dec.measure_attrs
+                    .first()
+                    .and_then(|a| a.full.as_deref())
+                    .and_then(|f| f.time_symbol.as_deref()),
+                None,
+                "{mensur} must not inject hidden time_symbol"
+            );
+            let (score, mut losses) = crate::parse_score(&dec).expect("parse mensural score");
+            let xml = crate::to_musicxml(&score, &mut losses);
+            assert!(
+                !xml.contains("<time print-object=\"no\">"),
+                "{mensur} must not emit spurious <time print-object=\"no\">:\n{xml}"
+            );
+        }
+
+        // 2a. `<cadenza-start>` unmeasured page with 20/4 duration must not derive 20/4
+        //     or inject `<time print-object="no">`.
+        let cadenza_20_4 = "<schema:full> <part> <staff-def> clef-G-2 key+0 \
+            <cadenza-start> voice-1 whole C 4 whole D 4 whole E 4 whole F 4 whole G 4 <cadenza-stop> bar";
+        let dec_cad = super::decode_bekern_unmerged_lenient(cadenza_20_4)
+            .expect("decode cadenza 20/4")
+            .0;
+        assert_eq!(dec_cad.time.map(|t| (t.beats, t.beat_type)), Some((4, 4)));
+        assert_eq!(
+            dec_cad
+                .measure_attrs
+                .first()
+                .and_then(|a| a.full.as_deref())
+                .and_then(|f| f.time_symbol.as_deref()),
+            None
+        );
+
+        // 2b. Single exotic 20/4 bar without `<cadenza-start>` must not derive 20/4;
+        //     falls back to hidden 4/4. Also verify modal_measure_time_sig rejects
+        //     single exotic meters and disagreeing non-pickup tuples while accepting
+        //     2-bar `[pickup, standard full bar]`.
+        let exotic_20_4 = "<schema:full> <part> <staff-def> clef-G-2 key+0 \
+            voice-1 whole C 4 whole D 4 whole E 4 whole F 4 whole G 4 bar";
+        let dec_ex = super::decode_bekern_unmerged_lenient(exotic_20_4)
+            .expect("decode exotic 20/4")
+            .0;
+        assert_eq!(dec_ex.time.map(|t| (t.beats, t.beat_type)), Some((4, 4)));
+        assert_eq!(
+            dec_ex.measure_attrs[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.time_symbol.as_deref()),
+            Some("hidden")
+        );
+        assert_eq!(crate::modal_measure_time_sig(&[(20, 4)]), None);
+        assert_eq!(crate::modal_measure_time_sig(&[(17, 16)]), None);
+        assert_eq!(
+            crate::modal_measure_time_sig(&[(20, 4), (17, 16), (13, 8)]),
+            None
+        );
+        assert_eq!(
+            crate::modal_measure_time_sig(&[(1, 4), (20, 4)]),
+            None
+        );
+        assert_eq!(
+            crate::modal_measure_time_sig(&[(4, 4), (1, 4)]),
+            None
+        );
+        assert_eq!(
+            crate::modal_measure_time_sig(&[(1, 4), (4, 4)]).map(|t| (t.beats, t.beat_type)),
+            Some((4, 4))
+        );
+        assert_eq!(
+            crate::modal_measure_time_sig(&[(1, 8), (6, 8)]).map(|t| (t.beats, t.beat_type)),
+            Some((3, 4))
+        );
+        assert_eq!(
+            crate::modal_measure_time_sig(&[(3, 4)]).map(|t| (t.beats, t.beat_type)),
+            Some((3, 4))
+        );
+    }
+
+    #[test]
+    fn implicit_meter_bar_rest_fallback_and_lone_pickup_guard() {
+        // 3(i). All-bar-rest continuation page without time-* emits hidden 4/4.
+        let all_rest = "<schema:full> <part> <staff-def> clef-G-2 key+0 \
+            voice-1 bar-rest bar voice-1 bar-rest bar";
+        let dec_rest = super::decode_bekern_unmerged_lenient(all_rest)
+            .expect("decode all bar-rest")
+            .0;
+        assert_eq!(dec_rest.time.map(|t| (t.beats, t.beat_type)), Some((4, 4)));
+        let (sc_rest, mut l_rest) = crate::parse_score(&dec_rest).expect("parse all bar-rest");
+        let xml_rest = crate::to_musicxml(&sc_rest, &mut l_rest);
+        assert!(
+            xml_rest.contains("<time print-object=\"no\"><beats>4</beats><beat-type>4</beat-type></time>"),
+            "all-bar-rest omitted-time page must emit hidden 4/4:\n{xml_rest}"
+        );
+
+        // 3(ii). Single 1/4 pickup followed only by bar-rests must emit hidden 4/4, not 1/4.
+        let pickup_then_rests = "<schema:full> <part> <staff-def> clef-G-2 key+0 \
+            voice-1 quarter C 4 bar voice-1 bar-rest bar voice-1 bar-rest bar";
+        let dec_pick = super::decode_bekern_unmerged_lenient(pickup_then_rests)
+            .expect("decode pickup + bar-rests")
+            .0;
+        assert_eq!(dec_pick.time.map(|t| (t.beats, t.beat_type)), Some((4, 4)));
+        let (sc_pick, mut l_pick) = crate::parse_score(&dec_pick).expect("parse pickup + bar-rests");
+        let xml_pick = crate::to_musicxml(&sc_pick, &mut l_pick);
+        assert!(
+            xml_pick.contains("<time print-object=\"no\"><beats>4</beats><beat-type>4</beat-type></time>"),
+            "lone 1/4 pickup + bar-rests must emit hidden 4/4, not 1/4:\n{xml_pick}"
+        );
+    }
+
+    #[test]
+    fn implicit_meter_respects_sibling_explicit_time_and_header_staff_hidden() {
+        // 4a. Sibling staff with explicit `time-3-4` in opening header must not be
+        //     overwritten by staff 0's omitted-time 4/4 notes.
+        let hdr_poly = "<schema:full> \
+            <part> <staff-def> clef-G-2 key+0 \
+            <part> <staff-def> clef-F-4 key+0 time-3-4 \
+            voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 \
+            <staff> voice-1 half C 3 quarter D 3 bar";
+        let dec_hdr = super::decode_bekern_unmerged_lenient(hdr_poly)
+            .expect("decode header polymeter")
+            .0;
+        assert_eq!(dec_hdr.time.map(|t| (t.beats, t.beat_type)), Some((3, 4)));
+        assert_eq!(
+            dec_hdr
+                .measure_attrs
+                .first()
+                .and_then(|a| a.full.as_deref())
+                .and_then(|f| f.time_symbol.as_deref()),
+            None
+        );
+
+        // 4b. Sibling staff declaring explicit `time-3-4` in measure 0 body after `<staff>`
+        //     must not be masked by a hidden 4/4 synthesized from staff 0.
+        let body_poly = "<schema:full> \
+            <part> <staff-def> clef-G-2 key+0 \
+            <part> <staff-def> clef-F-4 key+0 \
+            voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 \
+            <staff> time-3-4 voice-1 half C 3 quarter D 3 bar \
+            voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 \
+            <staff> voice-1 half C 3 quarter D 3 bar";
+        let dec_body = super::decode_bekern_unmerged_lenient(body_poly)
+            .expect("decode body polymeter")
+            .0;
+        assert_eq!(
+            dec_body.measure_attrs.iter().find(|a| a.measure == 1).and_then(|a| a.time),
+            Some(crate::TimeSig {
+                beats: 3,
+                beat_type: 4,
+            })
+        );
+        assert_eq!(
+            dec_body
+                .measure_attrs
+                .iter()
+                .find(|a| a.measure == 1)
+                .and_then(|a| a.full.as_deref())
+                .and_then(|f| f.time_symbol.as_deref()),
+            None
+        );
+
+        // Bonus: `<staff-hidden>` inside opening `<staff-def>` keeps subsequent `time-common`
+        // in the opening header loop and preserves `staff_hidden = true`.
+        let staff_hidden_hdr = "<schema:full> \
+            <part> <staff-def> <staff-hidden> clef-F-4 key+0 time-common \
+            voice-1 bar-rest bar";
+        let dec_sh = super::decode_bekern_unmerged_lenient(staff_hidden_hdr)
+            .expect("decode header staff-hidden")
+            .0;
+        assert_eq!(dec_sh.time.map(|t| (t.beats, t.beat_type)), Some((4, 4)));
+        assert_eq!(
+            dec_sh.measure_attrs[0]
+                .full
+                .as_deref()
+                .and_then(|f| f.time_symbol.as_deref()),
+            Some("common")
+        );
+        assert_eq!(
+            dec_sh.measure_attrs[0]
+                .full
+                .as_deref()
+                .map(|f| f.staff_hidden),
+            Some(true)
         );
     }
 
