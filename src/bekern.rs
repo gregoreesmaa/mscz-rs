@@ -440,6 +440,8 @@ fn is_header_tok(tok: &str) -> bool {
                 | "<part_name>"
                 | "<staff-def>"
                 | "<transpose>"
+                | "key-custom-open"
+                | "<tuning-custom>"
         )
 }
 
@@ -544,6 +546,9 @@ fn count_noteheads_in_slice(toks: &[String]) -> usize {
             i += 1;
             while i < toks.len() {
                 let p = toks[i].as_str();
+                if matches!(p, "<sys>" | "<page>" | "<eos>") {
+                    break;
+                }
                 i += 1;
                 if p == closer {
                     break;
@@ -551,12 +556,20 @@ fn count_noteheads_in_slice(toks: &[String]) -> usize {
             }
             continue;
         }
-        if t == "key-custom-open" {
+        if t == "key-custom-open" || t == "<tuning-custom>" {
+            let closer = if t == "key-custom-open" {
+                "key-custom-close"
+            } else {
+                "</tuning-custom>"
+            };
             i += 1;
             while i < toks.len() {
                 let p = toks[i].as_str();
+                if matches!(p, "<sys>" | "<page>" | "<eos>") {
+                    break;
+                }
                 i += 1;
-                if p == "key-custom-close" {
+                if p == closer {
                     break;
                 }
             }
@@ -753,6 +766,23 @@ fn header_end_of_sys(toks: &[String]) -> usize {
             }
             if toks.get(idx).is_some_and(|s| is_tab_tuning_tok(s.as_str())) {
                 idx += 1;
+            }
+        } else if t == "key-custom-open" || t == "<tuning-custom>" {
+            let closer = if t == "key-custom-open" {
+                "key-custom-close"
+            } else {
+                "</tuning-custom>"
+            };
+            idx += 1;
+            while idx < toks.len() {
+                let p = toks[idx].as_str();
+                if p == "<sys>" || p == "<page>" || p == "<eos>" {
+                    break;
+                }
+                idx += 1;
+                if p == closer {
+                    break;
+                }
             }
         } else if t == "<group-stop>" || is_tab_tuning_tok(t) {
             idx += 1;
@@ -2840,6 +2870,25 @@ fn to_bekern_inner(
     let mut collapsed_mr_tail: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut propagated_mr_bright: std::collections::HashMap<u32, String> =
         std::collections::HashMap::new();
+    let mut propagated_mr_v4_bright: std::collections::HashMap<u32, String> =
+        std::collections::HashMap::new();
+    let mut propagated_mr_volta_stop: std::collections::HashMap<u32, String> =
+        std::collections::HashMap::new();
+    type MrSpanVec = Vec<(String, String, f64)>;
+    let mut mr_head_tempo_spans: std::collections::HashMap<u32, MrSpanVec> =
+        std::collections::HashMap::new();
+    let mut mr_head_other_spans: std::collections::HashMap<u32, MrSpanVec> =
+        std::collections::HashMap::new();
+    let mut mr_head_all_spans: std::collections::HashMap<u32, MrSpanVec> =
+        std::collections::HashMap::new();
+    let mut mr_head_navs: std::collections::HashMap<u32, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut mr_head_v4_navs: std::collections::HashMap<u32, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut mr_head_voltas: std::collections::HashMap<u32, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut mr_head_blefts: std::collections::HashMap<u32, Vec<String>> =
+        std::collections::HashMap::new();
     if full {
         let mut by_meas: std::collections::BTreeMap<u32, Vec<&BekernNote>> =
             std::collections::BTreeMap::new();
@@ -2854,7 +2903,7 @@ fn to_bekern_inner(
                         && !ev.grace
                 })
         };
-        let has_mid_span_attr = |ms: &[&BekernNote]| -> bool {
+        let has_mid_span_attr = |ms: &[&BekernNote], allow_closing: bool| -> bool {
             ms.iter().any(|ev| {
                 ev.clef_change.is_some()
                     || ev.key_change.is_some()
@@ -2867,24 +2916,120 @@ fn to_bekern_inner(
                     || ev.hairpin.is_some()
                     || !ev.extra_hairpins.is_empty()
                     || ev.ottava.is_some()
+                    || ev.slur_start
+                    || ev.slur_stop
+                    || !ev.articulations.is_empty()
+                    || !ev.v2_articulations.is_empty()
                     || ev.full.as_deref().is_some_and(|f| {
-                        !f.navigation.is_empty()
+                        f.pickup
+                            || !f.navigation.is_empty()
                             || !f.text_spans.is_empty()
                             || f.transpose_change.is_some()
                             || f.inst_change.is_some()
                             || f.measure_repeat.is_some()
                             || f.staff_hidden
                             || f.slash_style.is_some()
+                            || f.slash_use_stems
                             || f.multirest.is_some()
                             || f.beat_repeat.is_some()
-                            || f.volta_stop.is_some()
-                            || f.v4_barline_right.is_some()
+                            || (!allow_closing && f.volta_stop.is_some())
+                            || (!allow_closing && f.v4_barline_right.is_some())
                             || f.time_symbol.is_some()
                             || f.time_beats_expr.is_some()
                             || !f.v4_dynamics.is_empty()
                             || !f.v4_directions.is_empty()
+                            || !f.numbered_hairpins.is_empty()
+                            || !f.ottava_15.is_empty()
+                            || !f.pedals.is_empty()
+                            || !f.numbered_slurs.is_empty()
+                            || !f.full_articulations.is_empty()
+                            || !f.v4_articulations.is_empty()
                     })
             })
+        };
+        let has_unemitted_mr_head_attr = |ms: &[&BekernNote]| -> bool {
+            ms.iter().any(|ev| {
+                ev.clef_change.is_some()
+                    || ev.key_change.is_some()
+                    || ev.time_change.is_some()
+                    || ev.dynamic.is_some()
+                    || ev.v2_dynamic.is_some()
+                    || !ev.extra_dynamics.is_empty()
+                    || ev.hairpin.is_some()
+                    || !ev.extra_hairpins.is_empty()
+                    || ev.ottava.is_some()
+                    || ev.slur_start
+                    || ev.slur_stop
+                    || !ev.articulations.is_empty()
+                    || !ev.v2_articulations.is_empty()
+                    || ev.full.as_deref().is_some_and(|f| {
+                        f.pickup
+                            || f.transpose_change.is_some()
+                            || f.inst_change.is_some()
+                            || f.measure_repeat.is_some()
+                            || f.staff_hidden
+                            || f.slash_style.is_some()
+                            || f.slash_use_stems
+                            || f.beat_repeat.is_some()
+                            || f.time_symbol.is_some()
+                            || f.time_beats_expr.is_some()
+                            || !f.v4_dynamics.is_empty()
+                            || !f.numbered_hairpins.is_empty()
+                            || !f.ottava_15.is_empty()
+                            || !f.pedals.is_empty()
+                            || !f.full_articulations.is_empty()
+                            || !f.v4_articulations.is_empty()
+                            || !f.numbered_slurs.is_empty()
+                            || f.v4_directions.iter().any(|d| !is_v4_nav_dir(d))
+                    })
+            })
+        };
+        let has_skipped_unemitted_attr = |tm: u32,
+                                          allow_closing: bool,
+                                          is_head: bool,
+                                          s_br: &std::collections::HashMap<u32, String>,
+                                          s_v4br: &std::collections::HashMap<u32, String>,
+                                          s_vs: &std::collections::HashMap<u32, String>|
+         -> bool {
+            let has_ms = skipped_clef.keys().any(|&(sm, _)| sm == tm)
+                || skipped_key.keys().any(|&(sm, _)| sm == tm)
+                || skipped_time.keys().any(|&(sm, _)| sm == tm)
+                || skipped_time_v4.keys().any(|&(sm, _)| sm == tm)
+                || skipped_dyn.keys().any(|&(sm, _)| sm == tm)
+                || skipped_v4_dyns.keys().any(|&(sm, _)| sm == tm)
+                || skipped_hairpin.keys().any(|&(sm, _)| sm == tm)
+                || skipped_num_hp.keys().any(|&(sm, _)| sm == tm)
+                || skipped_ottava.keys().any(|&(sm, _)| sm == tm)
+                || skipped_ott15.keys().any(|&(sm, _)| sm == tm)
+                || skipped_pedals.keys().any(|&(sm, _)| sm == tm)
+                || skipped_mrep.keys().any(|&(sm, _)| sm == tm)
+                || skipped_staff_hidden.iter().any(|&(sm, _)| sm == tm)
+                || skipped_slash_style.keys().any(|&(sm, _)| sm == tm)
+                || skipped_slash_use_stems.iter().any(|&(sm, _)| sm == tm)
+                || skipped_beat_repeat.keys().any(|&(sm, _)| sm == tm)
+                || skipped_inst_change.iter().any(|&(sm, _)| sm == tm)
+                || skipped_transpose.keys().any(|&(sm, _)| sm == tm)
+                || skipped_v4_dirs.keys().any(|&(sm, _)| sm == tm)
+                || skipped_pickup.contains(&tm);
+            if has_ms {
+                return true;
+            }
+            if !is_head
+                && (skipped_multirest.contains_key(&tm)
+                    || skipped_text_spans.keys().any(|&(sm, _)| sm == tm)
+                    || skipped_nav.contains_key(&tm)
+                    || skipped_v4_nav.contains_key(&tm)
+                    || skipped_volta.contains_key(&tm)
+                    || skipped_bleft.contains_key(&tm))
+            {
+                return true;
+            }
+            if !allow_closing
+                && (s_br.contains_key(&tm) || s_v4br.contains_key(&tm) || s_vs.contains_key(&tm))
+            {
+                return true;
+            }
+            false
         };
         let meas_keys: Vec<u32> = by_meas.keys().copied().collect();
         for m in meas_keys {
@@ -2899,32 +3044,198 @@ fn to_bekern_inner(
             let Some(mr) = mr_opt.filter(|&n| n >= 2) else {
                 continue;
             };
-            if !is_pure_rest_meas(ms) {
+            if !is_pure_rest_meas(ms)
+                || has_unemitted_mr_head_attr(ms)
+                || has_skipped_unemitted_attr(
+                    m,
+                    true,
+                    true,
+                    &skipped_bright,
+                    &skipped_v4_bright,
+                    &skipped_volta_stop,
+                )
+            {
                 continue;
             }
             let all_tail_backed_pure = (1..mr).all(|off| {
                 let tm = m + off;
-                by_meas
+                !has_skipped_unemitted_attr(
+                    tm,
+                    off == mr - 1,
+                    false,
+                    &skipped_bright,
+                    &skipped_v4_bright,
+                    &skipped_volta_stop,
+                ) && by_meas
                     .get(&tm)
-                    .is_some_and(|tms| is_pure_rest_meas(tms) && !has_mid_span_attr(tms))
+                    .is_some_and(|tms| is_pure_rest_meas(tms) && !has_mid_span_attr(tms, off == mr - 1))
             });
-            let none_tail_present = (1..mr).all(|off| !by_meas.contains_key(&(m + off)));
+            let none_tail_present = (1..mr).all(|off| {
+                let tm = m + off;
+                !by_meas.contains_key(&tm)
+                    && !has_skipped_unemitted_attr(
+                        tm,
+                        off == mr - 1,
+                        false,
+                        &skipped_bright,
+                        &skipped_v4_bright,
+                        &skipped_volta_stop,
+                    )
+            });
+            let last_m = m + mr - 1;
             if all_tail_backed_pure {
                 collapsed_mr_head.insert(m);
                 for off in 1..mr {
                     collapsed_mr_tail.insert(m + off);
                 }
-                if let Some(last_ms) = by_meas.get(&(m + mr - 1)) {
+                let last_skip_br = skipped_bright.remove(&last_m);
+                let last_skip_v4br = skipped_v4_bright.remove(&last_m);
+                let last_skip_vs = skipped_volta_stop.remove(&last_m);
+                if let Some(last_ms) = by_meas.get(&last_m) {
                     if let Some(br) = last_ms
                         .iter()
                         .rev()
-                        .find_map(|ev| ev.barline_right.as_ref())
+                        .find_map(|ev| ev.barline_right.clone())
+                        .or(last_skip_br)
                     {
-                        propagated_mr_bright.insert(m, br.clone());
+                        propagated_mr_bright.insert(m, br);
+                    }
+                    if let Some(br4) = last_ms
+                        .iter()
+                        .rev()
+                        .find_map(|ev| ev.full.as_deref().and_then(|f| f.v4_barline_right.clone()))
+                        .or(last_skip_v4br)
+                    {
+                        propagated_mr_v4_bright.insert(m, br4);
+                    }
+                    if let Some(vs) = last_ms
+                        .iter()
+                        .rev()
+                        .find_map(|ev| ev.full.as_deref().and_then(|f| f.volta_stop.clone()))
+                        .or(last_skip_vs)
+                    {
+                        propagated_mr_volta_stop.insert(m, vs);
                     }
                 }
             } else if none_tail_present {
                 collapsed_mr_head.insert(m);
+                if let Some(br) = skipped_bright.remove(&last_m) {
+                    propagated_mr_bright.insert(m, br);
+                }
+                if let Some(br4) = skipped_v4_bright.remove(&last_m) {
+                    propagated_mr_v4_bright.insert(m, br4);
+                }
+                if let Some(vs) = skipped_volta_stop.remove(&last_m) {
+                    propagated_mr_volta_stop.insert(m, vs);
+                }
+            }
+        }
+        for &m in &collapsed_mr_head {
+            let mut t_spans: MrSpanVec = Vec::new();
+            let mut o_spans: MrSpanVec = Vec::new();
+            let mut a_spans: MrSpanVec = Vec::new();
+            let mut navs: Vec<String> = Vec::new();
+            let mut v4_navs: Vec<String> = Vec::new();
+            let mut voltas: Vec<String> = Vec::new();
+            let mut blefts: Vec<String> = Vec::new();
+            let mut skipped_staves: Vec<u32> = skipped_text_spans
+                .keys()
+                .filter(|&&(sm, _)| sm == m)
+                .map(|&(_, ss)| ss)
+                .collect();
+            skipped_staves.sort_unstable();
+            for ss in skipped_staves {
+                if let Some(sts) = skipped_text_spans.remove(&(m, ss)) {
+                    for item in sts {
+                        if v5 {
+                            if item.0 == "<tempo>" {
+                                t_spans.push(item);
+                            } else {
+                                o_spans.push(item);
+                            }
+                        } else {
+                            a_spans.push(item);
+                        }
+                    }
+                }
+            }
+            if let Some(s_nav) = skipped_nav.remove(&m) {
+                navs.extend(s_nav);
+            }
+            if let Some(s_v4nav) = skipped_v4_nav.remove(&m) {
+                v4_navs.extend(s_v4nav);
+            }
+            if let Some(s_volta) = skipped_volta.remove(&m) {
+                voltas.push(s_volta);
+            }
+            if let Some(s_bleft) = skipped_bleft.remove(&m) {
+                blefts.push(s_bleft);
+            }
+            if let Some(ms) = by_meas.get(&m) {
+                for ev in ms {
+                    if let Some(b) = &ev.barline_left {
+                        if !blefts.contains(b) {
+                            blefts.push(b.clone());
+                        }
+                    }
+                    if let Some(v) = &ev.volta {
+                        if !voltas.contains(v) {
+                            voltas.push(v.clone());
+                        }
+                    }
+                    if let Some(ef) = ev.full.as_deref() {
+                        for nav in &ef.navigation {
+                            navs.push(nav.clone());
+                        }
+                        for d in &ef.v4_directions {
+                            if is_v4_nav_dir(d) {
+                                v4_navs.push(d.clone());
+                            }
+                        }
+                        for (si, (tag, text)) in ef.text_spans.iter().enumerate() {
+                            let off = if tag == "<harm>" {
+                                ef.harm_offsets
+                                    .iter()
+                                    .find(|&&(i, _)| i == si)
+                                    .map(|&(_, d)| d)
+                                    .unwrap_or(0.0)
+                            } else {
+                                0.0
+                            };
+                            let entry = (tag.clone(), text.clone(), off);
+                            if v5 {
+                                if tag == "<tempo>" {
+                                    t_spans.push(entry);
+                                } else {
+                                    o_spans.push(entry);
+                                }
+                            } else {
+                                a_spans.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+            if !t_spans.is_empty() {
+                mr_head_tempo_spans.insert(m, t_spans);
+            }
+            if !o_spans.is_empty() {
+                mr_head_other_spans.insert(m, o_spans);
+            }
+            if !a_spans.is_empty() {
+                mr_head_all_spans.insert(m, a_spans);
+            }
+            if !navs.is_empty() {
+                mr_head_navs.insert(m, navs);
+            }
+            if !v4_navs.is_empty() {
+                mr_head_v4_navs.insert(m, v4_navs);
+            }
+            if !voltas.is_empty() {
+                mr_head_voltas.insert(m, voltas);
+            }
+            if !blefts.is_empty() {
+                mr_head_blefts.insert(m, blefts);
             }
         }
     }
@@ -3033,26 +3344,53 @@ fn to_bekern_inner(
         if let Some(vs) = e.full.as_deref().and_then(|f| f.volta_stop.as_ref()) {
             pending_volta_stop = Some(vs.clone());
         }
-        if let Some(b) = propagated_mr_bright.remove(&e.measure) {
-            pending_right = Some(b);
+        if let Some(b) = propagated_mr_bright.get(&e.measure) {
+            pending_right = Some(b.clone());
+            if !propagated_mr_v4_bright.contains_key(&e.measure) {
+                pending_right_v4 = None;
+            }
+        }
+        if let Some(b4) = propagated_mr_v4_bright.get(&e.measure) {
+            pending_right_v4 = Some(b4.clone());
+        }
+        if let Some(vs) = propagated_mr_volta_stop.get(&e.measure) {
+            pending_volta_stop = Some(vs.clone());
         }
         if collapsed_mr_head.contains(&e.measure) {
             if !emitted_mr_head.insert(e.measure) {
                 continue;
             }
-            if let Some(b) = skipped_bleft.remove(&e.measure) {
-                out.push(b);
-            }
-            if let Some(b) = &e.barline_left {
-                out.push(b.clone());
+            if let Some(blefts) = mr_head_blefts.remove(&e.measure) {
+                for b in blefts {
+                    out.push(b);
+                }
             }
             if v2 {
-                if let Some(v) = skipped_volta.remove(&e.measure) {
-                    emit_volta_tokens(&mut out, &v, v4);
+                if let Some(voltas) = mr_head_voltas.remove(&e.measure) {
+                    for v in voltas {
+                        emit_volta_tokens(&mut out, &v, v4);
+                    }
                 }
-                if let Some(v) = &e.volta {
-                    emit_volta_tokens(&mut out, v, v4);
-                }
+            }
+            let mr_tempo_spans = if v5 {
+                mr_head_tempo_spans.remove(&e.measure).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mr_other_spans = if v5 {
+                mr_head_other_spans.remove(&e.measure).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if v5 && !mr_tempo_spans.is_empty() {
+                emit_full_text_spans(
+                    &mut out,
+                    &mut sys_text_spans,
+                    sys_note_idx,
+                    &mr_tempo_spans,
+                    v4,
+                    v5,
+                );
             }
             if let Some(mr) = skipped_multirest
                 .remove(&e.measure)
@@ -3061,125 +3399,57 @@ fn to_bekern_inner(
                 out.push("<multirest>".to_string());
                 out.push(format!("multirest-{mr}"));
             }
+            let agg_navs = mr_head_navs.remove(&e.measure).unwrap_or_default();
+            let agg_v4_navs = mr_head_v4_navs.remove(&e.measure).unwrap_or_default();
             if v4 {
-                let has_dc_compound = skipped_v4_nav.get(&e.measure).is_some_and(|v| {
-                    v.iter()
-                        .any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda")
-                }) || e.full.as_deref().is_some_and(|ef| {
-                    ef.v4_directions
-                        .iter()
-                        .any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda")
+                let has_dc_compound = agg_v4_navs
+                    .iter()
+                    .any(|d| d == "nav-dc-al-fine" || d == "nav-dc-al-coda");
+                let has_ds_compound = agg_v4_navs.iter().any(|d| {
+                    matches!(
+                        d.as_str(),
+                        "nav-ds-al-fine"
+                            | "nav-ds-al-coda"
+                            | "nav-dss-al-fine"
+                            | "nav-dss-al-coda"
+                            | "nav-ds-al-double-coda"
+                    )
                 });
-                let has_ds_compound = skipped_v4_nav.get(&e.measure).is_some_and(|v| {
-                    v.iter().any(|d| {
-                        matches!(
-                            d.as_str(),
-                            "nav-ds-al-fine"
-                                | "nav-ds-al-coda"
-                                | "nav-dss-al-fine"
-                                | "nav-dss-al-coda"
-                                | "nav-ds-al-double-coda"
-                        )
-                    })
-                }) || e.full.as_deref().is_some_and(|ef| {
-                    ef.v4_directions.iter().any(|d| {
-                        matches!(
-                            d.as_str(),
-                            "nav-ds-al-fine"
-                                | "nav-ds-al-coda"
-                                | "nav-dss-al-fine"
-                                | "nav-dss-al-coda"
-                                | "nav-ds-al-double-coda"
-                        )
-                    })
+                let has_fine_compound = agg_v4_navs.iter().any(|d| {
+                    matches!(
+                        d.as_str(),
+                        "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
+                    )
                 });
-                let has_fine_compound = skipped_v4_nav.get(&e.measure).is_some_and(|v| {
-                    v.iter().any(|d| {
-                        matches!(
-                            d.as_str(),
-                            "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
-                        )
-                    })
-                }) || e.full.as_deref().is_some_and(|ef| {
-                    ef.v4_directions.iter().any(|d| {
-                        matches!(
-                            d.as_str(),
-                            "nav-dc-al-fine" | "nav-ds-al-fine" | "nav-dss-al-fine"
-                        )
-                    })
-                });
-                let has_double_segno = skipped_v4_nav
-                    .get(&e.measure)
-                    .is_some_and(|v| v.iter().any(|d| d == "segno-double"))
-                    || e.full
-                        .as_deref()
-                        .is_some_and(|ef| ef.v4_directions.iter().any(|d| d == "segno-double"));
-                let has_double_coda = skipped_v4_nav
-                    .get(&e.measure)
-                    .is_some_and(|v| v.iter().any(|d| d == "coda-double"))
-                    || e.full
-                        .as_deref()
-                        .is_some_and(|ef| ef.v4_directions.iter().any(|d| d == "coda-double"));
-                if let Some(navs) = skipped_nav.remove(&e.measure) {
-                    for nav in navs {
-                        if (has_dc_compound && nav == "D.C.")
-                            || (has_ds_compound && nav == "D.S.")
-                            || (has_fine_compound && nav == "Fine")
-                            || (has_double_segno && nav == "Segno")
-                            || (has_double_coda && nav == "Coda")
-                        {
-                            continue;
-                        }
-                        out.push(nav);
+                let has_double_segno = agg_v4_navs.iter().any(|d| d == "segno-double");
+                let has_double_coda = agg_v4_navs.iter().any(|d| d == "coda-double");
+                for nav in agg_navs {
+                    if (has_dc_compound && nav == "D.C.")
+                        || (has_ds_compound && nav == "D.S.")
+                        || (has_fine_compound && nav == "Fine")
+                        || (has_double_segno && nav == "Segno")
+                        || (has_double_coda && nav == "Coda")
+                    {
+                        continue;
                     }
+                    out.push(nav);
                 }
-                if let Some(v4navs) = skipped_v4_nav.remove(&e.measure) {
-                    out.extend(v4navs);
-                }
-                if let Some(ef) = e.full.as_deref() {
-                    for nav in &ef.navigation {
-                        if (has_dc_compound && nav == "D.C.")
-                            || (has_ds_compound && nav == "D.S.")
-                            || (has_fine_compound && nav == "Fine")
-                            || (has_double_segno && nav == "Segno")
-                            || (has_double_coda && nav == "Coda")
-                        {
-                            continue;
-                        }
-                        out.push(nav.clone());
-                    }
-                    for d in &ef.v4_directions {
-                        if is_v4_nav_dir(d) {
-                            out.push(d.clone());
-                        }
-                    }
-                }
+                out.extend(agg_v4_navs);
             } else {
-                skipped_v4_nav.remove(&e.measure);
-                if let Some(navs) = skipped_nav.remove(&e.measure) {
-                    out.extend(navs);
-                }
-                if let Some(ef) = e.full.as_deref() {
-                    for nav in &ef.navigation {
-                        out.push(nav.clone());
-                    }
-                }
+                out.extend(agg_navs);
             }
-            if let Some(ef) = e.full.as_deref() {
-                let mut collected: Vec<(String, String, f64)> =
-                    Vec::with_capacity(ef.text_spans.len());
-                for (si, (tag, text)) in ef.text_spans.iter().enumerate() {
-                    let off = if tag == "<harm>" {
-                        ef.harm_offsets
-                            .iter()
-                            .find(|&&(i, _)| i == si)
-                            .map(|&(_, d)| d)
-                            .unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                    collected.push((tag.clone(), text.clone(), off));
+            if v5 {
+                if !mr_other_spans.is_empty() {
+                    emit_full_text_spans(
+                        &mut out,
+                        &mut sys_text_spans,
+                        sys_note_idx,
+                        &mr_other_spans,
+                        v4,
+                        v5,
+                    );
                 }
+            } else if let Some(collected) = mr_head_all_spans.remove(&e.measure) {
                 emit_full_text_spans(
                     &mut out,
                     &mut sys_text_spans,
@@ -7420,5 +7690,703 @@ mod tests {
             1,
             "Page 4 must have only Trumpet's <transpose>, never stale slot-8 transpose on Flute: {p4_out}"
         );
+    }
+
+    #[test]
+    fn v5_collapsed_multirest_emits_tempo_before_multirest_and_preserves_legacy_order() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <measure-style><multiple-rest>4</multiple-rest></measure-style>
+      </attributes>
+      <direction placement="above">
+        <direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>90</per-minute></metronome></direction-type>
+      </direction>
+      <direction placement="below">
+        <direction-type><words>tacet</words></direction-type>
+      </direction>
+      <note><rest measure="yes"/><duration>16</duration><voice>1</voice></note>
+    </measure>
+    <measure number="2"><note><rest measure="yes"/><duration>16</duration><voice>1</voice></note></measure>
+    <measure number="3"><note><rest measure="yes"/><duration>16</duration><voice>1</voice></note></measure>
+    <measure number="4"><note><rest measure="yes"/><duration>16</duration><voice>1</voice></note></measure>
+    <measure number="5">
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let headers = super::super::musicxml_import::staff_headers(xml).unwrap();
+        let events = super::super::musicxml_import::bekern_events(xml).unwrap();
+        let (toks_v5, _) = super::to_bekern_v5(&events, &headers).expect("to_bekern_v5");
+        let s_v5 = toks_v5.join(" ");
+        let tempo_open_idx = toks_v5
+            .iter()
+            .position(|t| t == "<tempo-open>")
+            .expect("missing <tempo-open> in v5");
+        let tempo_close_idx = toks_v5
+            .iter()
+            .position(|t| t == "<tempo-close>")
+            .expect("missing <tempo-close> in v5");
+        let mr_idx = toks_v5
+            .iter()
+            .position(|t| t == "<multirest>")
+            .expect("missing <multirest> in v5");
+        assert!(
+            tempo_open_idx < tempo_close_idx && tempo_close_idx + 1 == mr_idx,
+            "expected <tempo-open>...<tempo-close> immediately before <multirest>, got: {s_v5}"
+        );
+        assert!(
+            s_v5.contains("<tempo-open> tempo-unit-quarter bpm-9 bpm-0 <tempo-close> <multirest> multirest-4 bar"),
+            "unexpected v5 multirest+tempo order: {s_v5}"
+        );
+        assert!(
+            s_v5.contains("<dir> @0 tacet </text_span>"),
+            "non-tempo span must keep same sys_note_idx: {s_v5}"
+        );
+
+        let (toks_v4, _) = super::to_bekern_v4(&events, &headers).expect("to_bekern_v4");
+        let s_v4 = toks_v4.join(" ");
+        assert!(
+            s_v4.contains("<multirest> multirest-4 bar"),
+            "legacy v4 order must stay unchanged: {s_v4}"
+        );
+        assert!(!s_v4.contains("<tempo-open>"));
+        assert!(s_v4.contains("<tempo> @0"));
+    }
+
+    #[test]
+    fn v5_collapsed_multirest_aggregates_tempo_and_spans_from_later_staves() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>P1</part-name></score-part>
+    <score-part id="P2"><part-name>P2</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <measure-style><multiple-rest>4</multiple-rest></measure-style>
+      </attributes>
+      <note><rest measure="yes"/><duration>16</duration><voice>1</voice></note>
+    </measure>
+    <measure number="2"><note><rest measure="yes"/><duration>16</duration><voice>1</voice></note></measure>
+    <measure number="3"><note><rest measure="yes"/><duration>16</duration><voice>1</voice></note></measure>
+    <measure number="4"><note><rest measure="yes"/><duration>16</duration><voice>1</voice></note></measure>
+    <measure number="5">
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <direction placement="above">
+        <direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>120</per-minute></metronome></direction-type>
+      </direction>
+      <direction placement="below">
+        <direction-type><words>col legno</words></direction-type>
+      </direction>
+      <note><rest measure="yes"/><duration>16</duration><voice>1</voice></note>
+    </measure>
+    <measure number="2"><note><rest measure="yes"/><duration>16</duration><voice>1</voice></note></measure>
+    <measure number="3"><note><rest measure="yes"/><duration>16</duration><voice>1</voice></note></measure>
+    <measure number="4"><note><rest measure="yes"/><duration>16</duration><voice>1</voice></note></measure>
+    <measure number="5">
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let headers = super::super::musicxml_import::staff_headers(xml).unwrap();
+        let events = super::super::musicxml_import::bekern_events(xml).unwrap();
+        let (toks_v5, _) = super::to_bekern_v5(&events, &headers).expect("to_bekern_v5");
+        let s_v5 = toks_v5.join(" ");
+        assert!(
+            s_v5.contains("<tempo-open> tempo-unit-quarter bpm-1 bpm-2 bpm-0 <tempo-close> <multirest> multirest-4 bar"),
+            "expected staff-2 <tempo> emitted before <multirest>, got: {s_v5}"
+        );
+        assert!(
+            s_v5.contains("<dir> @0 col legno </text_span>"),
+            "expected staff-2 non-tempo span preserved on multirest bar, got: {s_v5}"
+        );
+    }
+
+    #[test]
+    fn collapsed_mr_head_guards_attrs_and_propagates_tail_endings() {
+        use super::super::musicxml_import::FullBekernNoteExt;
+
+        let make_rest = |m: u32, staff: u32| -> BekernNote {
+            let mut n = note(m, 0.0, 'C', 4, 0, 4.0, 1, staff);
+            n.pitch = None;
+            n.measure_rest = true;
+            n
+        };
+        let headers = vec![
+            StaffHeader {
+                staff: 1,
+                clef_sign: 'G',
+                clef_line: 2,
+                clef_octave_change: None,
+                key_fifths: 0,
+                beats: 4,
+                beat_type: 4,
+                full: None,
+            },
+            StaffHeader {
+                staff: 2,
+                clef_sign: 'F',
+                clef_line: 4,
+                clef_octave_change: None,
+                key_fifths: 0,
+                beats: 4,
+                beat_type: 4,
+                full: None,
+            },
+        ];
+
+        // 1. Head measure with unemitted attribute (dynamic / clef_change) must NOT collapse tail bars.
+        let mut h0 = make_rest(1, 1);
+        h0.dynamic = Some("dyn-p".to_string());
+        h0.full = Some(Box::new(FullBekernNoteExt {
+            multirest: Some(2),
+            ..Default::default()
+        }));
+        let t0 = make_rest(2, 1);
+        let (toks_attr, _) = super::to_bekern_v4(&[h0.clone(), t0.clone()], &headers[..1]).unwrap();
+        let s_attr = toks_attr.join(" ");
+        assert!(
+            s_attr.contains("dyn-p") && s_attr.matches("bar-rest").count() == 2,
+            "head with dynamic must preserve dynamic and not collapse tail, got: {s_attr}"
+        );
+        h0.dynamic = None;
+        h0.clef_change = Some(('F', 4, None));
+        let (toks_clef, _) = super::to_bekern_v4(&[h0, t0], &headers[..1]).unwrap();
+        let s_clef = toks_clef.join(" ");
+        assert!(
+            s_clef.contains("clef-F-4") && s_clef.matches("bar-rest").count() == 2,
+            "head with clef_change must preserve clef_change and not collapse tail, got: {s_clef}"
+        );
+
+        // 2. Tail v4_barline_right and volta_stop propagate to the collapsed multirest close.
+        let mut head_v4 = make_rest(1, 1);
+        head_v4.volta = Some("1".to_string());
+        head_v4.full = Some(Box::new(FullBekernNoteExt {
+            multirest: Some(2),
+            ..Default::default()
+        }));
+        let mut tail_v4 = make_rest(2, 1);
+        tail_v4.full = Some(Box::new(FullBekernNoteExt {
+            v4_barline_right: Some("bar-double".to_string()),
+            volta_stop: Some("1-stop".to_string()),
+            ..Default::default()
+        }));
+        let (toks_v4, _) = super::to_bekern_v4(&[head_v4, tail_v4], &headers[..1]).unwrap();
+        let s_v4 = toks_v4.join(" ");
+        assert!(
+            s_v4.contains("<multirest> multirest-2 volta-1-stop bar-double"),
+            "expected v4_barline_right and volta_stop propagated from tail, got: {s_v4}"
+        );
+
+        // 3. Tail barline_right takes precedence over head measure event 1+ barline_right.
+        let mut head_s0 = make_rest(1, 1);
+        head_s0.full = Some(Box::new(FullBekernNoteExt {
+            multirest: Some(2),
+            ..Default::default()
+        }));
+        let mut head_s1 = make_rest(1, 2);
+        head_s1.barline_right = Some("bar".to_string());
+        let mut tail_s0 = make_rest(2, 1);
+        tail_s0.barline_right = Some("bar-repeat-right".to_string());
+        let tail_s1 = make_rest(2, 2);
+        let (toks_prec, _) =
+            super::to_bekern_v4(&[head_s0, head_s1, tail_s0, tail_s1], &headers).unwrap();
+        let s_prec = toks_prec.join(" ");
+        assert!(
+            s_prec.contains("<multirest> multirest-2 bar-repeat-right"),
+            "expected tail barline_right precedence over head event 1, got: {s_prec}"
+        );
+
+        // 4. Head rest with fermata, articulation, or slur_start/slur_stop must NOT collapse.
+        let mut h_ferm = make_rest(1, 1);
+        h_ferm.articulations.push("fermata".to_string());
+        h_ferm.full = Some(Box::new(FullBekernNoteExt {
+            multirest: Some(2),
+            ..Default::default()
+        }));
+        let t_plain = make_rest(2, 1);
+        let (toks_ferm, _) = super::to_bekern_v4(&[h_ferm, t_plain.clone()], &headers[..1]).unwrap();
+        assert_eq!(
+            toks_ferm.iter().filter(|t| t.as_str() == "bar-rest").count(),
+            2,
+            "head rest with fermata must not collapse: {}",
+            toks_ferm.join(" ")
+        );
+        let mut h_slur = make_rest(1, 1);
+        h_slur.slur_start = true;
+        h_slur.full = Some(Box::new(FullBekernNoteExt {
+            multirest: Some(2),
+            ..Default::default()
+        }));
+        let (toks_slur, _) = super::to_bekern_v4(&[h_slur, t_plain], &headers[..1]).unwrap();
+        assert_eq!(
+            toks_slur.iter().filter(|t| t.as_str() == "bar-rest").count(),
+            2,
+            "head rest with slur_start must not collapse: {}",
+            toks_slur.join(" ")
+        );
+
+        // 5. Tail measure with skipped_text_spans / skipped_nav / skipped_volta / skipped_bleft
+        //    (e.g. attached to a grace rest skipped into skipped_* maps) must NOT collapse.
+        let h_ok = {
+            let mut n = make_rest(1, 1);
+            n.full = Some(Box::new(FullBekernNoteExt {
+                multirest: Some(2),
+                ..Default::default()
+            }));
+            n
+        };
+        let t_ok = make_rest(2, 1);
+        let mut t_skip_span = make_rest(2, 1);
+        t_skip_span.grace = true;
+        t_skip_span.full = Some(Box::new(FullBekernNoteExt {
+            text_spans: vec![("<dir>".to_string(), "pizz.".to_string())],
+            ..Default::default()
+        }));
+        let (toks_sp, _) =
+            super::to_bekern_v4(&[h_ok.clone(), t_ok.clone(), t_skip_span], &headers[..1]).unwrap();
+        assert_eq!(
+            toks_sp.iter().filter(|t| t.as_str() == "bar-rest").count(),
+            2,
+            "tail with skipped text span must not collapse: {}",
+            toks_sp.join(" ")
+        );
+        let mut t_skip_volta = make_rest(2, 1);
+        t_skip_volta.grace = true;
+        t_skip_volta.volta = Some("1".to_string());
+        let (toks_vo, _) =
+            super::to_bekern_v4(&[h_ok.clone(), t_ok.clone(), t_skip_volta], &headers[..1]).unwrap();
+        assert_eq!(
+            toks_vo.iter().filter(|t| t.as_str() == "bar-rest").count(),
+            2,
+            "tail with skipped volta must not collapse: {}",
+            toks_vo.join(" ")
+        );
+        let mut t_skip_bleft = make_rest(2, 1);
+        t_skip_bleft.grace = true;
+        t_skip_bleft.barline_left = Some("bar-repeat-left".to_string());
+        let (toks_bl, _) =
+            super::to_bekern_v4(&[h_ok, t_ok, t_skip_bleft], &headers[..1]).unwrap();
+        assert_eq!(
+            toks_bl.iter().filter(|t| t.as_str() == "bar-rest").count(),
+            2,
+            "tail with skipped barline_left must not collapse: {}",
+            toks_bl.join(" ")
+        );
+    }
+
+    #[test]
+    fn header_and_notehead_count_handle_key_custom_and_tuning_custom() {
+        let toks: Vec<String> = [
+            "<schema:full>",
+            "key-custom-open",
+            "quarter",
+            "C",
+            "4",
+            "key-custom-close",
+            "<tuning-custom>",
+            "half",
+            "E",
+            "2",
+            "</tuning-custom>",
+            "clef-G-2",
+            "time-4-4",
+            "quarter",
+            "G",
+            "4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(super::is_header_tok("key-custom-open"));
+        assert!(super::is_header_tok("<tuning-custom>"));
+        assert_eq!(super::header_end_of_sys(&toks), 13);
+        assert_eq!(super::count_noteheads_in_slice(&toks), 1);
+    }
+
+    #[test]
+    fn r5_count_noteheads_stops_at_sys_page_eos_inside_unclosed_spans() {
+        for opener in [
+            "<fret-grid>",
+            "<tempo-eq>",
+            "<harm-open>",
+            "<tempo-open>",
+            "key-custom-open",
+            "<tuning-custom>",
+        ] {
+            for boundary in ["<sys>", "<page>", "<eos>"] {
+                let toks: Vec<String> = [opener, "quarter", "C", "4", boundary, "quarter", "D", "4"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                assert_eq!(
+                    super::count_noteheads_in_slice(&toks),
+                    1,
+                    "opener={opener} boundary={boundary}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r5_multirest_checks_all_skipped_unemitted_attrs_on_head_and_tail() {
+        use super::super::musicxml_import::FullBekernNoteExt;
+
+        let headers = vec![StaffHeader {
+            staff: 1,
+            clef_sign: 'G',
+            clef_line: 2,
+            clef_octave_change: None,
+            key_fifths: 0,
+            beats: 4,
+            beat_type: 4,
+            full: None,
+        }];
+        let make_rest = |m: u32, mr: u32| -> BekernNote {
+            let mut n = note(m, 0.0, 'C', 4, 0, 4.0, 1, 1);
+            n.pitch = None;
+            n.measure_rest = true;
+            if mr > 0 {
+                n.full = Some(Box::new(FullBekernNoteExt {
+                    multirest: Some(mr),
+                    ..Default::default()
+                }));
+            }
+            n
+        };
+        let make_skipped = |m: u32| -> BekernNote {
+            let mut n = note(m, 0.0, 'C', 4, 0, 0.0, 1, 1);
+            n.pitch = None;
+            n.grace = true;
+            n
+        };
+        let h_ok = make_rest(1, 3);
+        let t1_ok = make_rest(2, 0);
+        let t2_ok = make_rest(3, 0);
+
+        // Head with skipped dynamic must NOT collapse.
+        let mut h_skip_dyn = make_skipped(1);
+        h_skip_dyn.dynamic = Some("p".to_string());
+        let (toks_hd, _) = super::to_bekern_v4(
+            &[h_skip_dyn, h_ok.clone(), t1_ok.clone(), t2_ok.clone()],
+            &headers,
+        )
+        .unwrap();
+        assert_eq!(
+            toks_hd.iter().filter(|t| t.as_str() == "bar-rest").count(),
+            3,
+            "head with skipped dyn must not collapse: {}",
+            toks_hd.join(" ")
+        );
+
+        // Mid-tail (off=1 < mr-1=2) with skipped bright must NOT collapse.
+        let mut t1_skip_br = make_skipped(2);
+        t1_skip_br.barline_right = Some("bar-double".to_string());
+        let (toks_tb, _) = super::to_bekern_v4(
+            &[h_ok.clone(), t1_ok.clone(), t1_skip_br, t2_ok.clone()],
+            &headers,
+        )
+        .unwrap();
+        assert_eq!(
+            toks_tb.iter().filter(|t| t.as_str() == "bar-rest").count(),
+            3,
+            "mid-tail with skipped barline_right must not collapse: {}",
+            toks_tb.join(" ")
+        );
+
+        // Tail with skipped numbered hairpin must NOT collapse.
+        let mut t1_skip_nhp = make_skipped(2);
+        t1_skip_nhp.full = Some(Box::new(FullBekernNoteExt {
+            numbered_hairpins: vec!["hairpin-1-cresc".to_string()],
+            ..Default::default()
+        }));
+        let (toks_tn, _) = super::to_bekern_v4(
+            &[h_ok.clone(), t1_ok.clone(), t1_skip_nhp, t2_ok.clone()],
+            &headers,
+        )
+        .unwrap();
+        assert_eq!(
+            toks_tn.iter().filter(|t| t.as_str() == "bar-rest").count(),
+            3,
+            "tail with skipped numbered hairpin must not collapse: {}",
+            toks_tn.join(" ")
+        );
+
+        // Final tail (off=2 == mr-1=2) with skipped barline_right DOES collapse and propagates bar-double.
+        let mut t2_skip_br = make_skipped(3);
+        t2_skip_br.barline_right = Some("bar-double".to_string());
+        let (toks_ok, _) =
+            super::to_bekern_v4(&[h_ok, t1_ok, t2_ok, t2_skip_br], &headers).unwrap();
+        assert!(
+            toks_ok.iter().any(|t| t.as_str() == "<multirest>")
+                && !toks_ok.iter().any(|t| t.as_str() == "bar-rest")
+                && toks_ok.iter().any(|t| t.as_str() == "bar-double"),
+            "final tail with skipped barline_right should collapse and propagate: {}",
+            toks_ok.join(" ")
+        );
+    }
+
+    #[test]
+    fn r6_multirest_blocks_collapse_for_mirrored_head_and_tail_attrs() {
+        use super::super::musicxml_import::FullBekernNoteExt;
+
+        let headers = vec![StaffHeader {
+            staff: 1,
+            clef_sign: 'G',
+            clef_line: 2,
+            clef_octave_change: None,
+            key_fifths: 0,
+            beats: 4,
+            beat_type: 4,
+            full: None,
+        }];
+        let mk_rest = |m: u32, mr: Option<u32>, full: Option<FullBekernNoteExt>| BekernNote {
+            measure: m,
+            onset: 0.0,
+            pitch: None,
+            dur_beats: 4.0,
+            voice: 1,
+            staff: 1,
+            tie_start: false,
+            tie_stop: false,
+            grace: false,
+            grace_seq: 0,
+            slur_start: false,
+            slur_stop: false,
+            articulations: Vec::new(),
+            v2_articulations: Vec::new(),
+            cue: false,
+            xstaff: None,
+            tuplet_ratio: None,
+            tuplet_start: None,
+            tuplet_stop: None,
+            measure_rest: true,
+            clef_change: None,
+            key_change: None,
+            time_change: None,
+            dynamic: None,
+            v2_dynamic: None,
+            extra_dynamics: Vec::new(),
+            hairpin: None,
+            extra_hairpins: Vec::new(),
+            ottava: None,
+            barline_left: None,
+            barline_right: None,
+            volta: None,
+            full: full.map(Box::new).or_else(|| {
+                mr.map(|n| {
+                    Box::new(FullBekernNoteExt {
+                        multirest: Some(n),
+                        ..Default::default()
+                    })
+                })
+            }),
+        };
+
+        let head_cases: Vec<(&str, FullBekernNoteExt)> = vec![
+            (
+                "pickup",
+                FullBekernNoteExt {
+                    multirest: Some(2),
+                    pickup: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "slash_use_stems",
+                FullBekernNoteExt {
+                    multirest: Some(2),
+                    slash_use_stems: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "numbered_hairpins",
+                FullBekernNoteExt {
+                    multirest: Some(2),
+                    numbered_hairpins: vec!["hairpin-1-cresc".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "ottava_15",
+                FullBekernNoteExt {
+                    multirest: Some(2),
+                    ottava_15: vec!["ottava-15ma".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "pedals",
+                FullBekernNoteExt {
+                    multirest: Some(2),
+                    pedals: vec!["pedal-start".to_string()],
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (name, ext) in head_cases {
+            let (toks, _) =
+                super::to_bekern_v4(&[mk_rest(1, None, Some(ext)), mk_rest(2, None, None)], &headers)
+                    .unwrap();
+            assert_eq!(
+                toks.iter().filter(|t| t.as_str() == "bar-rest").count(),
+                2,
+                "head attr {name} must block multirest collapse: {}",
+                toks.join(" ")
+            );
+        }
+
+        let tail_cases: Vec<(&str, BekernNote)> = vec![
+            (
+                "pickup",
+                mk_rest(
+                    2,
+                    None,
+                    Some(FullBekernNoteExt {
+                        pickup: true,
+                        ..Default::default()
+                    }),
+                ),
+            ),
+            (
+                "slash_use_stems",
+                mk_rest(
+                    2,
+                    None,
+                    Some(FullBekernNoteExt {
+                        slash_use_stems: true,
+                        ..Default::default()
+                    }),
+                ),
+            ),
+            (
+                "numbered_hairpins",
+                mk_rest(
+                    2,
+                    None,
+                    Some(FullBekernNoteExt {
+                        numbered_hairpins: vec!["hairpin-1-cresc".to_string()],
+                        ..Default::default()
+                    }),
+                ),
+            ),
+            (
+                "ottava_15",
+                mk_rest(
+                    2,
+                    None,
+                    Some(FullBekernNoteExt {
+                        ottava_15: vec!["ottava-15ma".to_string()],
+                        ..Default::default()
+                    }),
+                ),
+            ),
+            (
+                "pedals",
+                mk_rest(
+                    2,
+                    None,
+                    Some(FullBekernNoteExt {
+                        pedals: vec!["pedal-start".to_string()],
+                        ..Default::default()
+                    }),
+                ),
+            ),
+            (
+                "slur_start",
+                BekernNote {
+                    slur_start: true,
+                    ..mk_rest(2, None, None)
+                },
+            ),
+            (
+                "slur_stop",
+                BekernNote {
+                    slur_stop: true,
+                    ..mk_rest(2, None, None)
+                },
+            ),
+            (
+                "numbered_slurs",
+                mk_rest(
+                    2,
+                    None,
+                    Some(FullBekernNoteExt {
+                        numbered_slurs: vec!["slur-1-open".to_string()],
+                        ..Default::default()
+                    }),
+                ),
+            ),
+            (
+                "articulations",
+                BekernNote {
+                    articulations: vec!["fermata".to_string()],
+                    ..mk_rest(2, None, None)
+                },
+            ),
+            (
+                "v2_articulations",
+                BekernNote {
+                    v2_articulations: vec!["art-trill".to_string()],
+                    ..mk_rest(2, None, None)
+                },
+            ),
+            (
+                "full_articulations",
+                mk_rest(
+                    2,
+                    None,
+                    Some(FullBekernNoteExt {
+                        full_articulations: vec!["art-tenuto".to_string()],
+                        ..Default::default()
+                    }),
+                ),
+            ),
+            (
+                "v4_articulations",
+                mk_rest(
+                    2,
+                    None,
+                    Some(FullBekernNoteExt {
+                        v4_articulations: vec!["fermata-square".to_string()],
+                        ..Default::default()
+                    }),
+                ),
+            ),
+        ];
+        for (name, tail) in tail_cases {
+            let (toks, _) =
+                super::to_bekern_v4(&[mk_rest(1, Some(2), None), tail], &headers).unwrap();
+            assert_eq!(
+                toks.iter().filter(|t| t.as_str() == "bar-rest").count(),
+                2,
+                "tail attr {name} must block multirest collapse: {}",
+                toks.join(" ")
+            );
+        }
     }
 }

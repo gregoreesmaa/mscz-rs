@@ -7914,6 +7914,9 @@ impl BekernFsa {
                 return Ok(());
             }
             if (f & TF_REST) != 0 {
+                if self.state.ms.bar_is_full(&self.opts) {
+                    return Err("rest blocked in full bar".to_string());
+                }
                 self.state.ms.sys_has_event = true;
                 self.state.ms.reset_event_guards();
                 self.state.ms.drain_tuplets();
@@ -10143,6 +10146,50 @@ mod tests {
         fsa.step_token("<partial_bar>").unwrap();
         assert!(fsa.can_emit_eos(None, None));
 
+        // Both `<tempo-open>...<tempo-close> <multirest>` (with and without `voice-1`) and legacy
+        // `<multirest> N <tempo-open>...<tempo-close>` must pass strict v5 FSA.
+        for seq in [
+            vec![
+                "<schema:full>", "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4",
+                "<tempo-open>", "tempo-unit-quarter", "bpm-9", "bpm-0", "<tempo-close>",
+                "<multirest>", "4", "bar",
+            ],
+            vec![
+                "<schema:full>", "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4",
+                "voice-1", "<tempo-open>", "tempo-unit-quarter", "bpm-9", "bpm-0", "<tempo-close>",
+                "<multirest>", "4", "bar",
+            ],
+            vec![
+                "<schema:full>", "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4",
+                "<multirest>", "4", "<tempo-open>", "tempo-unit-quarter", "bpm-9", "bpm-0",
+                "<tempo-close>", "bar",
+            ],
+            vec![
+                "<schema:full>", "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4",
+                "<multirest>", "1", "2", "<tempo-open>", "tempo-unit-quarter", "bpm-9", "bpm-0",
+                "<tempo-close>", "bar",
+            ],
+        ] {
+            let mut f = build_fsa(FsaOptions {
+                strict: true,
+                ..Default::default()
+            });
+            for tok in &seq {
+                let tid = f
+                    .vocab()
+                    .id_of(tok)
+                    .unwrap_or_else(|| panic!("missing token {tok:?} in test vocab"));
+                let allow = f.allowed_ids(&DecodeSelectOptions::default());
+                assert!(
+                    allow.contains(&tid),
+                    "token {tok:?} disallowed in strict v5 FSA for seq {seq:?}"
+                );
+                f.step_token(tok)
+                    .unwrap_or_else(|e| panic!("step {tok:?} failed in seq {seq:?}: {e}"));
+            }
+            assert!(f.can_emit_eos(None, None), "eos disallowed for seq {seq:?}");
+        }
+
         // after_final_bar cleared on note
         fsa.step_token("quarter").unwrap();
         fsa.step_token("E").unwrap();
@@ -11788,6 +11835,42 @@ mod tests {
                 fsa.step_token(t).unwrap();
             }
             assert!(fsa.can_emit_sys());
+        }
+    }
+
+    #[test]
+    fn r6_rest_blocked_in_step_after_bar_rest_hidden() {
+        let toks = test_vocab_tokens();
+        let vocab = Arc::new(VocabIndex::from_tokens(&toks).unwrap());
+        let mut fsa = BekernFsa::new(
+            Arc::clone(&vocab),
+            FsaOptions {
+                strict: true,
+                pure_cfg_rational: true,
+                ..Default::default()
+            },
+        );
+        for t in [
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "voice-1",
+            "bar-rest-hidden",
+        ] {
+            fsa.step_token(t).unwrap();
+        }
+        let sel = DecodeSelectOptions::default();
+        let allowed = fsa.allowed_ids(&sel);
+        for bad in ["rest", "rest-hidden"] {
+            let tid = vocab.id_of(bad).unwrap();
+            assert!(!allowed.contains(&tid), "{bad} must be masked after bar-rest-hidden");
+            assert!(
+                fsa.step_token(bad).is_err(),
+                "{bad} must be rejected by step() after bar-rest-hidden"
+            );
         }
     }
 }

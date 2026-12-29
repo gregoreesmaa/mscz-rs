@@ -188,6 +188,12 @@ pub struct FullNoteExt {
     /// Numbered slur stops (`slur-1..4-close`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slur_stops: Vec<u8>,
+    /// Explicit unnumbered `slur-start` alongside numbered `slur_starts`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slur_start_unnum: bool,
+    /// Explicit unnumbered `slur-stop` alongside numbered `slur_stops`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slur_stop_unnum: bool,
     /// Multi-verse lyrics: `(verse, syllabic, text, extend)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lyrics: Vec<(u32, Option<String>, String, bool)>,
@@ -1883,20 +1889,45 @@ fn tie_elements(seg: &Segment) -> (bool, bool) {
     )
 }
 
+fn collect_used_num_slurs(parts: &[Part]) -> Vec<u8> {
+    let mut used: Vec<u8> = Vec::new();
+    for p in parts {
+        for g in &p.groups {
+            for n in &g.members {
+                if let Some(f) = n.full.as_deref() {
+                    for &k in f.slur_starts.iter().chain(f.slur_stops.iter()) {
+                        if !used.contains(&k) {
+                            used.push(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    used
+}
+
 /// Write `<notations>` block for one segment directly into `out`: tied +
 /// slurs + articulations + fermata. Emits nothing when the segment carries
 /// none. Rests only ever carry fermatas (the corpus has no slurred/articulated
 /// rests), but the rendering is uniform.
+#[allow(clippy::too_many_arguments)]
 fn write_notations_xml(
     out: &mut String,
     seg: &Segment,
+    voice_num: u32,
+    staff_num: Option<u32>,
     tremolo_2n_open: &mut bool,
     tuplet_edge: (bool, bool),
+    open_unnum_slurs: &mut BTreeMap<(u32, u32), Vec<u8>>,
+    used_num_slurs: &[u8],
 ) {
     let (tie_start, tie_stop) = tie_elements(seg);
     let (tuplet_start, tuplet_stop) = tuplet_edge;
     let full = seg.note.full.as_deref();
-    let has_num_slurs = full.is_some_and(|f| !f.slur_starts.is_empty() || !f.slur_stops.is_empty());
+    let has_num_starts = full.is_some_and(|f| !f.slur_starts.is_empty());
+    let has_num_stops = full.is_some_and(|f| !f.slur_stops.is_empty());
+    let has_num_slurs = has_num_starts || has_num_stops;
     let has_art = seg.note.articulations.iter().any(|a| {
         matches!(
             a.as_str(),
@@ -2105,21 +2136,66 @@ fn write_notations_xml(
     } else {
         ""
     };
-    if has_num_slurs {
-        if let Some(f) = full {
-            for &n in &f.slur_starts {
-                let _ = write!(out, "<slur type=\"start\" number=\"{n}\"{slur_ltype}/>");
+    {
+        let num_starts: &[u8] = full.map_or(&[], |f| f.slur_starts.as_slice());
+        let num_stops: &[u8] = full.map_or(&[], |f| f.slur_stops.as_slice());
+        let need_unnum_start = has_slur_out
+            || full.is_some_and(|f| f.slur_start_unnum)
+            || (seg.note.slur_start && !has_num_starts);
+        let need_unnum_stop = has_slur_in
+            || full.is_some_and(|f| f.slur_stop_unnum)
+            || (seg.note.slur_stop && !has_num_stops);
+        let key = (voice_num, staff_num.unwrap_or(0));
+        let pick_unused = |slurs: &BTreeMap<(u32, u32), Vec<u8>>, avoid: Option<u8>| -> u8 {
+            let is_active = |k: &u8| slurs.values().any(|v| v.contains(k));
+            (1u8..=6)
+                .find(|k| {
+                    !used_num_slurs.contains(k)
+                        && !num_starts.contains(k)
+                        && !num_stops.contains(k)
+                        && !is_active(k)
+                        && avoid != Some(*k)
+                })
+                .unwrap_or_else(|| {
+                    (1u8..=16)
+                        .find(|k| {
+                            !used_num_slurs.contains(k)
+                                && !num_starts.contains(k)
+                                && !num_stops.contains(k)
+                                && !is_active(k)
+                                && avoid != Some(*k)
+                        })
+                        .unwrap_or(7)
+                })
+        };
+        let stop_k = if need_unnum_stop {
+            let popped = open_unnum_slurs.get_mut(&key).and_then(Vec::pop);
+            if let Some(k) = popped {
+                Some(k)
+            } else {
+                Some(pick_unused(open_unnum_slurs, None))
             }
-            for &n in &f.slur_stops {
-                let _ = write!(out, "<slur type=\"stop\" number=\"{n}\"/>");
-            }
+        } else {
+            None
+        };
+        let start_k = if need_unnum_start {
+            let k = pick_unused(open_unnum_slurs, stop_k);
+            open_unnum_slurs.entry(key).or_default().push(k);
+            Some(k)
+        } else {
+            None
+        };
+        for &n in num_starts {
+            let _ = write!(out, "<slur type=\"start\" number=\"{n}\"{slur_ltype}/>");
         }
-    } else {
-        if seg.note.slur_start || has_slur_out {
-            let _ = write!(out, "<slur type=\"start\" number=\"1\"{slur_ltype}/>");
+        if let Some(k) = start_k {
+            let _ = write!(out, "<slur type=\"start\" number=\"{k}\"{slur_ltype}/>");
         }
-        if seg.note.slur_stop || has_slur_in {
-            out.push_str("<slur type=\"stop\" number=\"1\"/>");
+        for &n in num_stops {
+            let _ = write!(out, "<slur type=\"stop\" number=\"{n}\"/>");
+        }
+        if let Some(k) = stop_k {
+            let _ = write!(out, "<slur type=\"stop\" number=\"{k}\"/>");
         }
     }
     if has_art {
@@ -2757,6 +2833,8 @@ fn push_note_xml(
     tuplet_edge: (bool, bool),
     staff_unpitched: bool,
     acc_state: &mut MeasureAccState,
+    open_unnum_slurs: &mut BTreeMap<(u32, u32), Vec<u8>>,
+    used_num_slurs: &[u8],
 ) {
     let full = seg.note.full.as_deref();
     let voice_num = voice_override.unwrap_or(seg.note.voice);
@@ -2844,7 +2922,16 @@ fn push_note_xml(
             let _ = writeln!(out, "        <staff>{st}</staff>");
         }
         write_note_beams_xml(out, full, &seg.note.articulations);
-        write_notations_xml(out, seg, tremolo_2n_open, (false, false));
+        write_notations_xml(
+            out,
+            seg,
+            voice_num,
+            staff_num,
+            tremolo_2n_open,
+            (false, false),
+            open_unnum_slurs,
+            used_num_slurs,
+        );
         out.push_str("      </note>\n");
         return;
     }
@@ -2936,7 +3023,16 @@ fn push_note_xml(
     }
     write_note_beams_xml(out, full, &seg.note.articulations);
     if !seg.note.rest {
-        write_notations_xml(out, seg, tremolo_2n_open, tuplet_edge);
+        write_notations_xml(
+            out,
+            seg,
+            voice_num,
+            staff_num,
+            tremolo_2n_open,
+            tuplet_edge,
+            open_unnum_slurs,
+            used_num_slurs,
+        );
         if let Some(f) = full.filter(|f| !f.lyrics.is_empty()) {
             let mut seen_lyrics: Vec<(u32, &str)> = Vec::new();
             for (verse, syl, text, ext) in &f.lyrics {
@@ -2967,7 +3063,16 @@ fn push_note_xml(
             out.push_str("</text></lyric>\n");
         }
     } else {
-        write_notations_xml(out, seg, tremolo_2n_open, tuplet_edge);
+        write_notations_xml(
+            out,
+            seg,
+            voice_num,
+            staff_num,
+            tremolo_2n_open,
+            tuplet_edge,
+            open_unnum_slurs,
+            used_num_slurs,
+        );
     }
     out.push_str("      </note>\n");
 }
@@ -3009,8 +3114,20 @@ fn write_clef_xml(
     out.push_str("</clef>\n");
 }
 
-/// Write `<staff-details>` for `staff_lines` and/or named TAB `staff_tuning`
-/// (`"tuning-guitar-std"` or `"tuning-lute-ren"`).
+pub(crate) fn parse_custom_staff_tuning(s: &str) -> Option<Vec<(char, i32, u32)>> {
+    let rest = s.strip_prefix("tuning-custom:")?;
+    let mut out = Vec::new();
+    for tok in rest.split_whitespace() {
+        let p = crate::pitch::parse_pitch(tok).ok()?;
+        if p.octave < 0 {
+            return None;
+        }
+        out.push((p.step, p.alter, p.octave as u32));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Write `<staff-details>` for `staff_lines` and/or named or custom TAB `staff_tuning`.
 fn write_staff_details_xml(
     out: &mut String,
     staff_lines: Option<u32>,
@@ -3020,6 +3137,7 @@ fn write_staff_details_xml(
     if staff_lines.is_none() && staff_tuning.is_none() {
         return;
     }
+    let custom_tuning = staff_tuning.and_then(parse_custom_staff_tuning);
     if let Some(n) = number {
         let _ = write!(out, "        <staff-details number=\"{n}\">");
     } else {
@@ -3027,12 +3145,16 @@ fn write_staff_details_xml(
     }
     if let Some(lines) = staff_lines {
         let _ = write!(out, "<staff-lines>{lines}</staff-lines>");
-    } else if let Some(def_lines) = match staff_tuning {
-        Some("tuning-guitar-std" | "tuning-lute-ren" | "tuning-dropd") => Some(6),
-        Some("tuning-bass-5") => Some(5),
-        Some("tuning-bass-4" | "tuning-ukulele") => Some(4),
-        _ => None,
-    } {
+    } else if let Some(def_lines) = custom_tuning
+        .as_ref()
+        .map(|v| v.len() as u32)
+        .or_else(|| match staff_tuning {
+            Some("tuning-guitar-std" | "tuning-lute-ren" | "tuning-dropd") => Some(6),
+            Some("tuning-bass-5") => Some(5),
+            Some("tuning-bass-4" | "tuning-ukulele") => Some(4),
+            _ => None,
+        })
+    {
         let _ = write!(out, "<staff-lines>{def_lines}</staff-lines>");
     }
     let tuning_spec: Option<&[(char, u32)]> = match staff_tuning {
@@ -3048,7 +3170,22 @@ fn write_staff_details_xml(
         Some("tuning-ukulele") => Some(&[('G', 4), ('C', 4), ('E', 4), ('A', 4)]),
         _ => None,
     };
-    if let Some(strings) = tuning_spec {
+    if let Some(strings) = custom_tuning.as_deref() {
+        for (idx, &(step, alter, oct)) in strings.iter().enumerate() {
+            let line = idx + 1;
+            if alter != 0 {
+                let _ = write!(
+                    out,
+                    "<staff-tuning line=\"{line}\"><tuning-step>{step}</tuning-step><tuning-alter>{alter}</tuning-alter><tuning-octave>{oct}</tuning-octave></staff-tuning>"
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "<staff-tuning line=\"{line}\"><tuning-step>{step}</tuning-step><tuning-octave>{oct}</tuning-octave></staff-tuning>"
+                );
+            }
+        }
+    } else if let Some(strings) = tuning_spec {
         for (idx, &(step, oct)) in strings.iter().enumerate() {
             let line = idx + 1;
             let _ = write!(
@@ -4824,6 +4961,8 @@ fn push_voice_with_timed_events(
     active_clef_sign: &mut char,
     acc_state: &mut MeasureAccState,
     learned_first_v47: bool,
+    open_unnum_slurs: &mut BTreeMap<(u32, u32), Vec<u8>>,
+    used_num_slurs: &[u8],
 ) {
     let mut ti = 0usize;
     let mut cur_off = 0i64;
@@ -4916,6 +5055,8 @@ fn push_voice_with_timed_events(
                 tuplet_edges[si],
                 is_percussion_clef(*active_clef_sign),
                 acc_state,
+                open_unnum_slurs,
+                used_num_slurs,
             );
         }
         if !s.chord && !s.note.grace {
@@ -5715,6 +5856,8 @@ pub fn to_musicxml_version(
             let mut active_beats = score.beats;
             let mut active_beat_type = score.beat_type;
             let mut acc_state = MeasureAccState::new(active_key);
+            let mut open_unnum_slurs: BTreeMap<(u32, u32), Vec<u8>> = BTreeMap::new();
+            let used_num_slurs = collect_used_num_slurs(&score.parts[start..start + 1]);
             let mut display_num = 0usize;
             let mut implicit_seq = 0usize;
             for (m, voices) in layout.iter().enumerate() {
@@ -6031,6 +6174,8 @@ pub fn to_musicxml_version(
                                         tuplet_edges[si],
                                         is_percussion_clef(measure_start_clef),
                                         &mut voice_acc,
+                                        &mut open_unnum_slurs,
+                                        &used_num_slurs,
                                     );
                                 }
                             }
@@ -6047,6 +6192,8 @@ pub fn to_musicxml_version(
                                 &mut active_clef_sign,
                                 &mut acc_state,
                                 score.learned_first_v47,
+                                &mut open_unnum_slurs,
+                                &used_num_slurs,
                             );
                             active_key = acc_state.key_fifths;
                         }
@@ -6126,6 +6273,8 @@ pub fn to_musicxml_version(
                 .unwrap_or(score.key_fifths);
             let mut acc_state_hi = MeasureAccState::new(active_key_hi);
             let mut acc_state_lo = MeasureAccState::new(active_key_lo);
+            let mut open_unnum_slurs: BTreeMap<(u32, u32), Vec<u8>> = BTreeMap::new();
+            let used_num_slurs = collect_used_num_slurs(&score.parts[start..start + 2]);
             let mut active_beats = score.beats;
             let mut active_beat_type = score.beat_type;
             let mut display_num = 0usize;
@@ -6486,6 +6635,8 @@ pub fn to_musicxml_version(
                                         tuplet_edges[si],
                                         is_percussion_clef(measure_start_clef_hi),
                                         &mut voice_acc,
+                                        &mut open_unnum_slurs,
+                                        &used_num_slurs,
                                     );
                                 }
                             }
@@ -6502,6 +6653,8 @@ pub fn to_musicxml_version(
                                 &mut active_clef_hi,
                                 &mut acc_state_hi,
                                 score.learned_first_v47,
+                                &mut open_unnum_slurs,
+                                &used_num_slurs,
                             );
                             active_key_hi = acc_state_hi.key_fifths;
                         }
@@ -6579,6 +6732,8 @@ pub fn to_musicxml_version(
                                         tuplet_edges[si],
                                         is_percussion_clef(measure_start_clef_lo),
                                         &mut voice_acc,
+                                        &mut open_unnum_slurs,
+                                        &used_num_slurs,
                                     );
                                 }
                             }
@@ -6595,6 +6750,8 @@ pub fn to_musicxml_version(
                                 &mut active_clef_lo,
                                 &mut acc_state_lo,
                                 score.learned_first_v47,
+                                &mut open_unnum_slurs,
+                                &used_num_slurs,
                             );
                             active_key_lo = acc_state_lo.key_fifths;
                         }
@@ -6680,6 +6837,8 @@ pub fn to_musicxml_version(
                 .iter()
                 .map(|&k| MeasureAccState::new(k))
                 .collect();
+            let mut open_unnum_slurs: BTreeMap<(u32, u32), Vec<u8>> = BTreeMap::new();
+            let used_num_slurs = collect_used_num_slurs(group_parts);
             let mut measure_repeat_open = false;
             let mut open_volta: Option<String> = None;
             let mut display_num = 0usize;
@@ -7032,6 +7191,8 @@ pub fn to_musicxml_version(
                                         tuplet_edges[s_i],
                                         is_percussion_clef(measure_start_clef_si),
                                         &mut voice_acc,
+                                        &mut open_unnum_slurs,
+                                        &used_num_slurs,
                                     );
                                 }
                             }
@@ -7048,6 +7209,8 @@ pub fn to_musicxml_version(
                                 &mut active_clefs[si],
                                 &mut acc_states[si],
                                 score.learned_first_v47,
+                                &mut open_unnum_slurs,
+                                &used_num_slurs,
                             );
                             active_keys[si] = acc_states[si].key_fifths;
                         }
@@ -8625,10 +8788,15 @@ fn to_mscx_inner(
             let _ = writeln!(out, "      <Staff id=\"{}\">", part_idx + 1);
             let staff_lines = part.full.as_deref().and_then(|f| f.staff_lines);
             if is_tab {
-                let tab_lines = staff_lines.unwrap_or(match staff_tuning {
-                    Some("tuning-bass-4" | "tuning-ukulele") => 4,
-                    Some("tuning-bass-5") => 5,
-                    _ => 6,
+                let tab_lines = staff_lines.unwrap_or_else(|| {
+                    staff_tuning
+                        .and_then(parse_custom_staff_tuning)
+                        .map(|v| v.len() as u32)
+                        .unwrap_or(match staff_tuning {
+                            Some("tuning-bass-4" | "tuning-ukulele") => 4,
+                            Some("tuning-bass-5") => 5,
+                            _ => 6,
+                        })
                 });
                 let st_name = match tab_lines {
                     4 => "tab4StrCommon",
@@ -8869,10 +9037,25 @@ fn to_mscx_inner(
                             }
                         }
                     }
-                    if stop_nums.is_empty() && item.members.iter().any(|s| s.note.slur_stop) {
+                    if !stop_nums.contains(&0)
+                        && item.members.iter().any(|s| match s.note.full.as_deref() {
+                            Some(f) => {
+                                f.slur_stop_unnum || (s.note.slur_stop && f.slur_stops.is_empty())
+                            }
+                            None => s.note.slur_stop,
+                        })
+                    {
                         stop_nums.push(0);
                     }
-                    if start_nums.is_empty() && item.members.iter().any(|s| s.note.slur_start) {
+                    if !start_nums.contains(&0)
+                        && item.members.iter().any(|s| match s.note.full.as_deref() {
+                            Some(f) => {
+                                f.slur_start_unnum
+                                    || (s.note.slur_start && f.slur_starts.is_empty())
+                            }
+                            None => s.note.slur_start,
+                        })
+                    {
                         start_nums.push(0);
                     }
                     for snum in stop_nums {
@@ -15864,5 +16047,518 @@ mod tests {
                 "{beats}/{beat_type} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn eof_unnumbered_slur_coexists_with_numbered_slur_in_musicxml_and_mscx() {
+        let count_mscx_slurs = |mscx: &str| {
+            let blocks: Vec<&str> = mscx.split("<Spanner type=\"Slur\">").skip(1).collect();
+            let starts = blocks.iter().filter(|b| b.contains("<next>")).count();
+            let stops = blocks.iter().filter(|b| b.contains("<prev>")).count();
+            (starts, stops)
+        };
+
+        // 1. Unnumbered slur closes onto a note that carries numbered slur-2-open.
+        let mk_note = |pitch: &str, onset: f64, slur_start: bool, slur_stop: bool, full: Option<FullNoteExt>| {
+            NoteInput {
+                pitch: Some(pitch.to_string()),
+                onset,
+                dur: 1.0,
+                slur_start,
+                slur_stop,
+                full: full.map(Box::new),
+                ..Default::default()
+            }
+        };
+        let si_num2 = ScoreInput {
+            divisions: 4,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Violin".to_string(),
+                notes: vec![
+                    mk_note("C4", 0.0, true, false, None),
+                    mk_note(
+                        "D4",
+                        1.0,
+                        true,
+                        true,
+                        Some(FullNoteExt {
+                            slur_starts: vec![2],
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note(
+                        "E4",
+                        2.0,
+                        false,
+                        true,
+                        Some(FullNoteExt {
+                            slur_stops: vec![2],
+                            ..Default::default()
+                        }),
+                    ),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_num2, mut losses) = parse_score(&si_num2).expect("parse slur-2 coexistence");
+        let xml_num2 = to_musicxml(&sc_num2, &mut losses);
+        assert_eq!(xml_num2.matches("<slur type=\"start\" number=\"1\"/>").count(), 1, "{xml_num2}");
+        assert_eq!(xml_num2.matches("<slur type=\"stop\" number=\"1\"/>").count(), 1, "{xml_num2}");
+        assert_eq!(xml_num2.matches("<slur type=\"start\" number=\"2\"/>").count(), 1, "{xml_num2}");
+        assert_eq!(xml_num2.matches("<slur type=\"stop\" number=\"2\"/>").count(), 1, "{xml_num2}");
+        assert!(validate_musicxml(&xml_num2).is_empty(), "{xml_num2}");
+        let mscx_num2 = to_mscx(&sc_num2, &mut losses);
+        assert_eq!(count_mscx_slurs(&mscx_num2), (2, 2), "{mscx_num2}");
+
+        // 2. Unnumbered slur closes onto a note that carries numbered slur-1-open:
+        //    MusicXML picks unused number="2" instead of dropping the stop.
+        let si_num1 = ScoreInput {
+            divisions: 4,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Violin".to_string(),
+                notes: vec![
+                    mk_note("C4", 0.0, true, false, None),
+                    mk_note(
+                        "D4",
+                        1.0,
+                        true,
+                        true,
+                        Some(FullNoteExt {
+                            slur_starts: vec![1],
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note(
+                        "E4",
+                        2.0,
+                        false,
+                        true,
+                        Some(FullNoteExt {
+                            slur_stops: vec![1],
+                            ..Default::default()
+                        }),
+                    ),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_num1, mut losses1) = parse_score(&si_num1).expect("parse slur-1 coexistence");
+        let xml_num1 = to_musicxml(&sc_num1, &mut losses1);
+        assert_eq!(xml_num1.matches("<slur type=\"start\"").count(), 2, "{xml_num1}");
+        assert_eq!(xml_num1.matches("<slur type=\"stop\"").count(), 2, "{xml_num1}");
+        assert!(xml_num1.contains("<slur type=\"stop\" number=\"2\"/>"), "{xml_num1}");
+        assert!(validate_musicxml(&xml_num1).is_empty(), "{xml_num1}");
+        let mscx_num1 = to_mscx(&sc_num1, &mut losses1);
+        assert_eq!(count_mscx_slurs(&mscx_num1), (2, 2), "{mscx_num1}");
+
+        // 3. Explicit slur-in / slur-out articulations alongside numbered slurs also emit.
+        let mut slur_art_note = mk_note(
+            "D4",
+            1.0,
+            true,
+            false,
+            Some(FullNoteExt {
+                slur_starts: vec![1],
+                ..Default::default()
+            }),
+        );
+        slur_art_note.articulations.push("slur-in".to_string());
+        let si_art = ScoreInput {
+            divisions: 4,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Violin".to_string(),
+                notes: vec![
+                    slur_art_note,
+                    mk_note(
+                        "E4",
+                        2.0,
+                        false,
+                        true,
+                        Some(FullNoteExt {
+                            slur_stops: vec![1],
+                            ..Default::default()
+                        }),
+                    ),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_art, mut losses_art) = parse_score(&si_art).expect("parse slur-in art coexistence");
+        let xml_art = to_musicxml(&sc_art, &mut losses_art);
+        assert!(xml_art.contains("<slur type=\"start\" number=\"1\"/>"), "{xml_art}");
+        assert!(xml_art.contains("<slur type=\"stop\" number=\"2\"/>"), "{xml_art}");
+        assert!(xml_art.contains("<slur type=\"stop\" number=\"1\"/>"), "{xml_art}");
+
+        // 4. MSCX pairs EOF unnumbered slur closing onto a note carrying numbered slur-1-close.
+        let si_same_end = ScoreInput {
+            divisions: 4,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Violin".to_string(),
+                notes: vec![
+                    mk_note("C4", 0.0, true, false, None),
+                    mk_note(
+                        "D4",
+                        1.0,
+                        true,
+                        false,
+                        Some(FullNoteExt {
+                            slur_starts: vec![1],
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note(
+                        "E4",
+                        2.0,
+                        false,
+                        true,
+                        Some(FullNoteExt {
+                            slur_stops: vec![1],
+                            slur_stop_unnum: true,
+                            ..Default::default()
+                        }),
+                    ),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_same, mut losses_same) = parse_score(&si_same_end).expect("parse same-end slur");
+        let mscx_same = to_mscx(&sc_same, &mut losses_same);
+        assert_eq!(count_mscx_slurs(&mscx_same), (2, 2), "{mscx_same}");
+
+        // 4b. Unnumbered slur spanning across a nested numbered slur-1-open..slur-1-close
+        //     must NOT close snum=0 early on the numbered close note.
+        let si_nested = ScoreInput {
+            divisions: 4,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Violin".to_string(),
+                notes: vec![
+                    mk_note(
+                        "C4",
+                        0.0,
+                        true,
+                        false,
+                        Some(FullNoteExt {
+                            slur_starts: vec![1],
+                            slur_start_unnum: true,
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note(
+                        "D4",
+                        1.0,
+                        false,
+                        true,
+                        Some(FullNoteExt {
+                            slur_stops: vec![1],
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note("E4", 2.0, false, true, None),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_nested, mut losses_nested) = parse_score(&si_nested).expect("parse nested slur");
+        let xml_nested = to_musicxml(&sc_nested, &mut losses_nested);
+        assert_eq!(xml_nested.matches("<slur type=\"start\"").count(), 2, "{xml_nested}");
+        assert_eq!(xml_nested.matches("<slur type=\"stop\"").count(), 2, "{xml_nested}");
+        let mscx_nested = to_mscx(&sc_nested, &mut losses_nested);
+        assert_eq!(count_mscx_slurs(&mscx_nested), (2, 2), "{mscx_nested}");
+        // The nested close on D4 must only close 1 slur (numbered slur-1, -1/4),
+        // while E4 closes snum=0 (-1/2) with zero early close on D4.
+        let chords: Vec<&str> = mscx_nested.split("<Chord>").skip(1).collect();
+        assert_eq!(chords.len(), 3, "{mscx_nested}");
+        let c4_blk = chords[0].split("</Chord>").next().unwrap_or("");
+        let d4_blk = chords[1].split("</Chord>").next().unwrap_or("");
+        let e4_blk = chords[2].split("</Chord>").next().unwrap_or("");
+        assert_eq!(c4_blk.matches("<next>").count(), 2, "{c4_blk}");
+        assert_eq!(d4_blk.matches("<prev>").count(), 1, "D4 must close only numbered slur-1: {d4_blk}");
+        assert!(d4_blk.contains("<fractions>-1/4</fractions>"), "{d4_blk}");
+        assert_eq!(e4_blk.matches("<prev>").count(), 1, "E4 must close snum=0: {e4_blk}");
+        assert!(e4_blk.contains("<fractions>-1/2</fractions>"), "{e4_blk}");
+
+        // 5. Pure numbered slur-1-open..slur-1-close must NOT double-emit in MusicXML or MSCX.
+        let si_pure_num = ScoreInput {
+            divisions: 4,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Violin".to_string(),
+                notes: vec![
+                    mk_note(
+                        "C4",
+                        0.0,
+                        true,
+                        false,
+                        Some(FullNoteExt {
+                            slur_starts: vec![1],
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note(
+                        "D4",
+                        1.0,
+                        false,
+                        true,
+                        Some(FullNoteExt {
+                            slur_stops: vec![1],
+                            ..Default::default()
+                        }),
+                    ),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_pure, mut losses_pure) = parse_score(&si_pure_num).expect("parse pure num slur");
+        let xml_pure = to_musicxml(&sc_pure, &mut losses_pure);
+        assert_eq!(xml_pure.matches("<slur type=\"start\"").count(), 1, "{xml_pure}");
+        assert_eq!(xml_pure.matches("<slur type=\"stop\"").count(), 1, "{xml_pure}");
+        let mscx_pure = to_mscx(&sc_pure, &mut losses_pure);
+        assert_eq!(count_mscx_slurs(&mscx_pure), (1, 1), "{mscx_pure}");
+    }
+
+    #[test]
+    fn r5_unnumbered_slur_pairing_matches_number_across_numbered_and_simultaneous() {
+        let mk_note = |pitch: &str, onset: f64, s_start: bool, s_stop: bool, full: Option<FullNoteExt>| {
+            NoteInput {
+                pitch: Some(pitch.to_string()),
+                rest: false,
+                onset,
+                dur: 1.0,
+                voice: 1,
+                lyric: None,
+                grace: false,
+                grace_group: None,
+                slur_start: s_start,
+                slur_stop: s_stop,
+                articulations: Vec::new(),
+                tie_start: false,
+                tie_stop: false,
+                tuplet: None,
+                cue: false,
+                xstaff: None,
+                full: full.map(Box::new),
+            }
+        };
+
+        // 1. Note 1 (slur-1-open + slur-start) -> Note 2 (slur-1-close) -> Note 3 (slur-stop only)
+        //    Unnumbered slur must emit number="2" on BOTH start (Note 1) and stop (Note 3).
+        let si_pair = ScoreInput {
+            divisions: 4,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Violin".to_string(),
+                notes: vec![
+                    mk_note(
+                        "C4",
+                        0.0,
+                        true,
+                        false,
+                        Some(FullNoteExt {
+                            slur_starts: vec![1],
+                            slur_start_unnum: true,
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note(
+                        "D4",
+                        1.0,
+                        false,
+                        true,
+                        Some(FullNoteExt {
+                            slur_stops: vec![1],
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note("E4", 2.0, false, true, None),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_pair, mut losses_pair) = parse_score(&si_pair).expect("parse pair");
+        let xml_pair = to_musicxml(&sc_pair, &mut losses_pair);
+        let notes_pair: Vec<&str> = xml_pair.split("<note>").skip(1).collect();
+        assert_eq!(notes_pair.len(), 4, "{xml_pair}");
+        assert!(notes_pair[0].contains("<slur type=\"start\" number=\"1\"/>"), "{}", notes_pair[0]);
+        assert!(notes_pair[0].contains("<slur type=\"start\" number=\"2\"/>"), "{}", notes_pair[0]);
+        assert!(notes_pair[1].contains("<slur type=\"stop\" number=\"1\"/>"), "{}", notes_pair[1]);
+        assert!(notes_pair[2].contains("<slur type=\"stop\" number=\"2\"/>"), "{}", notes_pair[2]);
+
+        // 2. Simultaneous unnumbered stop + start on a note sharing a numbered slur
+        //    must allocate distinct k values and pair cleanly with surrounding notes.
+        let si_simul = ScoreInput {
+            divisions: 4,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            parts: vec![PartInput {
+                name: "Violin".to_string(),
+                notes: vec![
+                    mk_note(
+                        "C4",
+                        0.0,
+                        true,
+                        false,
+                        Some(FullNoteExt {
+                            slur_starts: vec![1],
+                            slur_start_unnum: true,
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note(
+                        "D4",
+                        1.0,
+                        true,
+                        true,
+                        Some(FullNoteExt {
+                            slur_starts: vec![1],
+                            slur_stops: vec![1],
+                            slur_start_unnum: true,
+                            slur_stop_unnum: true,
+                            ..Default::default()
+                        }),
+                    ),
+                    mk_note(
+                        "E4",
+                        2.0,
+                        false,
+                        true,
+                        Some(FullNoteExt {
+                            slur_stops: vec![1],
+                            slur_stop_unnum: true,
+                            ..Default::default()
+                        }),
+                    ),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_simul, mut losses_simul) = parse_score(&si_simul).expect("parse simul");
+        let xml_simul = to_musicxml(&sc_simul, &mut losses_simul);
+        let notes_simul: Vec<&str> = xml_simul.split("<note>").skip(1).collect();
+        assert_eq!(notes_simul.len(), 4, "{xml_simul}");
+        assert!(notes_simul[0].contains("<slur type=\"start\" number=\"2\"/>"), "{}", notes_simul[0]);
+        assert!(notes_simul[1].contains("<slur type=\"stop\" number=\"2\"/>"), "{}", notes_simul[1]);
+        assert!(notes_simul[1].contains("<slur type=\"start\" number=\"3\"/>"), "{}", notes_simul[1]);
+        assert!(notes_simul[2].contains("<slur type=\"stop\" number=\"3\"/>"), "{}", notes_simul[2]);
+    }
+
+    #[test]
+    fn r6_unnumbered_slur_numbers_are_part_scoped() {
+        let mk = |pitch: &str, onset: f64, voice: u32, start: bool, stop: bool| NoteInput {
+            pitch: Some(pitch.to_string()),
+            rest: false,
+            onset,
+            dur: 1.0,
+            voice,
+            lyric: None,
+            grace: false,
+            grace_group: None,
+            slur_start: start,
+            slur_stop: stop,
+            articulations: Vec::new(),
+            tie_start: false,
+            tie_stop: false,
+            tuplet: None,
+            cue: false,
+            xstaff: None,
+            full: None,
+        };
+        // 1. Overlapping cross-bar unnumbered slurs in voice-1 and voice-2 within the same staff/part.
+        let si_voices = ScoreInput {
+            parts: vec![PartInput {
+                name: "P".to_string(),
+                notes: vec![
+                    mk("C5", 0.0, 1, true, false),
+                    mk("D5", 4.0, 1, false, true),
+                    mk("E4", 0.0, 2, true, false),
+                    mk("F4", 4.0, 2, false, true),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (sc_v, mut l_v) = parse_score(&si_voices).expect("parse voices");
+        let xml_v = to_musicxml(&sc_v, &mut l_v);
+        assert!(
+            xml_v.contains("<slur type=\"start\" number=\"1\"/>")
+                && xml_v.contains("<slur type=\"stop\" number=\"1\"/>")
+                && xml_v.contains("<slur type=\"start\" number=\"2\"/>")
+                && xml_v.contains("<slur type=\"stop\" number=\"2\"/>"),
+            "voice-1 and voice-2 overlapping slurs must use distinct numbers:\n{xml_v}"
+        );
+
+        // 2. Overlapping cross-bar unnumbered slurs across grand-staff staff-1 and staff-2 in the same <part>.
+        let si_grand = ScoreInput {
+            parts: vec![
+                PartInput {
+                    name: "Piano".to_string(),
+                    clef_sign: Some('G'),
+                    clef_line: Some(2),
+                    notes: vec![mk("G4", 0.0, 1, true, false), mk("A4", 4.0, 1, false, true)],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        group_symbol: Some("brace".to_string()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                PartInput {
+                    name: "Piano".to_string(),
+                    clef_sign: Some('F'),
+                    clef_line: Some(4),
+                    notes: vec![mk("C3", 0.0, 1, true, false), mk("D3", 4.0, 1, false, true)],
+                    full: Some(Box::new(FullPartExt {
+                        part_index: Some(0),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (sc_g, mut l_g) = parse_score(&si_grand).expect("parse grand staff");
+        let xml_g = to_musicxml(&sc_g, &mut l_g);
+        assert!(
+            xml_g.contains("<slur type=\"start\" number=\"1\"/>")
+                && xml_g.contains("<slur type=\"stop\" number=\"1\"/>")
+                && xml_g.contains("<slur type=\"start\" number=\"2\"/>")
+                && xml_g.contains("<slur type=\"stop\" number=\"2\"/>"),
+            "grand-staff staff-1 and staff-2 overlapping slurs must use distinct numbers:\n{xml_g}"
+        );
     }
 }
