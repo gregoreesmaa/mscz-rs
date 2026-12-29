@@ -3470,9 +3470,6 @@ fn select_continuo_bass_staff(
     seg_clefs: &[SegClefEntry],
     use_wordlists: bool,
 ) -> Option<usize> {
-    if !use_wordlists {
-        return None;
-    }
     let k = clefs.len();
     if k <= 1 {
         return None;
@@ -3525,12 +3522,16 @@ fn select_continuo_bass_staff(
 
     (0..k)
         .filter(|&st| is_pitched_non_tab(st))
-        .max_by_key(|&st| {
+        .filter_map(|st| {
             let f_flag = u8::from(has_f_clef(st));
-            let tier = part_names
-                .get(st)
-                .and_then(|o| o.as_deref())
-                .map_or(0, name_tier);
+            let tier = if use_wordlists {
+                part_names
+                    .get(st)
+                    .and_then(|o| o.as_deref())
+                    .map_or(0, name_tier)
+            } else {
+                0
+            };
             let rank = match (f_flag, tier) {
                 (1, 3) => 4u8,
                 (1, 2) => 3u8,
@@ -3538,8 +3539,10 @@ fn select_continuo_bass_staff(
                 (0, 3) => 1u8,
                 _ => 0u8,
             };
-            (rank, st)
+            (rank > 0).then_some((rank, st))
         })
+        .max()
+        .map(|(_, st)| st)
 }
 
 /// Promote a Bar-0 measure that contains ONLY rests (zero pitched/unpitched notes
@@ -7555,20 +7558,22 @@ fn decode_inner_toks(
                 } else {
                     text
                 };
+                let is_unscoped_fb = kind == "fb" && (!is_inline_span || anchor.is_some());
+                let single_part_direct =
+                    leading_clefs.len() <= 1 && !stream_has_explicit_staff && !canon_expanded;
                 let te = TimedEvent {
                     onset_beats: onset_in_meas,
-                    kind: kind.to_string(),
+                    kind: if is_unscoped_fb && !single_part_direct {
+                        "fb_unscoped".to_string()
+                    } else {
+                        kind.to_string()
+                    },
                     value: te_val,
                 };
-                let is_unscoped_fb = kind == "fb" && (!is_inline_span || anchor.is_some());
-                if leading_clefs.len() <= 1 && !stream_has_explicit_staff && !canon_expanded {
+                if single_part_direct {
                     attr_for(&mut measure_attrs, m + 1).timed_events.push(te);
                 } else {
-                    let st_opt = if is_unscoped_fb {
-                        None
-                    } else {
-                        stream_has_explicit_staff.then_some(st_idx)
-                    };
+                    let st_opt = stream_has_explicit_staff.then_some(st_idx);
                     seg_timed.push((m, st_opt, orig_seg, te));
                 }
             }
@@ -11638,10 +11643,11 @@ fn decode_inner_toks(
                 value: h,
             });
         }
-        for (m, explicit_st, s_idx, te) in seg_timed {
+        for (m, explicit_st, s_idx, mut te) in seg_timed {
             let st = if te.kind == "tempo_v5" {
                 0
-            } else if te.kind == "fb" && explicit_st.is_none() {
+            } else if te.kind == "fb_unscoped" {
+                te.kind = "fb".to_string();
                 fb_bass_staff.unwrap_or_else(|| map_staff_seg(m, explicit_st, s_idx))
             } else {
                 map_staff_seg(m, explicit_st, s_idx)
@@ -11908,10 +11914,11 @@ fn decode_inner_toks(
                 value: h,
             });
         }
-        for (m, explicit_st, s_idx, te) in seg_timed {
+        for (m, explicit_st, s_idx, mut te) in seg_timed {
             let st = if te.kind == "tempo_v5" {
                 0
-            } else if te.kind == "fb" && explicit_st.is_none() {
+            } else if te.kind == "fb_unscoped" {
+                te.kind = "fb".to_string();
                 fb_bass_staff.unwrap_or_else(|| staff_of(m, s_idx))
             } else {
                 explicit_st
@@ -19724,36 +19731,142 @@ mod tests {
             "without instrument alias wordlist, Pno. must not alias-match Piano (parts[2])"
         );
 
-        // 4. select_continuo_bass_staff bypassed when learned_first_v47 = true.
-        let continuo = "<schema:full> \
-            <part> <part_name> Violin </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+        // 4. select_continuo_bass_staff wordlists bypassed when learned_first_v47 = true,
+        //    while pure closed-set F-clef structure still routes unscoped <fb> to bass.
+        let continuo_tie = "<schema:full> \
             <part> <part_name> Continuo </text_span> <staff-def> clef-F-4 key+0 time-4-4 \
-            voice-1 whole D 5 <staff> voice-1 whole G 2 bar \
+            <part> <part_name> Cello </text_span> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole G 2 <staff> voice-1 whole C 3 bar \
             <fb> @0 6 </text_span>";
         let (dec_fb_leg, _) =
-            super::decode_bekern_with_decode_options(continuo, legacy_opts).unwrap();
+            super::decode_bekern_with_decode_options(continuo_tie, legacy_opts).unwrap();
         assert!(dec_fb_leg.parts[0]
             .measure_attrs
             .iter()
             .flat_map(|a| a.timed_events.iter())
-            .all(|te| te.kind != "fb"));
+            .any(|te| te.kind == "fb" && te.value == "6"));
         assert!(dec_fb_leg.parts[1]
             .measure_attrs
             .iter()
             .flat_map(|a| a.timed_events.iter())
-            .any(|te| te.kind == "fb" && te.value == "6"));
+            .all(|te| te.kind != "fb"));
 
         let (dec_fb_v47, _) =
-            super::decode_bekern_with_decode_options(continuo, v47_opts).unwrap();
+            super::decode_bekern_with_decode_options(continuo_tie, v47_opts).unwrap();
         assert!(dec_fb_v47.parts[0]
             .measure_attrs
             .iter()
             .flat_map(|a| a.timed_events.iter())
-            .any(|te| te.kind == "fb" && te.value == "6"));
+            .all(|te| te.kind != "fb"));
         assert!(dec_fb_v47.parts[1]
             .measure_attrs
             .iter()
             .flat_map(|a| a.timed_events.iter())
+            .any(|te| te.kind == "fb" && te.value == "6"));
+    }
+
+    #[test]
+    fn learned_first_v47_figured_bass_routes_via_f_clef_or_preserves_anchor_staff() {
+        use crate::{has_errors, parse_score, to_musicxml, validate_musicxml};
+
+        let v47_opts = super::DecodeOptions {
+            merge_ties: false,
+            lenient: true,
+            preserve_errata: false,
+            learned_first_v47: true,
+        };
+        let legacy_opts = super::DecodeOptions {
+            merge_ties: false,
+            lenient: true,
+            preserve_errata: false,
+            learned_first_v47: false,
+        };
+
+        // 1. learned_first_v47 = true on a 2-part clef-G-2 + clef-F-4 score with
+        //    meaningless/empty part names (zero wordlists can help) and unscoped
+        //    <fb> @k anchored on both staff 0 (upper beat subdivision) and staff 1 (bass):
+        //    <figured-bass> must export inside P2 (clef-F-4), never P1 (clef-G-2).
+        let no_names_f_clef = "<schema:full> \
+            <part> <part_name> Staff A </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 quarter D 5 quarter E 5 quarter F 5 quarter G 5 \
+            <staff> voice-1 half D 3 half G 2 bar \
+            <fb> @1 6 @4 6/5 </text_span>";
+        let (dec_f, _) =
+            super::decode_bekern_with_decode_options(no_names_f_clef, v47_opts).unwrap();
+        let (sc_f, mut losses_f) = parse_score(&dec_f).unwrap();
+        let xml_f = to_musicxml(&sc_f, &mut losses_f);
+        assert!(!has_errors(&validate_musicxml(&xml_f)), "XML errors:\n{xml_f}");
+        let p2_start = xml_f.find("<part id=\"P2\">").expect("P2 in XML");
+        assert!(
+            !xml_f[..p2_start].contains("<figured-bass>"),
+            "P1 (clef-G-2) must contain zero <figured-bass>:\n{xml_f}"
+        );
+        assert_eq!(
+            xml_f[p2_start..].matches("<figured-bass>").count(),
+            2,
+            "P2 (clef-F-4) must contain both <figured-bass> elements:\n{xml_f}"
+        );
+
+        // 2. learned_first_v47 = true on a 2-part clef-G-2 + clef-G-2 score (no F-clef staff)
+        //    with <fb> @k anchored on staff 1: preserves staff 1 (P2) instead of collapsing to P1.
+        let two_treble = "<schema:full> \
+            <part> <part_name> Staff A </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Staff B </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            voice-1 whole C 5 <staff> voice-1 whole G 4 bar \
+            <fb> @1 6/4 </text_span>";
+        let (dec_g, _) =
+            super::decode_bekern_with_decode_options(two_treble, v47_opts).unwrap();
+        let (sc_g, mut losses_g) = parse_score(&dec_g).unwrap();
+        let xml_g = to_musicxml(&sc_g, &mut losses_g);
+        assert!(!has_errors(&validate_musicxml(&xml_g)), "XML errors:\n{xml_g}");
+        let p2_start_g = xml_g.find("<part id=\"P2\">").expect("P2 in XML");
+        assert!(
+            !xml_g[..p2_start_g].contains("<figured-bass>"),
+            "P1 must not receive staff-1 anchored <fb> when no F-clef exists:\n{xml_g}"
+        );
+        assert_eq!(
+            xml_g[p2_start_g..].matches("<figured-bass>").count(),
+            1,
+            "P2 must preserve staff-1 @1 <figured-bass> when no F-clef exists:\n{xml_g}"
+        );
+
+        // 3. Inline <fb> on staff 0 stays on staff 0 under learned_first_v47 = true
+        //    even when staff 1 has clef-F-4.
+        let inline_v47 = "<schema:full> \
+            <part> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <staff-def> clef-F-4 key+0 time-4-4 \
+            voice-1 whole C 5 <fb> 6/4 </text_span> <staff> voice-1 whole C 3 bar";
+        let (dec_in, _) =
+            super::decode_bekern_with_decode_options(inline_v47, v47_opts).unwrap();
+        assert!(dec_in.parts[0]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .any(|te| te.kind == "fb" && te.value == "6/4"));
+        assert!(dec_in.parts[1]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
             .all(|te| te.kind != "fb"));
+
+        // 4. learned_first_v47 = false preserves existing wordlist behavior even without F-clef.
+        let alto_continuo = "<schema:full> \
+            <part> <part_name> Violin </text_span> <staff-def> clef-G-2 key+0 time-4-4 \
+            <part> <part_name> Continuo </text_span> <staff-def> clef-C-3 key+0 time-4-4 \
+            voice-1 whole D 5 <staff> voice-1 whole G 3 bar \
+            <fb> @0 6 </text_span>";
+        let (dec_leg, _) =
+            super::decode_bekern_with_decode_options(alto_continuo, legacy_opts).unwrap();
+        assert!(dec_leg.parts[0]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .all(|te| te.kind != "fb"));
+        assert!(dec_leg.parts[1]
+            .measure_attrs
+            .iter()
+            .flat_map(|a| a.timed_events.iter())
+            .any(|te| te.kind == "fb" && te.value == "6"));
     }
 }
