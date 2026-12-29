@@ -4929,11 +4929,11 @@ fn figured_bass_accidental(s: &str) -> Option<&'static str> {
         "sharp" => Some("#"),
         "flat" => Some("b"),
         "natural" => Some("n"),
-        "double-sharp" => Some("##"),
+        "double-sharp" | "sharp-sharp" => Some("##"),
         "flat-flat" => Some("bb"),
-        "slash" => Some("/"),
-        "back-slash" => Some("\\"),
-        "cross" => Some("+"),
+        "slash" | "forward-slash" => Some("/"),
+        "back-slash" | "backslash" => Some("\\"),
+        "cross" | "plus" => Some("+"),
         _ => None,
     }
 }
@@ -10246,6 +10246,89 @@ mod tests {
                 vec![("<dir>".to_string(), non_tempo.to_string())],
                 "m2 co-located <sound tempo> must not promote {non_tempo:?} to <tempo>"
             );
+        }
+    }
+
+    #[test]
+    fn figured_bass_suffix_aliases_and_backslash_roundtrip() {
+        let fb = r#"<figured-bass>
+          <figure><figure-number>6</figure-number><suffix>backslash</suffix></figure>
+          <figure><figure-number>4</figure-number><suffix>back-slash</suffix></figure>
+          <figure><figure-number>5</figure-number><suffix>slash</suffix></figure>
+          <figure><figure-number>7</figure-number><suffix>forward-slash</suffix></figure>
+          <figure><figure-number>3</figure-number><suffix>cross</suffix></figure>
+          <figure><figure-number>2</figure-number><suffix>plus</suffix></figure>
+        </figured-bass>"#;
+        assert_eq!(
+            super::parse_figured_bass(fb).as_deref(),
+            Some("6\\/4\\/5//7//3+/2+")
+        );
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Continuo</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <figured-bass>
+        <figure><figure-number>6</figure-number><suffix>backslash</suffix></figure>
+      </figured-bass>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let events = super::bekern_events(xml).expect("import MusicXML with backslash fb");
+        let imported_fbs: Vec<&str> = events
+            .iter()
+            .filter_map(|ev| ev.full.as_deref())
+            .flat_map(|f| f.text_spans.iter())
+            .filter(|(k, _)| k == "<fb>")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(imported_fbs, vec!["6\\"]);
+
+        #[cfg(feature = "bekern")]
+        {
+            let headers = super::staff_headers(xml).expect("extract staff headers");
+            let (toks, _stats) =
+                crate::bekern::to_bekern_full(&events, &headers).expect("emit bekern-full");
+            let bekern_str = toks.join(" ");
+            let decoded =
+                crate::decode::decode_bekern(&bekern_str).expect("decode bekern-full");
+            let (score, mut losses) =
+                crate::parse_score(&decoded).expect("parse decoded score");
+            let out_xml = crate::to_musicxml(&score, &mut losses);
+            assert!(
+                !crate::has_errors(&crate::validate_musicxml(&out_xml)),
+                "round-tripped MusicXML has validation errors:\n{out_xml}"
+            );
+            assert!(
+                out_xml.contains("<figured-bass><figure><figure-number>6</figure-number><suffix>back-slash</suffix></figure></figured-bass>"),
+                "expected canonical <figure-number>6</figure-number><suffix>back-slash</suffix> in:\n{out_xml}"
+            );
+            assert!(
+                !out_xml.contains("6backslash"),
+                "must not emit literal 6backslash:\n{out_xml}"
+            );
+
+            let re_events =
+                super::bekern_events(&out_xml).expect("reimport round-tripped MusicXML");
+            let re_fbs: Vec<&str> = re_events
+                .iter()
+                .filter_map(|ev| ev.full.as_deref())
+                .flat_map(|f| f.text_spans.iter())
+                .filter(|(k, _)| k == "<fb>")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(re_fbs, vec!["6\\"]);
         }
     }
 }

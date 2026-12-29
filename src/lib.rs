@@ -3908,7 +3908,9 @@ fn write_figured_bass_xml(out: &mut String, raw: &str, staff_num: Option<u32>) {
             }
             continue;
         }
-        let (prefix, rest) = if let Some(r) = trimmed.strip_prefix("##") {
+        let (prefix, rest) = if matches!(trimmed, "backslash" | "back-slash") {
+            (None, trimmed)
+        } else if let Some(r) = trimmed.strip_prefix("##") {
             (Some("double-sharp"), r)
         } else if let Some(r) = trimmed.strip_prefix("bb") {
             (Some("flat-flat"), r)
@@ -3923,7 +3925,11 @@ fn write_figured_bass_xml(out: &mut String, raw: &str, staff_num: Option<u32>) {
         };
         let (num_part, suffix) = if let Some(r) = rest.strip_suffix('+') {
             (r, Some("cross"))
-        } else if let Some(r) = rest.strip_suffix('\\') {
+        } else if let Some(r) = rest
+            .strip_suffix('\\')
+            .or_else(|| rest.strip_suffix("backslash"))
+            .or_else(|| rest.strip_suffix("back-slash"))
+        {
             (r, Some("back-slash"))
         } else if let Some(r) = rest.strip_suffix("##").filter(|r| !r.is_empty()) {
             (r, Some("double-sharp"))
@@ -13969,6 +13975,74 @@ mod tests {
             re_fbs,
             cases.iter().map(|s| s.to_string()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn figured_bass_backslash_suffix_export_and_roundtrip() {
+        let cases = ["6\\", "6backslash", "6back-slash", "#6backslash", "backslash"];
+        let mut ma_events = Vec::new();
+        let mut notes = Vec::new();
+        for (idx, fb) in cases.iter().enumerate() {
+            let m = idx as u32 + 1;
+            let onset = idx as f64 * 4.0;
+            notes.push(NoteInput::note("C3", onset, 4.0));
+            ma_events.push(MeasureAttr {
+                measure: m,
+                timed_events: vec![TimedEvent {
+                    onset_beats: 0.0,
+                    kind: "fb".to_string(),
+                    value: (*fb).to_string(),
+                }],
+                ..Default::default()
+            });
+        }
+        let input = ScoreInput {
+            title: Some("Figured Bass Backslash".to_string()),
+            divisions: 480,
+            time: Some(TimeSig {
+                beats: 4,
+                beat_type: 4,
+            }),
+            notes,
+            measure_attrs: ma_events,
+            ..Default::default()
+        };
+        let (sc, mut losses) = parse_score(&input).expect("parse backslash fb score");
+        let xml = to_musicxml(&sc, &mut losses);
+        assert!(
+            !has_errors(&validate_musicxml(&xml)),
+            "validate_musicxml errors:\n{xml}"
+        );
+        assert_eq!(
+            xml.matches("<figured-bass><figure><figure-number>6</figure-number><suffix>back-slash</suffix></figure></figured-bass>").count(),
+            3,
+            "6\\\\, 6backslash, and 6back-slash must all emit <figure-number>6</figure-number><suffix>back-slash</suffix>:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><prefix>sharp</prefix><figure-number>6</figure-number><suffix>back-slash</suffix></figure></figured-bass>"),
+            "#6backslash must emit <prefix>sharp</prefix><figure-number>6</figure-number><suffix>back-slash</suffix>:\n{xml}"
+        );
+        assert!(
+            xml.contains("<figured-bass><figure><suffix>back-slash</suffix></figure></figured-bass>"),
+            "standalone backslash must emit <suffix>back-slash</suffix> without flat prefix:\n{xml}"
+        );
+        assert!(
+            !xml.contains("6backslash") && !xml.contains("6back-slash"),
+            "must not emit literal backslash strings in figure-number:\n{xml}"
+        );
+
+        let re_evs = crate::musicxml_import::bekern_events(&xml).expect("reimport fb xml");
+        let re_fbs: Vec<String> = re_evs
+            .iter()
+            .filter_map(|ev| ev.full.as_deref())
+            .flat_map(|f| {
+                f.text_spans
+                    .iter()
+                    .filter(|(k, _)| k == "<fb>")
+                    .map(|(_, v)| v.clone())
+            })
+            .collect();
+        assert_eq!(re_fbs, vec!["6\\", "6\\", "6\\", "#6\\", "\\"]);
     }
 
     #[test]
