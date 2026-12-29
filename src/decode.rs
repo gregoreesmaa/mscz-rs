@@ -394,31 +394,8 @@ fn prescan_implicit_time_sig(toks: &[&str], lenient: bool) -> ImplicitTimeScan {
             j += 1;
             continue;
         }
-        if let Some(rest) = tk.strip_prefix("tuplet-start-") {
-            let mut p = rest.split('-');
-            if let (Some(a), Some(n)) = (
-                p.next().and_then(|s| s.parse::<u32>().ok()),
-                p.next().and_then(|s| s.parse::<u32>().ok()),
-            ) {
-                if (1..=MAX_TUPLET_RATIO).contains(&a) && (1..=MAX_TUPLET_RATIO).contains(&n) {
-                    cur_pending_spans.push((a, n));
-                }
-            }
-            j += 1;
-            continue;
-        }
-        if let Some(rest) = tk.strip_prefix("tup-open-") {
-            if let Some((a, n)) = rest.split_once(':').and_then(|(a_s, n_s)| {
-                let a = a_s
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v))?;
-                let n = n_s
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v))?;
-                Some((a, n))
-            }) {
+        if let Some((a, n)) = crate::decode_guards::parse_compact_tuplet_prefix(tk) {
+            if a <= MAX_TUPLET_RATIO && n <= MAX_TUPLET_RATIO {
                 cur_pending_spans.push((a, n));
             }
             j += 1;
@@ -9578,43 +9555,20 @@ fn decode_inner_toks(
             i += 1;
             continue;
         }
-        if let Some(rest) = t.strip_prefix("tuplet-start-") {
-            let mut parts = rest.split('-');
-            let a_opt = parts.next().and_then(|s| s.parse::<u32>().ok());
-            let n_opt = parts.next().and_then(|s| s.parse::<u32>().ok());
-            match (a_opt, n_opt) {
-                (Some(a), Some(n))
-                    if (1..=MAX_TUPLET_RATIO).contains(&a)
-                        && (1..=MAX_TUPLET_RATIO).contains(&n) =>
-                {
-                    pending_spans.push((a, n));
-                }
-                _ if lenient => {
-                    warnings.skipped_tokens += 1;
-                }
-                _ => return Err(format!("bad tuplet token {t:?}")),
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix("tup-open-") {
-            let parsed = rest.split_once(':').and_then(|(a_s, n_s)| {
-                let a = a_s
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v))?;
-                let n = n_s
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|&v| (1..=MAX_TUPLET_RATIO).contains(&v))?;
-                Some((a, n))
-            });
-            if let Some((a, n)) = parsed {
+        if t.starts_with("tuplet-start-")
+            || t.starts_with("tup-open-")
+            || (t.starts_with("tup-") && !matches!(t, "tup-open" | "tup-close"))
+        {
+            if let Some((a, n)) = crate::decode_guards::parse_compact_tuplet_prefix(t)
+                .filter(|&(a, n)| a <= MAX_TUPLET_RATIO && n <= MAX_TUPLET_RATIO)
+            {
                 pending_spans.push((a, n));
             } else if lenient {
                 warnings.skipped_tokens += 1;
-            } else {
+            } else if t.starts_with("tup-open-") {
                 return Err(format!("bad tup-open token {t:?} in measure {measure}"));
+            } else {
+                return Err(format!("bad tuplet token {t:?}"));
             }
             i += 1;
             continue;
@@ -19134,6 +19088,65 @@ mod tests {
             assert!(w.is_empty(), "unexpected warnings for {stream:?}: {w:?}");
             assert_eq!(score.parts[0].notes.len(), 4);
             assert_eq!(score.parts[0].notes[0].tuplet, Some((3, 2)));
+        }
+    }
+
+    #[test]
+    fn compact_tuplet_prefixes_accept_dash_colon_and_slash_and_reject_invalid() {
+        for tok in [
+            "tup-open-3:2",
+            "tup-open-3/2",
+            "tup-open-3-2",
+            "tup-3/2",
+            "tuplet-start-3:2",
+        ] {
+            let stream = format!(
+                "clef-G-2 key+0 time-4-4 voice-1 {tok} eighth C 4 eighth D 4 eighth E 4 tup-close half F 4 dot bar"
+            );
+            let strict = super::decode_bekern(&stream)
+                .unwrap_or_else(|e| panic!("strict decode failed for {tok}: {e}"));
+            assert_eq!(strict.parts[0].notes.len(), 4, "tok={tok}");
+            assert_eq!(strict.parts[0].notes[0].tuplet, Some((3, 2)), "tok={tok}");
+            let (lenient, w) = super::decode_bekern_lenient(&stream)
+                .unwrap_or_else(|e| panic!("lenient decode failed for {tok}: {e}"));
+            assert!(w.is_empty(), "unexpected warnings for {tok}: {w:?}");
+            assert_eq!(lenient.parts[0].notes[0].tuplet, Some((3, 2)), "tok={tok}");
+
+            // Implicit time signature scanner must also recognize the compact tuplet prefix (1 + 3 = 4 beats -> 4/4).
+            let implicit_stream = format!(
+                "clef-G-2 key+0 voice-1 {tok} eighth C 4 eighth D 4 eighth E 4 tup-close half F 4 dot bar"
+            );
+            let implicit = super::decode_bekern(&implicit_stream)
+                .unwrap_or_else(|e| panic!("implicit time decode failed for {tok}: {e}"));
+            assert_eq!(
+                implicit.time.as_ref().map(|t| (t.beats, t.beat_type)),
+                Some((4, 4)),
+                "tok={tok}"
+            );
+        }
+
+        for bad in [
+            "tup-open-0:2",
+            "tup-open-3:0",
+            "tup-open-bad",
+            "tup-0/2",
+            "tuplet-start-3:0",
+            "tuplet-start-bad",
+        ] {
+            let stream = format!(
+                "clef-G-2 key+0 time-4-4 voice-1 {bad} eighth C 4 eighth D 4 eighth E 4 tup-close half F 4 dot bar"
+            );
+            assert!(
+                super::decode_bekern(&stream).is_err(),
+                "expected strict decode error for invalid tuplet token {bad}"
+            );
+            let (lenient, w) = super::decode_bekern_lenient(&stream)
+                .unwrap_or_else(|e| panic!("lenient decode failed for {bad}: {e}"));
+            assert!(
+                w.skipped_tokens >= 1,
+                "expected skipped token warning for {bad}: {w:?}"
+            );
+            assert_eq!(lenient.parts[0].notes[0].tuplet, None, "bad={bad}");
         }
     }
 

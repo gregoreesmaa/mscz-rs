@@ -3346,19 +3346,30 @@ impl BarAnchorMonitor {
     }
 }
 
-fn parse_prefix_tuplet(tok: &str) -> Option<(i32, i32)> {
+/// Parse a compact tuplet opener (`tuplet-start-A<sep>N`, `tup-open-A<sep>N`,
+/// or `tup-A<sep>N` where `<sep>` is `-`, `:`, or `/`) with strict positive-integer
+/// validation (`a > 0 && n > 0`).
+pub(crate) fn parse_compact_tuplet_prefix(tok: &str) -> Option<(u32, u32)> {
     let rest = tok
         .strip_prefix("tuplet-start-")
         .or_else(|| tok.strip_prefix("tup-open-"))
         .or_else(|| tok.strip_prefix("tup-"))?;
-    let (a_s, b_s) = rest.split_once('-').or_else(|| rest.split_once(':'))?;
-    let a = parse_ascii_uint(a_s)? as i32;
-    let b = parse_ascii_uint(b_s)? as i32;
+    let (a_s, b_s) = rest
+        .split_once('-')
+        .or_else(|| rest.split_once(':'))
+        .or_else(|| rest.split_once('/'))?;
+    let a = parse_ascii_uint(a_s)?;
+    let b = parse_ascii_uint(b_s)?;
     if a > 0 && b > 0 {
         Some((a, b))
     } else {
         None
     }
+}
+
+fn parse_prefix_tuplet(tok: &str) -> Option<(i32, i32)> {
+    let (a, b) = parse_compact_tuplet_prefix(tok)?;
+    Some((i32::try_from(a).ok()?, i32::try_from(b).ok()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -4731,14 +4742,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_prefix_tuplet_accepts_dash_and_colon() {
+    fn parse_prefix_tuplet_accepts_dash_colon_and_slash() {
         assert_eq!(parse_prefix_tuplet("tuplet-start-3-2"), Some((3, 2)));
         assert_eq!(parse_prefix_tuplet("tuplet-start-3:2"), Some((3, 2)));
+        assert_eq!(parse_prefix_tuplet("tuplet-start-3/2"), Some((3, 2)));
         assert_eq!(parse_prefix_tuplet("tup-open-5:4"), Some((5, 4)));
         assert_eq!(parse_prefix_tuplet("tup-open-5-4"), Some((5, 4)));
+        assert_eq!(parse_prefix_tuplet("tup-open-3/2"), Some((3, 2)));
         assert_eq!(parse_prefix_tuplet("tup-7:4"), Some((7, 4)));
         assert_eq!(parse_prefix_tuplet("tup-7-4"), Some((7, 4)));
+        assert_eq!(parse_prefix_tuplet("tup-3/2"), Some((3, 2)));
         assert_eq!(parse_prefix_tuplet("tup-0:2"), None);
+        assert_eq!(parse_prefix_tuplet("tup-open-0:2"), None);
+        assert_eq!(parse_prefix_tuplet("tup-open-3:0"), None);
         assert_eq!(parse_prefix_tuplet("tup-open-bad"), None);
+        assert_eq!(parse_prefix_tuplet("tup-3:2:1"), None);
     }
 }
