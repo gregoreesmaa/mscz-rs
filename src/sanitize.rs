@@ -1036,7 +1036,7 @@ pub fn sanitize_bekern_full_tokens(raw: &str, preserve_sys_lyr_text: bool) -> St
             continue;
         }
 
-        if t.starts_with("tup-open-") || t.starts_with("tuplet-start") {
+        if t == "tuplet-start" || crate::decode_guards::parse_compact_tuplet_prefix(t).is_some() {
             open_tuplets += 1;
             out.push(t.to_string());
             i += 1;
@@ -3860,6 +3860,52 @@ mod tests {
         assert!(stripped.contains("<sys_lyr> v=1 @0 lyr-beg @1 lyr-end </text_span>"));
         assert!(!stripped.contains("Gdy-bym"));
         assert_eq!(sanitize_bekern_for_mscz(post_ocr, true, true), post_ocr);
+    }
+
+    #[test]
+    fn tracks_compact_tuplet_openers_and_rejects_invalid_prefixes() {
+        for (opener, closer) in [
+            ("tup-3-2", "tup-close"),
+            ("tup-3:2", "tup-close"),
+            ("tup-3/2", "tup-close"),
+            ("tup-open-3-2", "tup-close"),
+            ("tup-open-3:2", "tup-close"),
+            ("tup-open-3/2", "tup-close"),
+            ("tuplet-start-3-2", "tuplet-stop"),
+            ("tuplet-start-3:2", "tuplet-stop"),
+            ("tuplet-start-3/2", "tuplet-stop"),
+            ("tuplet-start", "tuplet-stop"),
+        ] {
+            let raw = format!("<schema:full> {opener} eighth C 4 {closer}");
+            assert_eq!(sanitize_bekern_for_mscz(&raw, true, false), raw);
+        }
+
+        let nested = "<schema:full> tup-3-2 tup-open-5:4 eighth C 4 tup-close tup-close tup-close";
+        assert_eq!(
+            sanitize_bekern_for_mscz(nested, true, false),
+            "<schema:full> tup-3-2 tup-open-5:4 eighth C 4 tup-close tup-close"
+        );
+
+        for bogus in [
+            "tup-0-2",
+            "tup-3:0",
+            "tup-open-0:2",
+            "tup-open-bad",
+            "tup-3:2:1",
+            "tuplet-start-0-2",
+            "tuplet-start-bad",
+        ] {
+            let raw = format!("<schema:full> {bogus} eighth C 4 tup-close");
+            assert_eq!(
+                sanitize_bekern_for_mscz(&raw, true, false),
+                format!("<schema:full> {bogus} eighth C 4")
+            );
+        }
+
+        assert_eq!(
+            sanitize_bekern_for_mscz("<schema:full> tup-close eighth C 4", true, false),
+            "<schema:full> eighth C 4"
+        );
     }
 
     #[test]
