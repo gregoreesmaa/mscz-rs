@@ -2541,6 +2541,7 @@ struct MusicState {
 
     vcurs_rat: Vec<Rat>,
     vscales: Vec<Vec<(i64, i64)>>,
+    vscale_open_rat: Vec<Vec<Rat>>,
     pend_spans: Vec<(i64, i64)>,
 
     ev_base_rat: Option<Rat>,
@@ -2640,6 +2641,7 @@ impl MusicState {
             pending_alt_tsig_pair_by_staff: BTreeMap::new(),
             vcurs_rat: vec![Rat::ZERO],
             vscales: vec![Vec::new()],
+            vscale_open_rat: vec![Vec::new()],
             pend_spans: Vec::new(),
             ev_base_rat: None,
             ev_dots: 0,
@@ -2715,6 +2717,9 @@ impl MusicState {
         }
         for vs in &mut self.vscales {
             vs.clear();
+        }
+        for vo in &mut self.vscale_open_rat {
+            vo.clear();
         }
     }
 
@@ -2909,12 +2914,42 @@ impl MusicState {
     }
 
     fn drained_scale_rat(&mut self) -> Rat {
-        self.vscales[self.seg].append(&mut self.pend_spans);
+        let open_at = self.vcurs_rat[self.seg];
+        for span in self.pend_spans.drain(..) {
+            self.vscales[self.seg].push(span);
+            self.vscale_open_rat[self.seg].push(open_at);
+        }
         let mut r = Rat::ONE;
         for &(a, n) in &self.vscales[self.seg] {
             r = r.mul(Rat::new(n, a));
         }
         r
+    }
+
+    fn tuplet_open_rat_top(&self) -> Option<Rat> {
+        let d = self.depth[self.seg];
+        if d == 0 {
+            return None;
+        }
+        // While newly drained tuplets still sit in `pend_spans` awaiting `close_event`
+        // (e.g. inside `PitchTail` of the opening grace/note/rest), their open position
+        // is the current committed `vcurs_rat[self.seg]`.
+        if !self.pend_spans.is_empty() || self.vscale_open_rat[self.seg].len() < d {
+            Some(self.vcurs_rat[self.seg])
+        } else {
+            self.vscale_open_rat[self.seg].last().copied()
+        }
+    }
+
+    fn can_close_tuplet(&self, opts: &FsaOptions) -> bool {
+        if opts.syntax_only {
+            return true;
+        }
+        let Some(open_rat) = self.tuplet_open_rat_top() else {
+            return false;
+        };
+        let cur_used = self.vcurs_rat[self.seg].add(self.pending_value_rat());
+        cur_used.cmp_rat(open_rat) > 0
     }
 
     fn pending_value_rat(&self) -> Rat {
@@ -3035,6 +3070,7 @@ impl MusicState {
             self.depth.push(0);
             self.vcurs_rat.push(Rat::ZERO);
             self.vscales.push(Vec::new());
+            self.vscale_open_rat.push(Vec::new());
         }
     }
 
@@ -3665,6 +3701,8 @@ impl MusicState {
         self.vcurs_rat.push(Rat::ZERO);
         self.vscales.clear();
         self.vscales.push(Vec::new());
+        self.vscale_open_rat.clear();
+        self.vscale_open_rat.push(Vec::new());
         self.pend_spans.clear();
         self.ev_base_rat = None;
         self.ev_dots = 0;
@@ -7645,6 +7683,8 @@ impl BekernFsa {
             self.state.ms.vcurs_rat.push(Rat::ZERO);
             self.state.ms.vscales.clear();
             self.state.ms.vscales.push(Vec::new());
+            self.state.ms.vscale_open_rat.clear();
+            self.state.ms.vscale_open_rat.push(Vec::new());
             self.state.ms.ev_base_rat = None;
             self.state.ms.ev_dots = 0;
             self.state.ms.ev_chord = false;
@@ -7694,6 +7734,8 @@ impl BekernFsa {
             self.state.ms.vcurs_rat.push(Rat::ZERO);
             self.state.ms.vscales.clear();
             self.state.ms.vscales.push(Vec::new());
+            self.state.ms.vscale_open_rat.clear();
+            self.state.ms.vscale_open_rat.push(Vec::new());
             self.state.ms.ev_base_rat = None;
             self.state.ms.ev_dots = 0;
             self.state.ms.ev_chord = false;
@@ -7796,12 +7838,21 @@ impl BekernFsa {
         }
 
         if (f & TF_TUPLET_STOP) != 0 {
-            if !self.opts.syntax_only && self.state.ms.depth[self.state.ms.seg] == 0 {
-                return Err(format!("unmatched {tok:?}"));
+            let cap_escape = !self.opts.pure_cfg_rational
+                && (self.state.ms.sys_is_capped()
+                    || self.state.ms.tokens_since_bar
+                        >= self.state.ms.effective_max_tokens_per_bar());
+            if !self.opts.syntax_only && !cap_escape && !self.state.ms.can_close_tuplet(&self.opts) {
+                return Err(if self.state.ms.depth[self.state.ms.seg] == 0 {
+                    format!("unmatched {tok:?}")
+                } else {
+                    format!("empty zero-tick tuplet close {tok:?}")
+                });
             }
             if self.state.ms.depth[self.state.ms.seg] > 0 {
                 self.state.ms.depth[self.state.ms.seg] -= 1;
                 self.state.ms.vscales[self.state.ms.seg].pop();
+                self.state.ms.vscale_open_rat[self.state.ms.seg].pop();
             }
             return Ok(());
         }
@@ -9022,7 +9073,7 @@ impl BekernFsa {
                 }
             }
 
-            if self.opts.syntax_only || self.state.ms.depth[self.state.ms.seg] > 0 {
+            if self.opts.syntax_only || self.state.ms.can_close_tuplet(&self.opts) {
                 if let Some(id) = self.vocab.tuplet_stop_id {
                     set_id(mask, id);
                 }
@@ -11872,5 +11923,206 @@ mod tests {
                 "{bad} must be rejected by step() after bar-rest-hidden"
             );
         }
+    }
+
+    #[test]
+    fn pure_cfg_rational_forbids_zero_tick_tuplet_close_without_capping_grace() {
+        let mut toks = test_vocab_tokens();
+        for extra in ["grace-slash", "unpitched"] {
+            if !toks.contains(&extra) {
+                toks.push(extra);
+            }
+        }
+        let vocab = Arc::new(VocabIndex::from_tokens(&toks).unwrap());
+        let sel = DecodeSelectOptions::default();
+        let tup_close_id = vocab.id_of("tup-close").unwrap();
+        let tuplet_stop_id = vocab.id_of("tuplet-stop").unwrap();
+        let bar_id = vocab.id_of("bar").unwrap();
+        let quarter_id = vocab.id_of("quarter").unwrap();
+        let rest_id = vocab.id_of("rest").unwrap();
+        let grace_id = vocab.id_of("grace").unwrap();
+
+        let new_fsa = |strict: bool| {
+            let mut fsa = BekernFsa::new(
+                Arc::clone(&vocab),
+                FsaOptions {
+                    strict,
+                    allow_percussion_tab: true,
+                    pure_cfg_rational: true,
+                    ..Default::default()
+                },
+            );
+            for t in [
+                "<schema:full>",
+                "<part>",
+                "<staff-def>",
+                "clef-G-2",
+                "key+0",
+                "time-4-4",
+                "voice-1",
+            ] {
+                fsa.step_token(t).unwrap();
+            }
+            fsa
+        };
+
+        // 1. Bare `tup-open 3 : 2 tup-close` at 0 elapsed ticks is rejected.
+        let mut fsa = new_fsa(false);
+        for t in ["tup-open", "3", ":", "2"] {
+            fsa.step_token(t).unwrap();
+        }
+        let allowed = fsa.allowed_ids(&sel);
+        assert!(!allowed.contains(&tup_close_id));
+        assert!(!allowed.contains(&tuplet_stop_id));
+        assert!(allowed.contains(&quarter_id));
+        assert!(allowed.contains(&rest_id));
+        assert!(fsa.step_token("tup-close").is_err());
+
+        // 2. Exact National Anthem loop pattern: `tup-open 3 : 2 grace-slash unpitched eighth E 4`
+        //    must block `tup-close`, `tuplet-stop`, and `bar`, while allowing positive durations/rests.
+        let mut fsa = new_fsa(false);
+        for t in [
+            "tup-open",
+            "3",
+            ":",
+            "2",
+            "grace-slash",
+            "unpitched",
+            "eighth",
+            "E",
+            "4",
+        ] {
+            fsa.step_token(t).unwrap();
+        }
+        let allowed = fsa.allowed_ids(&sel);
+        assert!(!allowed.contains(&tup_close_id));
+        assert!(!allowed.contains(&tuplet_stop_id));
+        assert!(!allowed.contains(&bar_id));
+        assert!(allowed.contains(&quarter_id));
+        assert!(allowed.contains(&rest_id));
+        assert!(fsa.step_token("tup-close").is_err());
+
+        // 3. Multiple consecutive grace notes inside a tuplet remain unbounded (Chopin cadenza safe),
+        //    and still cannot close until a positive-duration event elapses.
+        let mut fsa = new_fsa(true);
+        for t in ["tup-open", "3", ":", "2"] {
+            fsa.step_token(t).unwrap();
+        }
+        for _ in 0..16 {
+            assert!(fsa.allowed_ids(&sel).contains(&grace_id));
+            for t in ["grace", "eighth", "C", "5"] {
+                fsa.step_token(t).unwrap();
+            }
+            let al = fsa.allowed_ids(&sel);
+            assert!(!al.contains(&tup_close_id));
+            assert!(!al.contains(&tuplet_stop_id));
+        }
+        // Adding a positive-duration note enables `tup-close` immediately (even in PitchTail).
+        for t in ["quarter", "C", "4"] {
+            fsa.step_token(t).unwrap();
+        }
+        assert!(fsa.allowed_ids(&sel).contains(&tup_close_id));
+        fsa.step_token("tup-close").unwrap();
+        assert!(fsa.allowed_ids(&sel).contains(&bar_id));
+
+        // 4. Positive-duration rest and chord-extension inside tuplet allow close cleanly.
+        let mut fsa = new_fsa(true);
+        for t in ["tup-open", "3", ":", "2", "rest", "quarter"] {
+            fsa.step_token(t).unwrap();
+        }
+        assert!(fsa.allowed_ids(&sel).contains(&tup_close_id));
+        fsa.step_token("tup-close").unwrap();
+
+        let mut fsa = new_fsa(false);
+        for t in [
+            "tup-open", "3", ":", "2", "quarter", "C", "4", "chord", "quarter", "E", "4",
+        ] {
+            fsa.step_token(t).unwrap();
+        }
+        assert!(fsa.allowed_ids(&sel).contains(&tup_close_id));
+        // Trailing grace note inside an already positive-duration tuplet stays valid.
+        for t in ["grace", "eighth", "D", "4"] {
+            fsa.step_token(t).unwrap();
+        }
+        assert!(fsa.allowed_ids(&sel).contains(&tup_close_id));
+        fsa.step_token("tup-close").unwrap();
+
+        // 5. Nested tuplet: outer has positive duration (`quarter C 4`), inner has only grace note ->
+        //    inner close must stay blocked until a positive-duration event elapses inside inner.
+        let mut fsa = new_fsa(false);
+        for t in [
+            "tup-open",
+            "3",
+            ":",
+            "2",
+            "quarter",
+            "C",
+            "4",
+            "tup-open",
+            "5",
+            ":",
+            "4",
+            "grace-slash",
+            "unpitched",
+            "eighth",
+            "E",
+            "4",
+        ] {
+            fsa.step_token(t).unwrap();
+        }
+        assert!(!fsa.allowed_ids(&sel).contains(&tup_close_id));
+        for t in ["eighth", "F", "4"] {
+            fsa.step_token(t).unwrap();
+        }
+        assert!(fsa.allowed_ids(&sel).contains(&tup_close_id));
+        fsa.step_token("tup-close").unwrap();
+        assert!(fsa.allowed_ids(&sel).contains(&tup_close_id));
+        fsa.step_token("tup-close").unwrap();
+        fsa.step_token("bar").unwrap();
+
+        // 6. Nachschlag grace note immediately before `bar` outside tuplets stays legal.
+        let mut fsa = new_fsa(true);
+        for t in ["whole", "C", "4", "grace-slash", "eighth", "B", "3"] {
+            fsa.step_token(t).unwrap();
+        }
+        assert!(fsa.allowed_ids(&sel).contains(&bar_id));
+        fsa.step_token("bar").unwrap();
+
+        // 7. `bar-rest` inside tuplet? Even if `strict=false`, `vcurs_rat` advances to `4/1 > 0`
+        //    so no deadlock occurs. And Pass-1 `<dir> </text_span>` repeats remain allowed.
+        let mut fsa = new_fsa(false);
+        for _ in 0..6 {
+            fsa.step_token("<dir>").unwrap();
+            fsa.step_token("</text_span>").unwrap();
+        }
+        // Check `syntax_only` still permits empty tuplet close for legacy compatibility.
+        let mut fsa_syn = BekernFsa::new(
+            Arc::clone(&vocab),
+            FsaOptions {
+                syntax_only: true,
+                allow_percussion_tab: true,
+                ..Default::default()
+            },
+        );
+        for t in [
+            "<schema:full>",
+            "<part>",
+            "<staff-def>",
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "tup-open",
+            "3",
+            ":",
+            "2",
+            "grace",
+            "eighth",
+            "C",
+            "5",
+        ] {
+            fsa_syn.step_token(t).unwrap();
+        }
+        assert!(fsa_syn.allowed_ids(&sel).contains(&tup_close_id));
+        fsa_syn.step_token("tup-close").unwrap();
     }
 }
