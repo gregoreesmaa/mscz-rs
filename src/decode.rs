@@ -2302,10 +2302,15 @@ fn align_cutaway_staves_with_options(
             }
         }
         if let Some(midi) = local_mean_midi[s] {
-            cost += (midi - centers[t]).abs();
-            if let Some(pm) = running_staff_midi.get(t).copied().flatten() {
-                cost += (midi - pm).abs() * 0.15;
-            }
+            let ref_midi = running_staff_midi
+                .get(t)
+                .copied()
+                .flatten()
+                .unwrap_or(centers[t]);
+            // Measure pitch fit in octaves (12 semitones) so normal single-bar
+            // tessitura variation does not outweigh rest-skip or active-staff costs,
+            // while empirical `running_staff_midi` takes precedence over static clef centers.
+            cost += (midi - ref_midi).abs() / 12.0;
         }
         if has_active_contrast && local_has_pitched[s] && !active_in_full[t] {
             cost += 12.0;
@@ -18531,6 +18536,122 @@ mod tests {
             &[Some("Singstimme Voice"), Some("Piano"), Some("Piano")],
         );
         assert_eq!(aligned, vec![1, 2]);
+    }
+
+    #[test]
+    fn align_cutaway_prefers_empirical_running_midi_over_static_clef_center() {
+        // Regression (EXP-JAN02-08 / national-anthem bar 3):
+        // Staff `t=8` (`F-4(-1)` transposed brass, static center 38.0) has empirical
+        // full-bar mean MIDI ~48.5, while staff `t=9` (`F-4` Timpani, static center 50.0)
+        // has empirical mean ~44.0. With the old `1.0 * |m - clef_center| + 0.15 * |m - running|`,
+        // bar 3 (`m = 51.7`) was pulled onto `t=9` (Timpani). Using empirical `running_staff_midi`
+        // directly when available maps `s=8` to `t=8`.
+        let score_clefs = vec![
+            ('G', 2, None),
+            ('G', 2, None),
+            ('G', 2, None),
+            ('F', 4, None),
+            ('G', 2, None),
+            ('G', 2, None),
+            ('G', 2, None),
+            ('G', 2, None),
+            ('F', 4, Some(-1)), // t=8: transposed brass (static center 38.0)
+            ('F', 4, None),     // t=9: Timpani (static center 50.0)
+            ('G', 2, Some(1)),
+            ('p', 2, None),
+            ('p', 2, None),
+            ('p', 2, None),
+            ('G', 2, None),
+            ('G', 2, None),
+            ('C', 3, None),
+            ('F', 4, None),
+            ('F', 4, Some(-1)),
+        ];
+        let local_clefs: Vec<Option<(char, u32, Option<i32>)>> = vec![None; 18];
+        let local_mean_midi = vec![
+            Some(77.3),
+            Some(65.3),
+            Some(73.3),
+            Some(45.7),
+            Some(70.0),
+            Some(68.3),
+            Some(67.3),
+            Some(67.3),
+            Some(51.7),
+            None,
+            None,
+            None,
+            None,
+            Some(77.3),
+            Some(65.3),
+            Some(60.0),
+            Some(45.7),
+            Some(33.7),
+        ];
+        let local_has_pitched: Vec<bool> = local_mean_midi.iter().map(Option::is_some).collect();
+        let active_in_full = vec![true; 19];
+        let running_staff_midi = vec![
+            Some(76.0),
+            Some(66.0),
+            Some(72.0),
+            Some(46.0),
+            Some(70.0),
+            Some(68.0),
+            Some(67.0),
+            Some(67.0),
+            Some(48.5), // t=8 empirical written mean
+            Some(44.0), // t=9 empirical mean
+            None,
+            None,
+            None,
+            None,
+            Some(76.0),
+            Some(66.0),
+            Some(60.0),
+            Some(46.0),
+            Some(35.0),
+        ];
+        let mapped = super::align_cutaway_staves_with_options(
+            &local_clefs,
+            &local_mean_midi,
+            &local_has_pitched,
+            &score_clefs,
+            &active_in_full,
+            &running_staff_midi,
+            &[],
+            &[],
+            false,
+        );
+        assert_eq!(mapped[8], 8, "transposed brass s=8 must stay on t=8, got {:?}", mapped);
+
+        // Fallback check: when `running_staff_midi` is unavailable, static clef center still decides.
+        let fallback = super::align_cutaway_staves_with_options(
+            &[None],
+            &[Some(51.7)],
+            &[true],
+            &[('F', 4, Some(-1)), ('F', 4, None)],
+            &[true, true],
+            &[None, None],
+            &[],
+            &[],
+            false,
+        );
+        assert_eq!(fallback, vec![1]);
+
+        // NC / signal-less identity check (16 empty staves into 65).
+        let nc_clefs = vec![('G', 2, None); 65];
+        let nc_mapped = super::align_cutaway_staves_with_options(
+            &vec![None; 16],
+            &vec![None; 16],
+            &vec![false; 16],
+            &nc_clefs,
+            &vec![false; 65],
+            &vec![None; 65],
+            &[],
+            &[],
+            false,
+        );
+        assert_eq!(nc_mapped, (0..16).collect::<Vec<_>>());
     }
 
     #[test]
